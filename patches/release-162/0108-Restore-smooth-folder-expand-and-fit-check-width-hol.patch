@@ -1,0 +1,106 @@
+From 44ac2f644a4432e4b8e651112050a81a92b3ed34 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 18:25:05 +0300
+Subject: [PATCH 108/158] Restore smooth folder expand and fit-check width hold
+ across folder sizes
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 71 +++++++++++++++++--
+ 1 file changed, 66 insertions(+), 5 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 6cfef88d429a..45e0b3244998 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -3165,6 +3165,53 @@ export class PersonalGroupsUI {
+     return sizes[Math.floor(sizes.length / 2)];
+   }
+ 
++  #measureNaturalExpandWidth(group, stack, vertical, freeze) {
++    const memberTabs = this.#getTempStackMemberTabs(group, stack.id).filter(
++      tab => tab?.isConnected
++    );
++    if (!memberTabs.length) {
++      return null;
++    }
++    const memberSet = new Set(memberTabs);
++    const hiddenMembers = memberTabs.filter(tab =>
++      tab.hasAttribute(ATTR_STACK_HIDDEN)
++    );
++    const saved = new Map();
++    for (const item of freeze?.items || []) {
++      const element = item.element;
++      if (
++        element?.isConnected &&
++        element.localName === "tab" &&
++        !element.closing &&
++        (memberSet.has(element) ||
++          !element.hasAttribute(ATTR_STACK_HIDDEN))
++      ) {
++        if (!saved.has(element)) {
++          saved.set(element, this.#captureInlineStyle(element));
++        }
++        this.#restoreInlineStyle(element, item.snapshot);
++      }
++    }
++    for (const tab of memberTabs) {
++      if (!saved.has(tab)) {
++        saved.set(tab, this.#captureInlineStyle(tab));
++      }
++    }
++    for (const tab of hiddenMembers) {
++      tab.removeAttribute(ATTR_STACK_HIDDEN);
++    }
++    const rect = memberTabs[0].getBoundingClientRect();
++    const natural = vertical ? rect.height : rect.width;
++    for (const [element, snapshot] of saved) {
++      this.#restoreInlineStyle(element, snapshot);
++    }
++    for (const tab of hiddenMembers) {
++      tab.setAttribute(ATTR_STACK_HIDDEN, "true");
++    }
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++    return Number.isFinite(natural) && natural > 0.5 ? natural : null;
++  }
++
+   #getVisibleUnpinnedTabs(group) {
+     const tabs = [];
+     for (const child of group?.children || []) {
+@@ -3430,9 +3477,20 @@ export class PersonalGroupsUI {
+           this.#releaseStackWidthFreeze({ immediate: true, force: true });
+           return;
+         }
+-        // Keep the active hold while opening a folder: show its members
+-        // immediately at the held neighbour width instead of animating them
+-        // from zero (which caused tiny tabs and panel jerking).
++        const naturalWidth = this.#measureNaturalExpandWidth(
++          group,
++          stack,
++          vertical,
++          freeze
++        );
++        if (naturalWidth && heldSize > naturalWidth + 0.5) {
++          // The held width cannot fit the newly visible tabs; release the
++          // hold and let the folder expand to its natural flex width.
++          this.#releaseStackWidthFreeze({ immediate: true, force: true });
++          return;
++        }
++        // Keep the active hold while opening a folder so widths stay stable
++        // across folder toggles; members animate from 0 to the held width.
+         freeze.header = header;
+         freeze.reason = "stack";
+         freeze.stackId = stack.id;
+@@ -4408,8 +4466,11 @@ export class PersonalGroupsUI {
+           !this.#prefersReducedMotion() &&
+           hasTabs &&
+           !remainingAnimation;
+-        const animateDirection =
+-          canAnimate && persistedCollapsed ? "collapse" : null;
++        const animateDirection = canAnimate
++          ? persistedCollapsed
++            ? "collapse"
++            : "expand"
++          : null;
+         const keepVisibleForCollapse =
+           remainingAnimation?.direction === "collapse" ||
+           animateDirection === "collapse" ||

@@ -1,0 +1,440 @@
+From 5ad80786d13ed15ba088e404294aa3dec4fa4477 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 22 Dec 2026 20:18:08 +0300
+Subject: [PATCH 082/158] Polish tab suspension UI and fix subdomain and
+ loading rules
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 17 +++--
+ .../personal/content/personal-groups.css      | 52 ++++++++++++--
+ .../content/personal-tab-suspension-popup.mjs | 27 +++++--
+ .../content/personal-tab-suspension-rules.mjs | 19 +++--
+ .../content/personal-tab-suspension.mjs       | 72 +++++++++++++++++--
+ .../personal/content/personal-tabs.css        |  9 +++
+ .../nimbus-fox-suspend-exclusions.css         |  9 +++
+ .../nimbus-fox-suspend-exclusions.mjs         |  9 ++-
+ browser/locales/en-US/browser/personal.ftl    |  2 +-
+ 9 files changed, 186 insertions(+), 30 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 674a273710cc..8b8f93572895 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -2421,15 +2421,6 @@ export class PersonalGroupsUI {
+       },
+       []
+     );
+-    if (isCheckbox) {
+-      button.append(
+-        h("span", {
+-          class: "personal-popup-menu-check",
+-          "aria-hidden": "true",
+-          text: checked ? "✓" : "",
+-        })
+-      );
+-    }
+     const label = h("span", { class: "personal-popup-menu-label" });
+     if (l10nId) {
+       l10n(label, l10nId, fallback);
+@@ -2437,6 +2428,14 @@ export class PersonalGroupsUI {
+       label.textContent = fallback;
+     }
+     button.append(label);
++    if (isCheckbox) {
++      button.append(
++        h("span", {
++          class: "personal-popup-menu-checkbox",
++          "aria-hidden": "true",
++        })
++      );
++    }
+     button.addEventListener("click", event => {
+       event.preventDefault();
+       event.stopPropagation();
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 216c8cc6669d..7ccc4db2c097 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1294,6 +1294,7 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+ .personal-popup-menu-item {
+   display: flex;
+   align-items: center;
++  gap: var(--space-small, 8px);
+   width: 100%;
+   box-sizing: border-box;
+   min-height: var(--personal-popup-item-height);
+@@ -1308,6 +1309,11 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   appearance: none;
+ }
+ 
++.personal-popup-menu-label {
++  flex: 1 1 auto;
++  min-inline-size: 0;
++}
++
+ .personal-popup-menu-item:hover,
+ .personal-popup-menu-item:focus-visible {
+   background: var(--personal-hover);
+@@ -1323,10 +1329,48 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   background: transparent;
+ }
+ 
+-.personal-popup-menu-check {
+-  flex: 0 0 16px;
+-  width: 16px;
+-  text-align: center;
++.personal-popup-menu-checkbox {
++  flex: 0 0 auto;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  inline-size: 14px;
++  block-size: 14px;
++  margin-inline-start: auto;
++  box-sizing: border-box;
++  border: 1px solid color-mix(in srgb, currentColor 45%, transparent);
++  border-radius: 3px;
++  background: transparent;
++  color: var(
++    --button-text-color-primary,
++    light-dark(#ffffff, #15141a)
++  );
++}
++
++.personal-popup-menu-checkbox::after {
++  content: "";
++  display: none;
++  inline-size: 7px;
++  block-size: 4px;
++  border-inline-start: 1.8px solid currentColor;
++  border-block-end: 1.8px solid currentColor;
++  transform: rotate(-45deg) translate(0.5px, -1px);
++}
++
++.personal-popup-menu-item[aria-checked="true"] .personal-popup-menu-checkbox {
++  border-color: var(
++    --color-accent-primary,
++    light-dark(#764edd, #b89cff)
++  );
++  background-color: var(
++    --color-accent-primary,
++    light-dark(#764edd, #b89cff)
++  );
++}
++
++.personal-popup-menu-item[aria-checked="true"]
++  .personal-popup-menu-checkbox::after {
++  display: block;
+ }
+ 
+ .personal-popup-empty {
+diff --git a/browser/components/personal/content/personal-tab-suspension-popup.mjs b/browser/components/personal/content/personal-tab-suspension-popup.mjs
+index 6a5b72f9491d..d8fcff5e2e4a 100644
+--- a/browser/components/personal/content/personal-tab-suspension-popup.mjs
++++ b/browser/components/personal/content/personal-tab-suspension-popup.mjs
+@@ -295,6 +295,12 @@ export class PersonalSuspendExclusionsPopup {
+     }
+   }
+ 
++  handleLocationChange() {
++    if (this.isOpen) {
++      this.#updateCurrentButton();
++    }
++  }
++
+   #createRow(domain) {
+     const row = h("div", {
+       class: "personal-suspend-exclusions-row",
+@@ -305,11 +311,20 @@ export class PersonalSuspendExclusionsPopup {
+       text: domain,
+       title: domain,
+     });
+-    const remove = h("button", {
+-      type: "button",
+-      class: "personal-suspend-exclusions-remove",
+-      text: "×",
+-    });
++    const remove = h(
++      "button",
++      {
++        type: "button",
++        class: "personal-suspend-exclusions-remove",
++      },
++      [
++        h("img", {
++          class: "personal-suspend-exclusions-remove-icon",
++          src: "chrome://global/skin/icons/close.svg",
++          alt: "",
++        }),
++      ]
++    );
+     l10n(remove, "personal-suspend-exclusions-remove", "", { domain });
+     remove.addEventListener("click", () => {
+       removeExcludedDomain(domain);
+@@ -373,7 +388,7 @@ export class PersonalSuspendExclusionsPopup {
+     }
+     const fallback =
+       id === "personal-suspend-exclusions-duplicate"
+-        ? "This domain is already in the list"
++        ? "This domain is already excluded"
+         : "Enter a valid domain, for example example.com";
+     l10n(this.errorEl, id, fallback);
+     this.errorEl.hidden = false;
+diff --git a/browser/components/personal/content/personal-tab-suspension-rules.mjs b/browser/components/personal/content/personal-tab-suspension-rules.mjs
+index b29b521a36d5..d175c72b4067 100644
+--- a/browser/components/personal/content/personal-tab-suspension-rules.mjs
++++ b/browser/components/personal/content/personal-tab-suspension-rules.mjs
+@@ -117,7 +117,13 @@ export function normalizeExcludedDomains(value) {
+       domains.add(host);
+     }
+   }
+-  return [...domains].sort();
++  const sorted = [...domains].sort();
++  return sorted.filter(
++    domain =>
++      !sorted.some(
++        other => other !== domain && domainMatchesRule(domain, other)
++      )
++  );
+ }
+ 
+ /**
+@@ -175,7 +181,7 @@ export function addExcludedDomain(input) {
+     return { ok: false, domain: "" };
+   }
+   const domains = getExcludedDomains();
+-  if (domains.includes(domain)) {
++  if (domains.some(rule => domainMatchesRule(domain, rule))) {
+     return { ok: true, domain, duplicate: true };
+   }
+   domains.push(domain);
+@@ -213,8 +219,13 @@ export function toggleExcludedDomain(input) {
+     return { ok: false, domain: "" };
+   }
+   const domains = getExcludedDomains();
+-  if (domains.includes(domain)) {
+-    setExcludedDomains(domains.filter(item => item !== domain));
++  const coveringRules = domains.filter(rule =>
++    domainMatchesRule(domain, rule)
++  );
++  if (coveringRules.length) {
++    setExcludedDomains(
++      domains.filter(rule => !domainMatchesRule(domain, rule))
++    );
+     return { ok: true, domain, excluded: false };
+   }
+   domains.push(domain);
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index 62bd93c50f66..a36e12639124 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -92,6 +92,7 @@ export class PersonalTabSuspensionManager {
+     this._dirtyFormTabs = new Set();
+     this._nativePreparedState = new Map();
+     this._panePlaceholders = new Map();
++    this._pendingTabURLs = new Map();
+     this._tabsProgressListener = null;
+     this._initialized = false;
+     this._onTabSelect = null;
+@@ -303,6 +304,7 @@ export class PersonalTabSuspensionManager {
+       this._tabState.delete(event.target);
+       this._dirtyFormTabs.delete(event.target);
+       this._nativePreparedState.delete(event.target);
++      this._pendingTabURLs.delete(event.target);
+       this.#removePanePlaceholder(event.target);
+       this.#updatePlaceholder();
+     };
+@@ -450,10 +452,52 @@ export class PersonalTabSuspensionManager {
+ 
+     this.#cleanupStaleMarkers();
+     this._tabsProgressListener = {
++      onStateChange: (browser, webProgress, request, stateFlags) => {
++        const tab = this.gBrowser.getTabForBrowser(browser);
++        if (!tab) {
++          return;
++        }
++        const { STATE_START, STATE_STOP, STATE_IS_NETWORK } =
++          Ci.nsIWebProgressListener;
++        if (!(stateFlags & STATE_IS_NETWORK) || !webProgress?.isTopLevel) {
++          return;
++        }
++        if (stateFlags & STATE_START) {
++          let url = "";
++          try {
++            url = request?.originalURI?.spec || request?.URI?.spec || "";
++          } catch (error) {
++            url = "";
++          }
++          if (/^https?:/i.test(url)) {
++            this._pendingTabURLs.set(tab, url);
++          } else {
++            this._pendingTabURLs.delete(tab);
++          }
++        } else if (stateFlags & STATE_STOP) {
++          this._pendingTabURLs.delete(tab);
++        }
++        if (
++          tab === this.gBrowser.selectedTab &&
++          this._exclusionsPopup?.isOpen
++        ) {
++          this._exclusionsPopup.handleLocationChange();
++        }
++      },
+       onLocationChange: browser => {
+         const tab = this.gBrowser.getTabForBrowser(browser);
+-        if (tab) {
+-          this._dirtyFormTabs.delete(tab);
++        if (!tab) {
++          return;
++        }
++        this._dirtyFormTabs.delete(tab);
++        if (/^https?:/i.test(this.#getTabURL(tab))) {
++          this._pendingTabURLs.delete(tab);
++        }
++        if (
++          tab === this.gBrowser.selectedTab &&
++          this._exclusionsPopup?.isOpen
++        ) {
++          this._exclusionsPopup.handleLocationChange();
+         }
+       },
+     };
+@@ -650,6 +694,7 @@ export class PersonalTabSuspensionManager {
+     this._tabState.clear();
+     this._dirtyFormTabs.clear();
+     this._nativePreparedState.clear();
++    this._pendingTabURLs.clear();
+     this._onSuspendedTabRestored = null;
+   }
+ 
+@@ -1178,6 +1223,19 @@ export class PersonalTabSuspensionManager {
+         ""
+       );
+     }
++    const pending = this._pendingTabURLs.get(tab);
++    if (pending) {
++      return pending;
++    }
++    const browsingContext = tab.linkedBrowser?.browsingContext;
++    if (browsingContext?.sessionHistory?.count === 0) {
++      const loading = browsingContext.nonWebControlledLoadingURI;
++      const loadingURL =
++        typeof loading === "string" ? loading : loading?.spec || "";
++      if (/^https?:/i.test(loadingURL)) {
++        return loadingURL;
++      }
++    }
+     return this.#getTabURL(tab);
+   }
+ 
+@@ -1301,7 +1359,10 @@ export class PersonalTabSuspensionManager {
+   #getContextTriggerTab(popup) {
+     const trigger = popup?.triggerNode;
+     const triggerTab =
+-      trigger?.tab || trigger?.closest?.("tab") || trigger?._personalTab;
++      trigger?.tab ||
++      trigger?.closest?.("tab") ||
++      trigger?._personalTab ||
++      popup?._personalTriggerTab;
+     if (triggerTab) {
+       return triggerTab;
+     }
+@@ -1315,7 +1376,10 @@ export class PersonalTabSuspensionManager {
+   #getContextTabs(popup) {
+     const trigger = popup.triggerNode;
+     const triggerTab =
+-      trigger?.tab || trigger?.closest?.("tab") || trigger?._personalTab;
++      trigger?.tab ||
++      trigger?.closest?.("tab") ||
++      trigger?._personalTab ||
++      popup?._personalTriggerTab;
+     if (triggerTab) {
+       return triggerTab.multiselected
+         ? [...this.gBrowser.selectedTabs]
+diff --git a/browser/components/personal/content/personal-tabs.css b/browser/components/personal/content/personal-tabs.css
+index b210bf345bfe..a9744bdfc363 100644
+--- a/browser/components/personal/content/personal-tabs.css
++++ b/browser/components/personal/content/personal-tabs.css
+@@ -391,6 +391,15 @@
+   outline-offset: -1px;
+ }
+ 
++.personal-suspend-exclusions-remove-icon {
++  display: block;
++  width: 12px;
++  height: 12px;
++  pointer-events: none;
++  -moz-context-properties: fill;
++  fill: currentColor;
++}
++
+ @media -moz-pref("browser.personal.tabs.style", "square") {
+   :root {
+     --tab-border-radius: 0px;
+diff --git a/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css b/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css
+index ce9ca107508d..86fb3c14d94a 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css
++++ b/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css
+@@ -152,6 +152,15 @@
+   background-color: color-mix(in srgb, currentColor 13%, transparent);
+ }
+ 
++.exclusions-remove-icon {
++  display: block;
++  inline-size: 12px;
++  block-size: 12px;
++  pointer-events: none;
++  -moz-context-properties: fill;
++  fill: currentColor;
++}
++
+ .exclusions-empty {
+   color: var(--text-color-deemphasized, inherit);
+   font-size: 0.92em;
+diff --git a/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs b/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs
+index 28506d4772a3..fc56f235176b 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs
+@@ -5,6 +5,7 @@
+ import { html } from "chrome://global/content/vendor/lit.all.mjs";
+ import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
+ import {
++  domainMatchesRule,
+   normalizeDomainInput,
+   normalizeExcludedDomains,
+ } from "chrome://browser/content/personal/personal-tab-suspension-rules.mjs";
+@@ -64,7 +65,7 @@ export class NimbusFoxSuspendExclusions extends MozBaseInputElement {
+       return;
+     }
+     const domains = this.domains;
+-    if (domains.includes(domain)) {
++    if (domains.some(rule => domainMatchesRule(domain, rule))) {
+       this._error = "duplicate";
+       return;
+     }
+@@ -148,7 +149,11 @@ export class NimbusFoxSuspendExclusions extends MozBaseInputElement {
+                       ?disabled=${disabled}
+                       @click=${() => this.#removeDomain(domain)}
+                     >
+-                      ×
++                      <img
++                        class="exclusions-remove-icon"
++                        src="chrome://global/skin/icons/close.svg"
++                        alt=""
++                      />
+                     </button>
+                   </div>
+                 `
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 7ea1eccb0580..57b3c0e58cb8 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -532,7 +532,7 @@ personal-suspend-exclusions-remove =
+     .title = Remove { $domain } from exceptions
+     .aria-label = Remove { $domain } from exceptions
+ personal-suspend-exclusions-invalid = Enter a valid domain, for example example.com
+-personal-suspend-exclusions-duplicate = This domain is already in the list
++personal-suspend-exclusions-duplicate = This domain is already excluded
+ personal-appmenuitem-new-private-tab =
+     .label = New private tab
+ personal-menu-file-new-private-tab =

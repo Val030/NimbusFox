@@ -1,0 +1,810 @@
+From 19ee792f5fd84013f4ea403fb17444953c8a8547 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 22:08:53 +0300
+Subject: [PATCH 112/158] Add per-group bookmarks toolbar folder with slide
+ transition
+
+---
+ browser/base/content/browser-places.js        |  11 +-
+ .../content/personal-group-bookmarks.mjs      | 378 ++++++++++++++++++
+ .../personal/content/personal-groups-ui.mjs   |  95 +++++
+ .../personal/content/personal-groups.css      |  34 ++
+ .../personal/content/personal-sync-groups.mjs |  20 +
+ .../personal/content/personal-tab-groups.mjs  |  34 ++
+ browser/components/personal/jar.mn            |   1 +
+ .../sessionstore/TabGroupState.sys.mjs        |   8 +
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |   6 +
+ browser/locales/en-US/browser/personal.ftl    |   4 +
+ 10 files changed, 588 insertions(+), 3 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-group-bookmarks.mjs
+
+diff --git a/browser/base/content/browser-places.js b/browser/base/content/browser-places.js
+index 844f2f378ab7..f806690ba0f9 100644
+--- a/browser/base/content/browser-places.js
++++ b/browser/base/content/browser-places.js
+@@ -1195,11 +1195,15 @@ var PlacesToolbarHelper = {
+       return;
+     }
+ 
+-    new PlacesToolbar(
+-      `place:parent=${PlacesUtils.bookmarks.toolbarGuid}`,
++    const placesUrl =
++      window.PersonalTabGroups?.getBookmarksToolbarPlace?.() ||
++      `place:parent=${PlacesUtils.bookmarks.toolbarGuid}`;
++    const placesView = new PlacesToolbar(
++      placesUrl,
+       document.getElementById("PlacesToolbarItems"),
+       viewElt
+     );
++    window.PersonalTabGroups?.bookmarks?.onToolbarViewCreated?.(placesView);
+ 
+     if (toolbar.id == "PersonalToolbar") {
+       // We just created a new view, thus we must check again the empty toolbar
+@@ -2323,7 +2327,8 @@ var BookmarkingUI = {
+     let otherBookmarks = document.getElementById("OtherBookmarks");
+     if (
+       !SHOW_OTHER_BOOKMARKS ||
+-      placement?.area != CustomizableUI.AREA_BOOKMARKS
++      placement?.area != CustomizableUI.AREA_BOOKMARKS ||
++      window.PersonalTabGroups?.isBookmarksToolbarCustom?.()
+     ) {
+       if (otherBookmarks) {
+         otherBookmarks.hidden = true;
+diff --git a/browser/components/personal/content/personal-group-bookmarks.mjs b/browser/components/personal/content/personal-group-bookmarks.mjs
+new file mode 100644
+index 000000000000..3c59531a7b12
+--- /dev/null
++++ b/browser/components/personal/content/personal-group-bookmarks.mjs
+@@ -0,0 +1,378 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++const { PlacesUtils } = ChromeUtils.importESModule(
++  "resource://gre/modules/PlacesUtils.sys.mjs"
++);
++
++export const ATTR_GROUP_BOOKMARKS_FOLDER =
++  "personal-bookmarks-toolbar-folder";
++
++const SLIDE_DURATION_MS = 200;
++const SLIDE_EASING = "cubic-bezier(0.2, 0, 0, 1)";
++
++export function normalizeBookmarksFolderGuid(value) {
++  return typeof value === "string" ? value.trim() : "";
++}
++
++export function getGroupBookmarksFolder(group) {
++  if (!group?.isConnected) {
++    return "";
++  }
++  return normalizeBookmarksFolderGuid(
++    group.getAttribute(ATTR_GROUP_BOOKMARKS_FOLDER)
++  );
++}
++
++export function setGroupBookmarksFolderAttr(group, value) {
++  if (!group?.isConnected) {
++    return false;
++  }
++  const guid = normalizeBookmarksFolderGuid(value);
++  if (guid === getGroupBookmarksFolder(group)) {
++    return false;
++  }
++  if (guid) {
++    group.setAttribute(ATTR_GROUP_BOOKMARKS_FOLDER, guid);
++  } else {
++    group.removeAttribute(ATTR_GROUP_BOOKMARKS_FOLDER);
++  }
++  return true;
++}
++
++export async function isBookmarksFolderAvailable(guid) {
++  const normalized = normalizeBookmarksFolderGuid(guid);
++  if (!normalized) {
++    return false;
++  }
++  try {
++    const node = await PlacesUtils.bookmarks.fetch(normalized);
++    return node?.type === PlacesUtils.bookmarks.TYPE_FOLDER;
++  } catch (error) {
++    return false;
++  }
++}
++
++export async function listBookmarkFolders() {
++  let tree = null;
++  try {
++    tree = await PlacesUtils.promiseBookmarksTree(
++      PlacesUtils.bookmarks.rootGuid,
++      {
++        excludeItemsCallback: item =>
++          item.typeCode !== PlacesUtils.bookmarks.TYPE_FOLDER,
++      }
++    );
++  } catch (error) {
++    return [];
++  }
++  if (!tree) {
++    return [];
++  }
++  const toolbarGuid = PlacesUtils.bookmarks.toolbarGuid;
++  const tagsGuid = PlacesUtils.bookmarks.tagsGuid;
++  const folders = [];
++  const visit = (node, depth) => {
++    for (const child of node.children || []) {
++      if (
++        !child?.guid ||
++        child.guid === tagsGuid ||
++        child.typeCode !== PlacesUtils.bookmarks.TYPE_FOLDER
++      ) {
++        continue;
++      }
++      if (child.guid === toolbarGuid) {
++        visit(child, depth);
++        continue;
++      }
++      folders.push({
++        guid: child.guid,
++        title: child.title || child.guid,
++        depth,
++      });
++      visit(child, depth + 1);
++    }
++  };
++  visit(tree, 0);
++  return folders;
++}
++
++function toolbarPlace(guid) {
++  return `place:parent=${guid}`;
++}
++
++export class PersonalGroupBookmarks {
++  constructor(manager) {
++    this.manager = manager;
++    this._view = null;
++    this._currentGuid = PlacesUtils.bookmarks.toolbarGuid;
++    this._customActive = false;
++    this._lastGroupId = null;
++    this._applyToken = 0;
++    this._slideLayers = [];
++    this._slideAnimations = [];
++    this._slideScrollbox = null;
++    this._handlers = null;
++  }
++
++  get isCustomFolderActive() {
++    return this._customActive;
++  }
++
++  init() {
++    if (this._handlers) {
++      return;
++    }
++    this._handlers = {
++      toolbarvisibilitychange: () => this.applyActiveGroup({ animate: false }),
++      unload: () => this.destroy(),
++    };
++    for (const [type, listener] of Object.entries(this._handlers)) {
++      window.addEventListener(
++        type,
++        listener,
++        type === "unload" ? { once: true } : false
++      );
++    }
++    const toolbar = document.getElementById("PlacesToolbar");
++    if (toolbar?._placesView) {
++      this.onToolbarViewCreated(toolbar._placesView);
++    } else {
++      this.applyActiveGroup({ animate: false });
++    }
++  }
++
++  destroy() {
++    this._applyToken++;
++    this.#finishSlide();
++    if (!this._handlers) {
++      return;
++    }
++    const handlers = this._handlers;
++    this._handlers = null;
++    for (const [type, listener] of Object.entries(handlers)) {
++      if (type !== "unload") {
++        window.removeEventListener(type, listener);
++      }
++    }
++    this._view = null;
++  }
++
++  getInitialPlace() {
++    return toolbarPlace(this._currentGuid);
++  }
++
++  onToolbarViewCreated(view) {
++    if (!view) {
++      return;
++    }
++    this._view = view;
++    this.applyActiveGroup({ animate: false });
++  }
++
++  onActiveGroupChanged() {
++    this.applyActiveGroup({ animate: true });
++  }
++
++  onGroupSettingsChanged(group) {
++    if (group && group === this.manager.activeGroup) {
++      this.applyActiveGroup({ animate: true });
++    }
++  }
++
++  async #resolveEffectiveFolder(group) {
++    const stored = getGroupBookmarksFolder(group);
++    const toolbarGuid = PlacesUtils.bookmarks.toolbarGuid;
++    if (!stored) {
++      return { guid: toolbarGuid, custom: false };
++    }
++    if (stored === toolbarGuid) {
++      return { guid: toolbarGuid, custom: false };
++    }
++    if (await isBookmarksFolderAvailable(stored)) {
++      return { guid: stored, custom: true };
++    }
++    return { guid: toolbarGuid, custom: false };
++  }
++
++  #getView() {
++    if (this._view && this._view._isAlive) {
++      return this._view;
++    }
++    const toolbar = document.getElementById("PlacesToolbar");
++    if (toolbar?._placesView?._isAlive) {
++      this._view = toolbar._placesView;
++      return this._view;
++    }
++    return null;
++  }
++
++  #prefersReducedMotion() {
++    try {
++      return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
++    } catch (error) {
++      return false;
++    }
++  }
++
++  #updateOtherBookmarks() {
++    const other = document.getElementById("OtherBookmarks");
++    if (this._customActive) {
++      if (other) {
++        other.hidden = true;
++      }
++      return;
++    }
++    if (other) {
++      other.hidden = true;
++    }
++    window.BookmarkingUI?.maybeShowOtherBookmarksFolder?.().catch(
++      console.error
++    );
++  }
++
++  #directionForGroup(group) {
++    const groups = [...(this.manager.groups || [])];
++    const newIndex = groups.indexOf(group);
++    const oldIndex = this._lastGroupId
++      ? groups.findIndex(item => item.id === this._lastGroupId)
++      : -1;
++    if (oldIndex >= 0 && newIndex >= 0 && newIndex < oldIndex) {
++      return -1;
++    }
++    return 1;
++  }
++
++  #createSlideLayer(items, rect) {
++    const layer = document.createXULElement("hbox");
++    layer.className = "personal-bookmarks-slide-layer";
++    layer.setAttribute("role", "presentation");
++    layer.style.left = `${rect.left}px`;
++    layer.style.top = `${rect.top}px`;
++    layer.style.width = `${rect.width}px`;
++    layer.style.height = `${rect.height}px`;
++    for (const item of items) {
++      layer.append(item);
++    }
++    document.documentElement.append(layer);
++    return layer;
++  }
++
++  #finishSlide() {
++    for (const animation of this._slideAnimations) {
++      try {
++        animation.cancel();
++      } catch (error) {
++        // Animation may already be finished.
++      }
++    }
++    this._slideAnimations = [];
++    for (const layer of this._slideLayers) {
++      layer.remove();
++    }
++    this._slideLayers = [];
++    if (this._slideScrollbox) {
++      this._slideScrollbox.style.visibility = "";
++      this._slideScrollbox = null;
++    }
++  }
++
++  async #runSlide(oldItems, oldRect, scrollbox, direction, token) {
++    const newItems = [...scrollbox.children].map(item => item.cloneNode(true));
++    const width = oldRect.width;
++    const offset = direction >= 0 ? width : -width;
++    const oldLayer = this.#createSlideLayer(oldItems, oldRect);
++    const newLayer = this.#createSlideLayer(newItems, oldRect);
++    newLayer.style.transform = `translateX(${offset}px)`;
++    this._slideLayers = [oldLayer, newLayer];
++    this._slideScrollbox = scrollbox;
++    scrollbox.style.visibility = "hidden";
++    let animations = [];
++    try {
++      animations = [
++        oldLayer.animate(
++          [{ transform: "translateX(0)" }, { transform: `translateX(${-offset}px)` }],
++          { duration: SLIDE_DURATION_MS, easing: SLIDE_EASING }
++        ),
++        newLayer.animate(
++          [{ transform: `translateX(${offset}px)` }, { transform: "translateX(0)" }],
++          { duration: SLIDE_DURATION_MS, easing: SLIDE_EASING }
++        ),
++      ];
++      this._slideAnimations = animations;
++      await Promise.allSettled(animations.map(animation => animation.finished));
++    } catch (error) {
++      // Ignore animation cancellation.
++    }
++    if (this._applyToken === token) {
++      this.#finishSlide();
++    }
++  }
++
++  async applyActiveGroup({ animate = true } = {}) {
++    const token = ++this._applyToken;
++    this.#finishSlide();
++    const group = this.manager.activeGroup;
++    if (!group?.isConnected) {
++      return;
++    }
++    const effective = await this.#resolveEffectiveFolder(group);
++    if (token !== this._applyToken) {
++      return;
++    }
++    const direction = this.#directionForGroup(group);
++    this._lastGroupId = group.id;
++    const desiredPlace = toolbarPlace(effective.guid);
++    const view = this.#getView();
++    if (!view) {
++      this._currentGuid = effective.guid;
++      this._customActive = effective.custom;
++      this.#updateOtherBookmarks();
++      return;
++    }
++    if (view.place === desiredPlace && this._currentGuid === effective.guid) {
++      this._customActive = effective.custom;
++      this.#updateOtherBookmarks();
++      if (effective.custom) {
++        const scrollbox = view._rootElt;
++        if (scrollbox) {
++          scrollbox.style.visibility = "";
++        }
++      }
++      return;
++    }
++    const scrollbox = view._rootElt;
++    let oldItems = null;
++    let oldRect = null;
++    if (
++      animate &&
++      scrollbox?.isConnected &&
++      !this.#prefersReducedMotion() &&
++      view.place &&
++      scrollbox.children.length
++    ) {
++      const rect = scrollbox.getBoundingClientRect();
++      if (rect.width > 1 && rect.height > 1) {
++        oldRect = rect;
++        oldItems = [...scrollbox.children].map(item => item.cloneNode(true));
++      }
++    }
++    this._customActive = effective.custom;
++    this.#updateOtherBookmarks();
++    this._currentGuid = effective.guid;
++    view.place = desiredPlace;
++    try {
++      await view.promiseRebuilt();
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot rebuild bookmarks toolbar", error);
++    }
++    if (token !== this._applyToken) {
++      return;
++    }
++    this.#updateOtherBookmarks();
++    if (oldItems && oldRect && scrollbox?.isConnected) {
++      await this.#runSlide(oldItems, oldRect, scrollbox, direction, token);
++    }
++  }
++}
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index a50c54467cef..d73214408d0e 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -14,6 +14,11 @@ import {
+   isUsableDownloadDir,
+   normalizeGroupDownloadDir,
+ } from "chrome://browser/content/personal/personal-group-downloads.mjs";
++import {
++  isBookmarksFolderAvailable,
++  listBookmarkFolders,
++  normalizeBookmarksFolderGuid,
++} from "chrome://browser/content/personal/personal-group-bookmarks.mjs";
+ 
+ const XHTML_NS = "http://www.w3.org/1999/xhtml";
+ 
+@@ -7006,6 +7011,94 @@ export class PersonalGroupsUI {
+       updateDownloadUi();
+     });
+     updateDownloadUi();
++    const bookmarksLabel = l10n(
++      h("div", { class: "personal-dialog-field-label" }),
++      "personal-groups-dialog-bookmarks-toolbar",
++      "Bookmarks toolbar"
++    );
++    let bookmarksFolderGuid =
++      this.manager.getGroupBookmarksFolder?.(group) || "";
++    const bookmarksSelect = h("select", {
++      class: "personal-dialog-input personal-dialog-select personal-bookmarks-folder-select",
++    });
++    bookmarksSelect.append(
++      l10n(
++        h("option", { value: "" }),
++        "personal-groups-bookmarks-default",
++        "Bookmarks toolbar (default)"
++      )
++    );
++    const bookmarksNote = l10n(
++      h("div", { class: "personal-bookmarks-folder-note" }),
++      "personal-groups-bookmarks-unavailable",
++      "Selected folder is unavailable on this device — using the default bookmarks toolbar"
++    );
++    const updateBookmarksNote = () => {
++      const value = normalizeBookmarksFolderGuid(bookmarksFolderGuid);
++      if (!value) {
++        bookmarksNote.hidden = true;
++        return;
++      }
++      const selected = [...bookmarksSelect.options].find(
++        option => option.value === value
++      );
++      bookmarksNote.hidden = Boolean(
++        selected && selected.dataset.unavailable !== "true"
++      );
++    };
++    bookmarksSelect.addEventListener("change", () => {
++      bookmarksFolderGuid = bookmarksSelect.value;
++      updateBookmarksNote();
++    });
++    updateBookmarksNote();
++    const populateBookmarksFolders = async () => {
++      try {
++        const folders = await listBookmarkFolders();
++        if (!bookmarksSelect.isConnected) {
++          return;
++        }
++        for (const folder of folders) {
++          const option = h("option", {
++            value: folder.guid,
++            text: `${"\u00a0\u00a0".repeat(folder.depth)}${folder.title}`,
++          });
++          bookmarksSelect.append(option);
++        }
++        const stored = normalizeBookmarksFolderGuid(bookmarksFolderGuid);
++        if (stored) {
++          const found = [...bookmarksSelect.options].some(
++            option => option.value === stored
++          );
++          if (!found) {
++            const available = await isBookmarksFolderAvailable(stored);
++            if (!bookmarksSelect.isConnected) {
++              return;
++            }
++            const option = available
++              ? h("option", { value: stored, text: stored })
++              : l10n(
++                  h("option", { value: stored }),
++                  "personal-groups-bookmarks-unavailable-option",
++                  "Unavailable folder"
++                );
++            if (!available) {
++              option.dataset.unavailable = "true";
++            }
++            bookmarksSelect.append(option);
++          }
++          bookmarksSelect.value = stored;
++        }
++        updateBookmarksNote();
++      } catch (error) {
++        // Keep the default option if the bookmark tree cannot be read.
++      }
++    };
++    const bookmarksBlock = h("div", { class: "personal-dialog-field-block" }, [
++      bookmarksLabel,
++      bookmarksSelect,
++      bookmarksNote,
++    ]);
++    populateBookmarksFolders();
+     const footer = h("div", { class: "personal-dialog-footer" });
+     const deleteButton = l10n(
+       h("button", {
+@@ -7045,6 +7138,7 @@ export class PersonalGroupsUI {
+         this.manager.setPinnedToPanel(group, pinnedInput.checked);
+         this.manager.setGroupNoSuspend?.(group, noSuspendInput.checked);
+         this.manager.setGroupDownloadDir?.(group, downloadDir);
++        this.manager.setGroupBookmarksFolder?.(group, bookmarksFolderGuid);
+         this.manager.showCounts = countsInput.checked;
+         if (containerChanged) {
+           await this.manager.setGroupContainer(group, targetContainer);
+@@ -7085,6 +7179,7 @@ export class PersonalGroupsUI {
+       countsLabel,
+       noSuspendLabel,
+       downloadBlock,
++      bookmarksBlock,
+       footer
+     );
+     input.focus();
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index cde97ff62649..1c3c468b6963 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1699,6 +1699,40 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   gap: 8px;
+ }
+ 
++.personal-dialog-field-block {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  min-width: 0;
++}
++
++.personal-bookmarks-folder-note {
++  color: light-dark(#b3151b, #ff9aa0);
++  font-size: 0.9em;
++  line-height: 1.35;
++}
++
++.personal-bookmarks-folder-note[hidden] {
++  display: none;
++}
++
++.personal-bookmarks-slide-layer {
++  position: fixed;
++  z-index: 10000;
++  display: flex;
++  align-items: center;
++  overflow: hidden;
++  pointer-events: none;
++  contain: layout paint;
++  will-change: transform;
++}
++
++.personal-bookmarks-slide-layer
++  > .bookmark-item
++  > .toolbarbutton-icon[label]:not([label=""]) {
++  margin-inline-end: var(--space-xsmall);
++}
++
+ 
+ /* Tab folders (stacks) inside personal groups. */
+ 
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 6ad29461f4b5..58fcd723d7cd 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -65,6 +65,12 @@ import {
+   normalizeGroupDownloadDir,
+   setGroupDownloadDirAttr,
+ } from "chrome://browser/content/personal/personal-group-downloads.mjs";
++import {
++  ATTR_GROUP_BOOKMARKS_FOLDER,
++  getGroupBookmarksFolder,
++  normalizeBookmarksFolderGuid,
++  setGroupBookmarksFolderAttr,
++} from "chrome://browser/content/personal/personal-group-bookmarks.mjs";
+ import {
+   ATTR_STACKS,
+   getTabStackId,
+@@ -396,6 +402,7 @@ export function collectLocalSnapshot(manager) {
+         : group.getAttribute(ATTR_PINNED_TO_PANEL) !== "false",
+       noSuspend: group.hasAttribute(ATTR_GROUP_NO_SUSPEND),
+       downloadDir: getGroupDownloadDir(group),
++      bookmarksToolbarFolder: getGroupBookmarksFolder(group),
+       containerId: groupContainerSyncId,
+       // Order is the position among synced groups, independent of local-only
+       // groups that stay on this device.
+@@ -457,6 +464,12 @@ function createCloudGroup(manager, cloudId, groupRecord) {
+   if (downloadDir) {
+     group.setAttribute(ATTR_GROUP_DOWNLOAD_DIR, downloadDir);
+   }
++  const bookmarksFolder = normalizeBookmarksFolderGuid(
++    groupRecord.bookmarksToolbarFolder
++  );
++  if (bookmarksFolder) {
++    group.setAttribute(ATTR_GROUP_BOOKMARKS_FOLDER, bookmarksFolder);
++  }
+   if (cloudId === "main") {
+     group.setAttribute(ATTR_MAIN_GROUP, "true");
+   }
+@@ -507,6 +520,12 @@ function updateCloudGroup(manager, group, record, cloudId) {
+   if (setGroupDownloadDirAttr(group, downloadDir)) {
+     manager.downloads?.applyGroup?.(group);
+   }
++  const bookmarksFolder = normalizeBookmarksFolderGuid(
++    groupRecord.bookmarksToolbarFolder
++  );
++  if (setGroupBookmarksFolderAttr(group, bookmarksFolder)) {
++    manager.bookmarks?.onGroupSettingsChanged?.(group);
++  }
+   const wantDefaultLabel = Boolean(groupRecord.defaultLabel);
+   if (wantDefaultLabel) {
+     if (!group.hasAttribute(ATTR_DEFAULT_LABEL)) {
+@@ -1150,6 +1169,7 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+       manager.normalizePinnedTabOrder?.();
+       manager.ensureValidActiveGroupAfterSync();
+       manager.downloads?.applyAll?.();
++      manager.bookmarks?.applyActiveGroup?.({ animate: false });
+       manager.ui?.scheduleUpdate?.();
+     }
+   }
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 1e3e8fb304bd..f69509d0501c 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -4,6 +4,11 @@ import {
+   getGroupDownloadDir as readGroupDownloadDir,
+   setGroupDownloadDirAttr,
+ } from "chrome://browser/content/personal/personal-group-downloads.mjs";
++import {
++  PersonalGroupBookmarks,
++  getGroupBookmarksFolder as readGroupBookmarksFolder,
++  setGroupBookmarksFolderAttr,
++} from "chrome://browser/content/personal/personal-group-bookmarks.mjs";
+ import { PersonalSync } from "chrome://browser/content/personal/personal-sync.mjs";
+ import { PersonalPrivateTabs } from "chrome://browser/content/personal/personal-private-tabs.mjs";
+ import {
+@@ -93,6 +98,7 @@ class PersonalTabGroupsManager {
+     this.ui = null;
+     this.sync = null;
+     this.downloads = null;
++    this.bookmarks = null;
+     this.initialized = false;
+     this.switching = false;
+     this.suppressEvents = 0;
+@@ -223,6 +229,31 @@ class PersonalTabGroupsManager {
+     return true;
+   }
+ 
++  getGroupBookmarksFolder(group) {
++    return readGroupBookmarksFolder(group);
++  }
++
++  setGroupBookmarksFolder(group, guid) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    if (!setGroupBookmarksFolderAttr(group, guid)) {
++      return false;
++    }
++    this.bookmarks?.onGroupSettingsChanged(group);
++    this.sync?.notifyLocalChange();
++    this.ui?.scheduleUpdate();
++    return true;
++  }
++
++  getBookmarksToolbarPlace() {
++    return this.bookmarks?.getInitialPlace?.() || "";
++  }
++
++  isBookmarksToolbarCustom() {
++    return Boolean(this.bookmarks?.isCustomFolderActive);
++  }
++
+   setGroupIcon(group, icon) {
+     if (!group?.isConnected) {
+       return false;
+@@ -2780,6 +2811,8 @@ class PersonalTabGroupsManager {
+     this.#attachListeners();
+     this.downloads = new PersonalGroupDownloads(this);
+     this.downloads.init();
++    this.bookmarks = new PersonalGroupBookmarks(this);
++    this.bookmarks.init();
+     this.privateTabs.init();
+     this.#cleanupAllStacks();
+     this.ensureSelectedStackExpanded();
+@@ -4389,6 +4422,7 @@ class PersonalTabGroupsManager {
+       }
+       this.activeGroup = group;
+       this.#updateGroupPresentation();
++      this.bookmarks?.onActiveGroupChanged?.(group);
+       if (!skipSelect) {
+         let target = this.lastTabByGroup.get(group.id);
+         if (
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 4090a07f1ba7..773a90e87b11 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -5,6 +5,7 @@
+ browser.jar:
+   content/browser/personal/personal-tab-groups.mjs       (content/personal-tab-groups.mjs)
+   content/browser/personal/personal-group-downloads.mjs  (content/personal-group-downloads.mjs)
++  content/browser/personal/personal-group-bookmarks.mjs  (content/personal-group-bookmarks.mjs)
+   content/browser/personal/personal-tab-stacks.mjs       (content/personal-tab-stacks.mjs)
+   content/browser/personal/personal-tab-suspension.mjs   (content/personal-tab-suspension.mjs)
+   content/browser/personal/personal-tab-suspension-data.mjs (content/personal-tab-suspension-data.mjs)
+diff --git a/browser/components/sessionstore/TabGroupState.sys.mjs b/browser/components/sessionstore/TabGroupState.sys.mjs
+index ca0070a17537..5f81ccf9f23d 100644
+--- a/browser/components/sessionstore/TabGroupState.sys.mjs
++++ b/browser/components/sessionstore/TabGroupState.sys.mjs
+@@ -26,6 +26,8 @@
+  *   Whether automatic suspension is disabled for this group.
+  * @property {string} [personalDownloadDir]
+  *   Per-group downloads directory override, or omitted for the default.
++ * @property {string} [personalBookmarksToolbarFolder]
++ *   Bookmark folder GUID shown in the bookmarks toolbar, or omitted for default.
+  * @property {boolean} [personalDefaultLabel]
+  *   Whether the group label is the localized automatic default name.
+  * @property {boolean} [personalMainGroup]
+@@ -154,6 +156,12 @@ class _TabGroupState {
+     if (personalDownloadDir) {
+       data.personalDownloadDir = personalDownloadDir;
+     }
++    let personalBookmarksToolbarFolder = tabGroup.getAttribute(
++      "personal-bookmarks-toolbar-folder"
++    );
++    if (personalBookmarksToolbarFolder) {
++      data.personalBookmarksToolbarFolder = personalBookmarksToolbarFolder;
++    }
+     return data;
+   }
+ 
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 23ae3debd57d..1f0994f07931 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4407,6 +4407,12 @@ export class Tabbrowser {
+     if (stateData.personalDownloadDir) {
+       group.setAttribute("personal-download-dir", stateData.personalDownloadDir);
+     }
++    if (stateData.personalBookmarksToolbarFolder) {
++      group.setAttribute(
++        "personal-bookmarks-toolbar-folder",
++        stateData.personalBookmarksToolbarFolder
++      );
++    }
+     return group;
+   }
+ 
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 1f35ceecc9cd..36c63534c416 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -37,6 +37,10 @@ personal-groups-downloads-choose = Choose folder…
+ personal-groups-downloads-reset = Reset
+ personal-groups-downloads-unavailable = Unavailable on this device — using the default folder
+ personal-groups-downloads-picker-title = Choose downloads folder for group
++personal-groups-dialog-bookmarks-toolbar = Bookmarks toolbar
++personal-groups-bookmarks-default = Bookmarks toolbar (default)
++personal-groups-bookmarks-unavailable-option = Unavailable folder
++personal-groups-bookmarks-unavailable = Selected folder is unavailable on this device — using the default bookmarks toolbar
+ personal-groups-dialog-close = Close
+ personal-groups-dialog-delete-title = Delete group?
+ personal-groups-dialog-delete-message = Delete group “{ $name }”? All tabs in this group will be closed.

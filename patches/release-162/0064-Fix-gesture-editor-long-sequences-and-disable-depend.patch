@@ -1,0 +1,346 @@
+From 4aef3702887495fa9c5f8426f78688fe1cea90f9 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 21:18:22 +0300
+Subject: [PATCH 064/158] Fix gesture editor long sequences and disable
+ dependents when gestures are off
+
+---
+ .../preferences/config/nimbus-fox.mjs         | 20 ++++++++++++++++
+ .../nimbus-fox-color-picker.css               |  5 ++++
+ .../nimbus-fox-color-picker.mjs               |  7 ++++++
+ .../nimbus-fox-gesture-editor.css             | 21 +++++++++++++----
+ .../nimbus-fox-gesture-editor.mjs             | 23 +++++++++++++++++--
+ .../nimbus-fox-width-slider.css               |  5 ++++
+ .../themes/shared/preferences/preferences.css |  6 +++++
+ 7 files changed, 81 insertions(+), 6 deletions(-)
+
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index fe2aa5379a82..ca2a1539ae99 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -106,14 +106,22 @@ Preferences.addSetting({
+   pref: PREF_GESTURES_ENABLED,
+ });
+ 
++const GESTURES_DEP_IDS = ["nimbusFoxGesturesEnabled"];
++const gesturesDependentsDisabled = ({ nimbusFoxGesturesEnabled }) =>
++  !nimbusFoxGesturesEnabled.value;
++
+ Preferences.addSetting({
+   id: "nimbusFoxGesturesTrail",
+   pref: PREF_GESTURES_SHOW_TRAIL,
++  deps: GESTURES_DEP_IDS,
++  disabled: gesturesDependentsDisabled,
+ });
+ 
+ Preferences.addSetting({
+   id: "nimbusFoxGesturesTrailThickness",
+   pref: PREF_GESTURES_TRAIL_THICKNESS,
++  deps: GESTURES_DEP_IDS,
++  disabled: gesturesDependentsDisabled,
+   get(value) {
+     return String(
+       clampTrailThickness(value ?? DEFAULT_TRAIL_THICKNESS)
+@@ -127,6 +135,8 @@ Preferences.addSetting({
+ Preferences.addSetting({
+   id: "nimbusFoxGesturesTrailColor",
+   pref: PREF_GESTURES_TRAIL_COLOR,
++  deps: GESTURES_DEP_IDS,
++  disabled: gesturesDependentsDisabled,
+   get(value) {
+     return normalizeTrailColor(value);
+   },
+@@ -138,16 +148,22 @@ Preferences.addSetting({
+ Preferences.addSetting({
+   id: "nimbusFoxGesturesHint",
+   pref: PREF_GESTURES_SHOW_HINT,
++  deps: GESTURES_DEP_IDS,
++  disabled: gesturesDependentsDisabled,
+ });
+ 
+ Preferences.addSetting({
+   id: "nimbusFoxGesturesCancelZone",
+   pref: PREF_GESTURES_SHOW_CANCEL_ZONE,
++  deps: GESTURES_DEP_IDS,
++  disabled: gesturesDependentsDisabled,
+ });
+ 
+ Preferences.addSetting({
+   id: "nimbusFoxGesturesSensitivity",
+   pref: PREF_GESTURES_SENSITIVITY,
++  deps: GESTURES_DEP_IDS,
++  disabled: gesturesDependentsDisabled,
+   get(value) {
+     return String(
+       clampGestureThreshold(value ?? DEFAULT_GESTURE_THRESHOLD)
+@@ -161,11 +177,15 @@ Preferences.addSetting({
+ Preferences.addSetting({
+   id: "nimbusFoxGesturesBlacklist",
+   pref: PREF_GESTURES_BLACKLIST,
++  deps: GESTURES_DEP_IDS,
++  disabled: gesturesDependentsDisabled,
+ });
+ 
+ Preferences.addSetting({
+   id: "nimbusFoxGestureMap",
+   pref: PREF_GESTURES_MAP,
++  deps: GESTURES_DEP_IDS,
++  disabled: gesturesDependentsDisabled,
+   get(value) {
+     return serializeGestureMap(value);
+   },
+diff --git a/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css
+index ea98b8fdc35b..f8bb553b3db0 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css
++++ b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css
+@@ -10,6 +10,11 @@
+   min-block-size: var(--input-height, 32px);
+ }
+ 
++:host(:state(disabled)) .color-row {
++  opacity: var(--button-opacity-disabled, 0.5);
++  pointer-events: none;
++}
++
+ #input {
+   inline-size: 48px;
+   block-size: 28px;
+diff --git a/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs
+index 6ce38711030c..4a5c60bc2d18 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs
+@@ -44,6 +44,13 @@ export class NimbusFoxColorPicker extends MozBaseInputElement {
+     this._invalid = false;
+   }
+ 
++  inputStylesTemplate() {
++    return html`<link
++      rel="stylesheet"
++      href="chrome://browser/content/preferences/widgets/nimbus-fox-color-picker.css"
++    />`;
++  }
++
+   get displayColor() {
+     return FULL_COLOR_PATTERN.test(this.value || "")
+       ? this.value.toLowerCase()
+diff --git a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+index b4c23d67a74f..9a308d084f97 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
++++ b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+@@ -17,18 +17,25 @@
+ 
+ .gesture-row {
+   display: grid;
+-  grid-template-columns: auto minmax(0, 1.35fr) minmax(0, 1.15fr) auto;
++  grid-template-columns: 7.8em minmax(0, 1.35fr) minmax(0, 1.15fr) auto;
+   align-items: center;
+   gap: var(--space-xsmall, 4px);
+   min-block-size: 32px;
+ }
+ 
+ .gesture-sequence {
+-  min-inline-size: 1.7em;
+   font-size: 1.15em;
+   letter-spacing: 0.08em;
+   font-weight: 600;
+   white-space: nowrap;
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++
++:host(:state(disabled)) .gesture-rows,
++:host(:state(disabled)) .gesture-footer {
++  opacity: var(--button-opacity-disabled, 0.5);
++  pointer-events: none;
+ }
+ 
+ .gesture-remove {
+@@ -100,7 +107,7 @@
+ 
+ #gesture-capture {
+   display: block;
+-  inline-size: clamp(240px, 38vh, 320px);
++  inline-size: clamp(220px, 36vh, 320px);
+   max-inline-size: 100%;
+   block-size: auto;
+   aspect-ratio: 1 / 1;
+@@ -124,9 +131,15 @@
+   visibility: visible;
+ }
+ 
++.gesture-dialog-sequence-row {
++  display: flex;
++  align-items: center;
++  min-block-size: 1.6em;
++}
++
+ .gesture-dialog-controls {
+   display: grid;
+-  grid-template-columns: 3.6em minmax(0, 1.2fr) minmax(0, 1fr);
++  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+   align-items: center;
+   gap: var(--space-xsmall, 4px);
+ }
+diff --git a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+index bafed82c5e97..96dda4da5964 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+@@ -58,6 +58,10 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+   }
+ 
+   updated() {
++    if ((this.disabled || this.parentDisabled) && this._dialogOpen) {
++      this.#closeDialog();
++      return;
++    }
+     const canvas = this.renderRoot?.querySelector("#gesture-capture");
+     if (canvas && this._capturePoints.length) {
+       this.#drawCapture(canvas, this._capturePoints);
+@@ -326,10 +330,12 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+   }
+ 
+   #optionSelect(item, index) {
++    const disabled = this.disabled || this.parentDisabled;
+     if (item.action === "reload") {
+       return html`<moz-select
+         class="gesture-option-select gesture-reload-mode"
+         .value=${item.bypassCache ? "bypass" : "normal"}
++        ?disabled=${disabled}
+         @change=${event => this.#changeReloadMode(index, event.target.value)}
+       >
+         ${RELOAD_MODE_OPTIONS.map(
+@@ -345,6 +351,7 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+       return html`<moz-select
+         class="gesture-option-select gesture-close-target"
+         .value=${item.closeTarget || "default"}
++        ?disabled=${disabled}
+         @change=${event => this.#changeCloseTarget(index, event.target.value)}
+       >
+         ${CLOSE_TARGET_OPTIONS.map(
+@@ -360,10 +367,12 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+   }
+ 
+   #captureOptionSelect() {
++    const disabled = this.disabled || this.parentDisabled;
+     if (this._captureAction === "reload") {
+       return html`<moz-select
+         class="capture-option gesture-capture-reload"
+         .value=${this._captureBypassCache ? "bypass" : "normal"}
++        ?disabled=${disabled}
+         @change=${event => {
+           this._captureBypassCache = event.target.value === "bypass";
+         }}
+@@ -381,6 +390,7 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+       return html`<moz-select
+         class="capture-option gesture-capture-close"
+         .value=${this._captureCloseTarget}
++        ?disabled=${disabled}
+         @change=${event => {
+           this._captureCloseTarget = event.target.value;
+         }}
+@@ -406,6 +416,7 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+ 
+   #dialogTemplate() {
+     const duplicate = this.#hasDuplicate();
++    const disabled = this.disabled || this.parentDisabled;
+     return html`
+       <dialog
+         class="gesture-dialog"
+@@ -446,13 +457,16 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+             aria-live="polite"
+             data-l10n-id="personal-gesture-duplicate"
+           ></p>
+-          <div class="gesture-dialog-controls">
++          <div class="gesture-dialog-sequence-row">
+             <span class="capture-sequence"
+               >${formatGesture(this._captureSequence) || "—"}</span
+             >
++          </div>
++          <div class="gesture-dialog-controls">
+             <moz-select
+               class="gesture-capture-action"
+               .value=${this._captureAction}
++              ?disabled=${disabled}
+               @change=${event => {
+                 this._captureAction = event.target.value;
+                 if (this._captureAction === "reload") {
+@@ -475,7 +489,7 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+             <moz-button
+               id="gesture-dialog-save"
+               data-l10n-id="personal-gesture-dialog-save"
+-              ?disabled=${!this._captureSequence}
++              ?disabled=${disabled || !this._captureSequence}
+               @click=${() => this.#saveDialog()}
+             ></moz-button>
+           </div>
+@@ -486,6 +500,7 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+ 
+   inputTemplate() {
+     const gestures = this.gestures;
++    const disabled = this.disabled || this.parentDisabled;
+     return html`
+       <div class="gesture-editor">
+         <div class="gesture-rows">
+@@ -499,6 +514,7 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+                     <moz-select
+                       class="gesture-action-select"
+                       .value=${item.action}
++                      ?disabled=${disabled}
+                       @change=${event =>
+                         this.#changeAction(index, event.target.value)}
+                     >
+@@ -508,6 +524,7 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+                     <moz-button
+                       class="gesture-remove"
+                       data-l10n-id="personal-gesture-editor-remove"
++                      ?disabled=${disabled}
+                       @click=${() => this.#remove(index)}
+                     ></moz-button>
+                   </div>
+@@ -523,11 +540,13 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+           <moz-button
+             class="gesture-reset"
+             data-l10n-id="personal-gesture-editor-reset"
++            ?disabled=${disabled}
+             @click=${() => this.#resetDefaults()}
+           ></moz-button>
+           <moz-button
+             class="gesture-add-btn"
+             data-l10n-id="personal-gesture-editor-add"
++            ?disabled=${disabled}
+             @click=${() => this.#openDialog()}
+           ></moz-button>
+         </div>
+diff --git a/browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css b/browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css
+index 7e07e11854f8..5123da32354e 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css
++++ b/browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css
+@@ -10,6 +10,11 @@
+   min-block-size: var(--input-height);
+ }
+ 
++:host(:state(disabled)) .slider-row {
++  opacity: var(--button-opacity-disabled, 0.5);
++  pointer-events: none;
++}
++
+ #input {
+   flex: 1 1 auto;
+   width: auto;
+diff --git a/browser/themes/shared/preferences/preferences.css b/browser/themes/shared/preferences/preferences.css
+index fed7f0b39309..e3a9e1385714 100644
+--- a/browser/themes/shared/preferences/preferences.css
++++ b/browser/themes/shared/preferences/preferences.css
+@@ -120,6 +120,12 @@
+   margin-inline-start: 1px;
+ }
+ 
++/* Personal browser: the wide NimbusFox pane gives the gesture editor room for
++   max-length sequences and action options. */
++.pane-container:has(setting-pane[data-category="paneNimbusFox"]:not([hidden])) {
++  width: min(100%, 760px);
++}
++
+ #mainPrefPane {
+   width: 100%;
+ }

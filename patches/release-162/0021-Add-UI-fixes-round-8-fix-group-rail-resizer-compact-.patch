@@ -1,0 +1,145 @@
+From e9156d042cddd9364413f2bdf7ed4287e08432a4 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 09:49:04 +0300
+Subject: [PATCH 021/158] Add UI fixes round 8: fix group rail resizer compact
+ and direction behavior
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 62 +++++++++++++++----
+ 1 file changed, 51 insertions(+), 11 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index af90ee236de5..8eea24df554f 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -22,6 +22,7 @@ const CHIPS_WHEEL_DURATION = 150;
+ const CHIPS_ARROW_DURATION = 280;
+ const CHIPS_PAGE_SCROLL_RATIO = 0.75;
+ const DOUBLE_CLICK_MS = 350;
++const RESIZER_DRAG_THRESHOLD = 4;
+ const PINNED_DRAG_THRESHOLD = 4;
+ 
+ function truncateChipName(name) {
+@@ -760,13 +761,15 @@ export class PersonalGroupsUI {
+     if (!content) {
+       return hard;
+     }
+-    return Math.max(MIN_RAIL_WIDTH, Math.min(hard, content));
++    // A content-fitted rail cannot grow past its current content width; the
++    // 180px minimum applies only when there is a range to narrow.
++    return Math.max(1, Math.min(hard, content));
+   }
+ 
+   #clampRailWidth(width) {
+-    return Math.round(
+-      Math.min(this.#getMaxRailWidth(), Math.max(MIN_RAIL_WIDTH, width))
+-    );
++    const max = this.#getMaxRailWidth();
++    const min = Math.min(MIN_RAIL_WIDTH, max);
++    return Math.round(Math.min(max, Math.max(min, width)));
+   }
+ 
+   #updateRailResizerAria() {
+@@ -829,6 +832,9 @@ export class PersonalGroupsUI {
+       startWidth: rect.width,
+       rtl: direction === "rtl",
+       dragging: false,
++      lastDelta: 0,
++      clearToAuto: false,
++      baseStored: this.manager.railWidth,
+     };
+     this.railResizer.setAttribute("data-active", "true");
+     try {
+@@ -851,18 +857,24 @@ export class PersonalGroupsUI {
+     const delta = press.rtl
+       ? press.startX - event.clientX
+       : event.clientX - press.startX;
+-    const width = this.#clampRailWidth(press.startWidth + delta);
++    press.lastDelta = delta;
+     if (!press.dragging) {
+-      if (Math.abs(delta) < 2) {
++      if (Math.abs(delta) < RESIZER_DRAG_THRESHOLD) {
++        press.clearToAuto = false;
+         return;
+       }
++      const width = this.#clampRailWidth(press.startWidth + delta);
+       if (Math.abs(width - press.startWidth) < 1) {
+-        // The panel is already as wide as its content (or the 50% ceiling).
++        // The panel already fits its content (or hit the 50% ceiling).
++        // A rightward gesture still returns a stale manual cap to auto.
++        press.clearToAuto = delta > 0 && this.manager.railWidth > 0;
+         return;
+       }
+       press.dragging = true;
++      press.clearToAuto = false;
+       this.rail.setAttribute("data-resizing", "true");
+     }
++    const width = this.#clampRailWidth(press.startWidth + delta);
+     this._railCap = width;
+     this.rail.setAttribute("data-width-limited", "true");
+     this.rail.style.setProperty("--personal-groups-rail-cap", `${width}px`);
+@@ -891,7 +903,20 @@ export class PersonalGroupsUI {
+           this.rail.style.getPropertyValue("--personal-groups-rail-cap"),
+           10
+         ) || this.#clampRailWidth(press.startWidth);
+-      this.manager.railWidth = value;
++      if (press.lastDelta > 0) {
++        // Expanding rightward returns the rail to automatic content width:
++        // new groups will keep expanding it up to the 50% ceiling.
++        this.manager.railWidth = 0;
++      } else if (press.lastDelta < 0) {
++        this.manager.railWidth = Math.max(MIN_RAIL_WIDTH, value);
++      } else {
++        this.manager.railWidth = press.baseStored;
++      }
++      this.applyRailWidth();
++      return;
++    }
++    if (press.clearToAuto) {
++      this.manager.railWidth = 0;
+       this.applyRailWidth();
+       return;
+     }
+@@ -930,6 +955,7 @@ export class PersonalGroupsUI {
+     }
+     const rtl = getComputedStyle(this.rail).direction === "rtl";
+     const current = this.rail.getBoundingClientRect().width;
++    const max = this.#getMaxRailWidth();
+     let width = null;
+     switch (event.key) {
+       case "ArrowLeft":
+@@ -939,17 +965,31 @@ export class PersonalGroupsUI {
+         width = current + (rtl ? -RAIL_KEYBOARD_STEP : RAIL_KEYBOARD_STEP);
+         break;
+       case "Home":
+-        width = MIN_RAIL_WIDTH;
++        width = Math.min(MIN_RAIL_WIDTH, max);
+         break;
+       case "End":
+-        width = this.#getMaxRailWidth();
++        width = max;
+         break;
+       default:
+         return;
+     }
+     event.preventDefault();
+     event.stopPropagation();
+-    this.manager.railWidth = this.#clampRailWidth(width);
++    const clamped = this.#clampRailWidth(width);
++    if (event.key === "End" || width > current + 0.5) {
++      // Expanding returns to auto so future groups keep growing the rail.
++      this.manager.railWidth = 0;
++      this.applyRailWidth();
++      return;
++    }
++    if (clamped >= current - 0.5) {
++      if (max <= MIN_RAIL_WIDTH) {
++        this.manager.railWidth = 0;
++        this.applyRailWidth();
++      }
++      return;
++    }
++    this.manager.railWidth = Math.max(MIN_RAIL_WIDTH, clamped);
+     this.applyRailWidth();
+   }
+ 

@@ -1,0 +1,503 @@
+From 303c7a09fab02d56c116ee199e50030e4009a4ec Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 19:10:27 +0300
+Subject: [PATCH 011/158] Stage 3: localize personal browser UI and add Russian
+ language pack
+
+---
+ browser/app/profile/00-personal.js            |  13 ++
+ browser/base/content/browser.xhtml            |   1 +
+ .../personal/content/personal-groups-ui.mjs   |  52 +++++---
+ .../personal/content/personal-tab-groups.mjs  | 111 ++++++++++++++++--
+ .../sessionstore/TabGroupState.sys.mjs        |   3 +
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |   3 +
+ browser/locales/en-US/browser/personal.ftl    |  69 +++++++++++
+ browser/locales/en-US/browser/tabbrowser.ftl  |  25 ----
+ 8 files changed, 228 insertions(+), 49 deletions(-)
+ create mode 100644 browser/locales/en-US/browser/personal.ftl
+
+diff --git a/browser/app/profile/00-personal.js b/browser/app/profile/00-personal.js
+index 0d924847a39c..9c8b5975acea 100644
+--- a/browser/app/profile/00-personal.js
++++ b/browser/app/profile/00-personal.js
+@@ -81,3 +81,16 @@ pref("browser.region.update.enabled", false);
+ // Stage 2: closing the last tab of the window keeps the window open and
+ // lets the active tab group create a replacement tab in place.
+ pref("browser.tabs.closeWindowWithLastTab", false);
++
++// Localization: enable the native Firefox language picker for bundled
++// language packs, but never download langpacks from Mozilla servers.
++// An empty requested-locales list follows the operating system language;
++// Firefox negotiates it with the bundled locales and falls back to en-US.
++pref("intl.locale.requested", "");
++pref("intl.multilingual.enabled", true);
++pref("intl.multilingual.downloadEnabled", false);
++pref("intl.multilingual.liveReload", true);
++pref("intl.multilingual.liveReloadBidirectional", false);
++pref("intl.multilingual.aboutWelcome.languageMismatchEnabled", false);
++// Our Russian langpack is built locally from firefox-l10n and is unsigned.
++pref("extensions.langpacks.signatures.required", false);
+diff --git a/browser/base/content/browser.xhtml b/browser/base/content/browser.xhtml
+index 243810799443..31638665fd6a 100644
+--- a/browser/base/content/browser.xhtml
++++ b/browser/base/content/browser.xhtml
+@@ -87,6 +87,7 @@
+   <link rel="localization" href="browser/search.ftl"/>
+   <link rel="localization" href="browser/sharePanel.ftl"/>
+   <link rel="localization" href="browser/sidebarMenu.ftl"/>
++  <link rel="localization" href="browser/personal.ftl"/>
+   <link rel="localization" href="browser/tabbrowser.ftl"/>
+   <link rel="localization" href="browser/taskbartabs.ftl"/>
+   <link rel="localization" href="browser/toolbarContextMenu.ftl"/>
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index aecd3d1f0e94..186b3fc4213b 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -46,6 +46,16 @@ function l10n(el, id, fallback = "") {
+   return el;
+ }
+ 
++function l10nAttrs(el, id, fallbackAttrs = {}) {
++  for (const [name, value] of Object.entries(fallbackAttrs)) {
++    if (value !== undefined && value !== null) {
++      el.setAttribute(name, String(value));
++    }
++  }
++  el.setAttribute("data-l10n-id", id);
++  return el;
++}
++
+ function groupColorValue(color) {
+   return `var(--tab-group-${color || "gray"}, #5e6a77)`;
+ }
+@@ -213,6 +223,7 @@ export class PersonalGroupsUI {
+       "aria-expanded": String(!this.dropdownPopup?.hidden),
+       text: "▾",
+     });
++    l10nAttrs(menuButton, "personal-groups-menu-button");
+     menuButton.addEventListener("click", event => {
+       event.preventDefault();
+       event.stopPropagation();
+@@ -435,12 +446,15 @@ export class PersonalGroupsUI {
+     );
+     if (this.manager.isCloudGroup(group)) {
+       row.append(
+-        h("img", {
+-          class: "personal-row-icon personal-row-cloud",
+-          src: "chrome://browser/skin/sync.svg",
+-          alt: "",
+-          title: "Cloud group",
+-        })
++        l10nAttrs(
++          h("img", {
++            class: "personal-row-icon personal-row-cloud",
++            src: "chrome://browser/skin/sync.svg",
++            alt: "",
++            title: "Cloud group",
++          }),
++          "personal-groups-cloud-badge"
++        )
+       );
+     }
+     const pinned = this.manager.isPinnedToPanel(group);
+@@ -450,6 +464,12 @@ export class PersonalGroupsUI {
+       title: pinned ? "Unpin from panel" : "Pin to panel",
+       "aria-label": pinned ? "Unpin from panel" : "Pin to panel",
+     });
++    l10nAttrs(
++      pinButton,
++      pinned
++        ? "personal-groups-unpin-panel-tooltip"
++        : "personal-groups-pin-panel-tooltip"
++    );
+     pinButton.append(
+       h("img", {
+         class: `personal-row-icon${pinned ? "" : " personal-row-icon-muted"}`,
+@@ -471,6 +491,7 @@ export class PersonalGroupsUI {
+       "aria-label": "Group actions",
+       text: "⋮",
+     });
++    l10nAttrs(menuButton, "personal-groups-actions-tooltip");
+     menuButton.addEventListener("click", event => {
+       event.preventDefault();
+       event.stopPropagation();
+@@ -817,14 +838,17 @@ export class PersonalGroupsUI {
+       }
+     };
+     for (const color of GROUP_COLORS) {
+-      const swatch = h("button", {
+-        type: "button",
+-        class: "personal-swatch",
+-        "data-color": color,
+-        title: color,
+-        "aria-label": color,
+-        "aria-pressed": String(color === selectedColor),
+-      });
++      const swatch = l10nAttrs(
++        h("button", {
++          type: "button",
++          class: "personal-swatch",
++          "data-color": color,
++          title: color,
++          "aria-label": color,
++          "aria-pressed": String(color === selectedColor),
++        }),
++        `personal-groups-color-${color}`
++      );
+       swatch.style.setProperty("--personal-swatch-color", groupColorValue(color));
+       swatch.addEventListener("click", event => {
+         event.preventDefault();
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index becb5bfb4d25..43ffbfb4e28e 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -9,6 +9,7 @@ const PERSONAL_INACTIVE = "personal-inactive";
+ const PERSONAL_PINNED = "personal-pinned";
+ const PERSONAL_PINNED_TO_PANEL = "personal-pinned-to-panel";
+ const PERSONAL_KEEP_EMPTY = "personal-keep-empty";
++const PERSONAL_DEFAULT_LABEL = "personal-default-label";
+ const PERSONAL_CLOUD = "personal-cloud";
+ const PERSONAL_CLOUD_ID = "personal-cloud-id";
+ const PREF_SHOW_COUNTS = "browser.personal.groups.showCounts";
+@@ -23,7 +24,11 @@ class PersonalTabGroupsManager {
+     this.switching = false;
+     this.suppressEvents = 0;
+     this.lastTabByGroup = new Map();
++    this.defaultGroupLabel = DEFAULT_GROUP_LABEL;
++    this.newGroupLabel = "New group";
+     this._handlers = null;
++    this._localeObserver = null;
++    this._localeRefreshTimer = 0;
+   }
+ 
+   get groups() {
+@@ -56,11 +61,45 @@ class PersonalTabGroupsManager {
+   }
+ 
+   getGroupLabel(group) {
++    if (group?.hasAttribute(PERSONAL_DEFAULT_LABEL)) {
++      return this.defaultGroupLabel || group.defaultGroupName || DEFAULT_GROUP_LABEL;
++    }
+     const label = group?.label?.trim();
+     if (label) {
+       return label;
+     }
+-    return group?.defaultGroupName || DEFAULT_GROUP_LABEL;
++    return this.defaultGroupLabel || group?.defaultGroupName || DEFAULT_GROUP_LABEL;
++  }
++
++  async #formatL10nValue(id, fallback) {
++    try {
++      const value = await document.l10n.formatValue(id);
++      if (value?.trim()) {
++        return value.trim();
++      }
++    } catch (error) {
++      // use fallback
++    }
++    return fallback;
++  }
++
++  #scheduleLocaleRefresh() {
++    if (this._localeRefreshTimer) {
++      clearTimeout(this._localeRefreshTimer);
++    }
++    this._localeRefreshTimer = window.setTimeout(async () => {
++      this._localeRefreshTimer = 0;
++      const [defaultLabel, newLabel] = await Promise.all([
++        this.#formatL10nValue(
++          "personal-groups-default-name",
++          DEFAULT_GROUP_LABEL
++        ),
++        this.#formatL10nValue("personal-groups-new-name", "New group"),
++      ]);
++      this.defaultGroupLabel = defaultLabel;
++      this.newGroupLabel = newLabel;
++      this.ui?.scheduleUpdate();
++    }, 150);
+   }
+ 
+   async init() {
+@@ -68,10 +107,22 @@ class PersonalTabGroupsManager {
+       return;
+     }
+     this.initialized = true;
++    this.defaultGroupLabel = await this.#formatL10nValue(
++      "personal-groups-default-name",
++      DEFAULT_GROUP_LABEL
++    );
++    this.newGroupLabel = await this.#formatL10nValue(
++      "personal-groups-new-name",
++      "New group"
++    );
+     this.#normalizeGroups();
+     this.ui = new PersonalGroupsUI(this);
+     this.ui.init();
+     this.#attachListeners();
++    if (!this._localeObserver) {
++      this._localeObserver = () => this.#scheduleLocaleRefresh();
++      Services.obs.addObserver(this._localeObserver, "intl:app-locales-changed");
++    }
+     this.ui.scheduleUpdate();
+   }
+ 
+@@ -117,9 +168,10 @@ class PersonalTabGroupsManager {
+     if (!active) {
+       active = gBrowser.addTabGroup(orphanTabs, {
+         allowEmpty: !orphanTabs.length,
+-        label: DEFAULT_GROUP_LABEL,
++        label: this.defaultGroupLabel,
+         color: DEFAULT_GROUP_COLOR,
+       });
++      active?.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+     } else if (orphanTabs.length) {
+       active.addTabs(orphanTabs);
+     }
+@@ -127,12 +179,22 @@ class PersonalTabGroupsManager {
+     if (!active?.isConnected) {
+       active = gBrowser.addTabGroup([], {
+         allowEmpty: true,
+-        label: DEFAULT_GROUP_LABEL,
++        label: this.defaultGroupLabel,
+         color: DEFAULT_GROUP_COLOR,
+       });
++      active?.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+     }
+ 
+     groups = [...gBrowser.tabGroups];
++    if (
++      groups.length === 1 &&
++      active &&
++      !active.hasAttribute(PERSONAL_DEFAULT_LABEL) &&
++      active.label === "Main"
++    ) {
++      // Migrate the auto-created default group from pre-localization profiles.
++      active.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
++    }
+     for (const group of groups) {
+       this.#ensureGroupAttrs(group);
+     }
+@@ -195,6 +257,17 @@ class PersonalTabGroupsManager {
+   }
+ 
+   #detachListeners() {
++    if (this._localeObserver) {
++      Services.obs.removeObserver(
++        this._localeObserver,
++        "intl:app-locales-changed"
++      );
++      this._localeObserver = null;
++    }
++    if (this._localeRefreshTimer) {
++      clearTimeout(this._localeRefreshTimer);
++      this._localeRefreshTimer = 0;
++    }
+     if (!this._handlers) {
+       return;
+     }
+@@ -442,19 +515,24 @@ class PersonalTabGroupsManager {
+   #createDefaultGroup(initialTabs = []) {
+     const group = this.#addGroup(
+       initialTabs,
+-      DEFAULT_GROUP_LABEL,
++      this.defaultGroupLabel,
+       DEFAULT_GROUP_COLOR
+     );
+     if (group) {
++      group.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+       this.activateGroup(group);
+     }
+     return group;
+   }
+ 
+-  #addGroup(tabs = [], label = DEFAULT_GROUP_LABEL, color = DEFAULT_GROUP_COLOR) {
++  #addGroup(
++    tabs = [],
++    label = this.defaultGroupLabel,
++    color = DEFAULT_GROUP_COLOR
++  ) {
+     const group = gBrowser.addTabGroup(tabs, {
+       allowEmpty: !tabs.length,
+-      label,
++      label: label || this.defaultGroupLabel || DEFAULT_GROUP_LABEL,
+       color,
+     });
+     if (group) {
+@@ -524,7 +602,7 @@ class PersonalTabGroupsManager {
+       gBrowser.tabGroupMenu?.nextUnusedColor || DEFAULT_GROUP_COLOR;
+     const group = this.#addGroup(
+       [],
+-      label?.trim() || "New group",
++      label?.trim() || this.newGroupLabel,
+       color
+     );
+     if (group) {
+@@ -538,9 +616,22 @@ class PersonalTabGroupsManager {
+     if (!group?.isConnected) {
+       return;
+     }
+-    const newLabel = label.trim() || group.defaultGroupName;
+-    if (group.label !== newLabel) {
+-      group.label = newLabel;
++    const trimmedLabel = label.trim();
++    const currentLabel = this.getGroupLabel(group);
++    if (!trimmedLabel) {
++      group.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
++      const defaultLabel = this.defaultGroupLabel || group.defaultGroupName;
++      if (group.label !== defaultLabel) {
++        group.label = defaultLabel;
++      }
++    } else if (
++      !group.hasAttribute(PERSONAL_DEFAULT_LABEL) ||
++      trimmedLabel !== currentLabel
++    ) {
++      group.removeAttribute(PERSONAL_DEFAULT_LABEL);
++      if (group.label !== trimmedLabel) {
++        group.label = trimmedLabel;
++      }
+     }
+     if (color && group.color !== color) {
+       group.color = color;
+diff --git a/browser/components/sessionstore/TabGroupState.sys.mjs b/browser/components/sessionstore/TabGroupState.sys.mjs
+index ca4796e61039..e1e75fdca7ed 100644
+--- a/browser/components/sessionstore/TabGroupState.sys.mjs
++++ b/browser/components/sessionstore/TabGroupState.sys.mjs
+@@ -22,6 +22,8 @@
+  *   Whether this group is the active personal group workspace.
+  * @property {boolean} [personalPinnedToPanel]
+  *   Whether this group is shown as a chip on the horizontal panel.
++ * @property {boolean} [personalDefaultLabel]
++ *   Whether the group label is the localized automatic default name.
+  * @property {boolean} [personalCloud]
+  *   Reserved: whether this group is linked to a cloud account.
+  * @property {string} [personalCloudId]
+@@ -108,6 +110,7 @@ class _TabGroupState {
+       personalActive: tabGroup.hasAttribute("personal-active"),
+       personalPinnedToPanel:
+         tabGroup.getAttribute("personal-pinned-to-panel") !== "false",
++      personalDefaultLabel: tabGroup.hasAttribute("personal-default-label"),
+       saveOnWindowClose: tabGroup.saveOnWindowClose,
+     };
+     if (tabGroup.hasAttribute("personal-cloud")) {
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 765a72c41637..61ad78c789c7 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4303,6 +4303,9 @@ export class Tabbrowser {
+     if (stateData.personalActive) {
+       group.setAttribute("personal-active", "true");
+     }
++    if (stateData.personalDefaultLabel) {
++      group.setAttribute("personal-default-label", "true");
++    }
+     if (stateData.personalPinnedToPanel === false) {
+       group.setAttribute("personal-pinned-to-panel", "false");
+     }
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+new file mode 100644
+index 000000000000..dfecf5e7353b
+--- /dev/null
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -0,0 +1,69 @@
++## Personal browser: Yandex-style tab groups
++
++personal-groups-default-name = Main
++personal-groups-list-header = Tab groups
++personal-groups-new-group = + New tab group
++personal-groups-new-name = New group
++personal-groups-move-title = Move tabs to…
++personal-groups-move-empty = No other groups
++personal-groups-move-cancel = Cancel
++personal-groups-menu-rename = Rename
++personal-groups-menu-move = Move tabs to…
++personal-groups-menu-cloud-remove = Remove from cloud
++personal-groups-menu-unpin-panel = Unpin from panel
++personal-groups-menu-pin-panel = Pin to panel
++personal-groups-menu-close-tabs = Close group tabs
++personal-groups-menu-delete = Delete group
++personal-groups-menu-settings = Settings
++personal-groups-dialog-rename-title = Rename group
++personal-groups-dialog-name = Name
++personal-groups-dialog-color = Color
++personal-groups-dialog-cancel = Cancel
++personal-groups-dialog-save = Save
++personal-groups-dialog-settings-title = Group settings
++personal-groups-settings-show-counts = Show tab counts on group chips
++personal-groups-dialog-close = Close
++
++## Personal browser: accessible tooltips and color names
++
++personal-groups-menu-button =
++    .title = Tab groups and devices
++    .aria-label = Tab groups and devices
++personal-groups-cloud-badge =
++    .title = Cloud group
++personal-groups-pin-panel-tooltip =
++    .title = Pin to panel
++    .aria-label = Pin to panel
++personal-groups-unpin-panel-tooltip =
++    .title = Unpin from panel
++    .aria-label = Unpin from panel
++personal-groups-actions-tooltip =
++    .title = Group actions
++    .aria-label = Group actions
++personal-groups-color-blue =
++    .title = Blue
++    .aria-label = Blue
++personal-groups-color-purple =
++    .title = Purple
++    .aria-label = Purple
++personal-groups-color-cyan =
++    .title = Cyan
++    .aria-label = Cyan
++personal-groups-color-orange =
++    .title = Orange
++    .aria-label = Orange
++personal-groups-color-yellow =
++    .title = Yellow
++    .aria-label = Yellow
++personal-groups-color-pink =
++    .title = Pink
++    .aria-label = Pink
++personal-groups-color-green =
++    .title = Green
++    .aria-label = Green
++personal-groups-color-gray =
++    .title = Gray
++    .aria-label = Gray
++personal-groups-color-red =
++    .title = Red
++    .aria-label = Red
+diff --git a/browser/locales/en-US/browser/tabbrowser.ftl b/browser/locales/en-US/browser/tabbrowser.ftl
+index 71db055d4411..aa348870d774 100644
+--- a/browser/locales/en-US/browser/tabbrowser.ftl
++++ b/browser/locales/en-US/browser/tabbrowser.ftl
+@@ -537,28 +537,3 @@ split-view-menuitem-close-both-tabs =
+     .label = Close Both Tabs
+ 
+ ##
+-
+-## Personal browser: Yandex-style tab groups
+-
+-personal-groups-list-header = Tab groups
+-personal-groups-new-group = + New tab group
+-personal-groups-new-name = New group
+-personal-groups-move-title = Move tabs to…
+-personal-groups-move-empty = No other groups
+-personal-groups-move-cancel = Cancel
+-personal-groups-menu-rename = Rename
+-personal-groups-menu-move = Move tabs to…
+-personal-groups-menu-cloud-remove = Remove from cloud
+-personal-groups-menu-unpin-panel = Unpin from panel
+-personal-groups-menu-pin-panel = Pin to panel
+-personal-groups-menu-close-tabs = Close group tabs
+-personal-groups-menu-delete = Delete group
+-personal-groups-menu-settings = Settings
+-personal-groups-dialog-rename-title = Rename group
+-personal-groups-dialog-name = Name
+-personal-groups-dialog-color = Color
+-personal-groups-dialog-cancel = Cancel
+-personal-groups-dialog-save = Save
+-personal-groups-dialog-settings-title = Group settings
+-personal-groups-settings-show-counts = Show tab counts on group chips
+-personal-groups-dialog-close = Close

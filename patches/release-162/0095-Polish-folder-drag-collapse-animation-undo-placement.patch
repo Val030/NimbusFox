@@ -1,0 +1,1668 @@
+From f140c0be48244e3e9c35d77fcbce99e15970832d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 23 Dec 2026 23:28:07 +0300
+Subject: [PATCH 095/158] Polish folder drag, collapse animation, undo
+ placement and folder dialogs
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 859 ++++++++++++++----
+ .../personal/content/personal-groups.css      |  87 +-
+ .../personal/content/personal-tab-groups.mjs  | 253 +++++-
+ .../tabbrowser/content/drag-and-drop.mjs      |  25 +-
+ browser/locales/en-US/browser/personal.ftl    |   3 +
+ 5 files changed, 1044 insertions(+), 183 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 4d3442885a3b..feb5e96ccade 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -40,6 +40,21 @@ const RESIZER_DRAG_THRESHOLD = 4;
+ const PINNED_DRAG_THRESHOLD = 4;
+ const CHIP_DRAG_THRESHOLD = 5;
+ const STACK_DRAG_THRESHOLD = 6;
++const STACK_COLLAPSE_DURATION_MS = 200;
++const STACK_ANIMATION_PROPS = [
++  "width",
++  "minWidth",
++  "maxWidth",
++  "height",
++  "minHeight",
++  "maxHeight",
++  "flex",
++  "flexGrow",
++  "flexShrink",
++  "flexBasis",
++  "opacity",
++  "transition",
++];
+ const TAB_SEPARATOR_MIN_WIDTH = 110;
+ const RESTORE_GROUP_CONFIRM_THRESHOLD = 5;
+ 
+@@ -120,6 +135,9 @@ export class PersonalGroupsUI {
+     this._stackMemberTabs = new Set();
+     this._dragCollapsedStacks = new Set();
+     this._tabDragCollapsedStacks = new Set();
++    this._stackCollapsedCache = new Map();
++    this._stackAnimations = new Map();
++    this._memberDragUnderline = null;
+     this._stackPress = null;
+     this._stackDropIndicator = null;
+     this._suppressStackClick = null;
+@@ -2741,10 +2759,181 @@ export class PersonalGroupsUI {
+     return node?.parentNode === group ? node : null;
+   }
+ 
++  #prefersReducedMotion() {
++    return Boolean(
++      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
++    );
++  }
++
++  #captureInlineStyle(element) {
++    const snapshot = {};
++    for (const property of STACK_ANIMATION_PROPS) {
++      snapshot[property] = element.style[property];
++    }
++    return snapshot;
++  }
++
++  #restoreInlineStyle(element, snapshot) {
++    for (const property of STACK_ANIMATION_PROPS) {
++      element.style[property] = snapshot[property] ?? "";
++    }
++  }
++
++  #finishStackAnimation(key, { applyHidden = null } = {}) {
++    const record = this._stackAnimations?.get(key);
++    if (!record) {
++      return;
++    }
++    this._stackAnimations.delete(key);
++    const shouldHide =
++      applyHidden !== null ? applyHidden : record.direction === "collapse";
++    if (shouldHide) {
++      for (const item of record.items) {
++        if (item.tab?.isConnected) {
++          item.tab.setAttribute(ATTR_STACK_HIDDEN, "true");
++        }
++      }
++    }
++    for (const item of record.items) {
++      try {
++        item.animation?.cancel();
++      } catch (error) {
++        // The animation may already be finished.
++      }
++      if (item.tab?.isConnected) {
++        this.#restoreInlineStyle(item.tab, item.snapshot);
++        if (!shouldHide) {
++          item.tab.removeAttribute(ATTR_STACK_HIDDEN);
++        }
++      }
++    }
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++  }
++
++  #finishAllStackAnimations() {
++    for (const key of [...this._stackAnimations.keys()]) {
++      this.#finishStackAnimation(key);
++    }
++  }
++
++  #startStackAnimation({ key, direction, tabs }) {
++    if (this.#prefersReducedMotion() || !tabs?.length) {
++      if (direction === "collapse") {
++        for (const tab of tabs) {
++          tab.setAttribute(ATTR_STACK_HIDDEN, "true");
++        }
++        gBrowser.tabContainer._invalidateCachedTabs?.();
++      }
++      return;
++    }
++    this.#finishStackAnimation(key);
++    const vertical = this.#isVerticalMode();
++    const measured = [];
++    for (const tab of tabs) {
++      if (!tab?.isConnected) {
++        continue;
++      }
++      if (tab.hasAttribute(ATTR_STACK_HIDDEN)) {
++        tab.removeAttribute(ATTR_STACK_HIDDEN);
++      }
++      const rect = tab.getBoundingClientRect();
++      const size = vertical ? rect.height : rect.width;
++      if (size > 0.5) {
++        measured.push({ tab, size });
++      }
++    }
++    if (!measured.length) {
++      if (direction === "collapse") {
++        for (const tab of tabs) {
++          tab.setAttribute(ATTR_STACK_HIDDEN, "true");
++        }
++        gBrowser.tabContainer._invalidateCachedTabs?.();
++      }
++      return;
++    }
++    const record = { key, direction, items: [] };
++    this._stackAnimations.set(key, record);
++    const duration = STACK_COLLAPSE_DURATION_MS;
++    const easing = "cubic-bezier(0.2, 0, 0, 1)";
++    for (const { tab, size } of measured) {
++      const snapshot = this.#captureInlineStyle(tab);
++      const style = tab.style;
++      style.transition = "none";
++      style.flex = "0 0 auto";
++      if (vertical) {
++        style.height = `${size}px`;
++        style.minHeight = `${size}px`;
++        style.maxHeight = `${size}px`;
++      } else {
++        style.width = `${size}px`;
++        style.minWidth = `${size}px`;
++        style.maxWidth = `${size}px`;
++      }
++      const fullAxis = vertical
++        ? {
++            height: `${size}px`,
++            minHeight: `${size}px`,
++            maxHeight: `${size}px`,
++          }
++        : {
++            width: `${size}px`,
++            minWidth: `${size}px`,
++            maxWidth: `${size}px`,
++          };
++      const zeroAxis = vertical
++        ? { height: "0px", minHeight: "0px", maxHeight: "0px" }
++        : { width: "0px", minWidth: "0px", maxWidth: "0px" };
++      const keyframes =
++        direction === "collapse"
++          ? [
++              { ...fullAxis, opacity: "1" },
++              { ...zeroAxis, opacity: "0" },
++            ]
++          : [
++              { ...zeroAxis, opacity: "0" },
++              { ...fullAxis, opacity: "1" },
++            ];
++      let animation = null;
++      try {
++        animation = tab.animate(keyframes, {
++          duration,
++          easing,
++          fill: "both",
++        });
++      } catch (error) {
++        animation = null;
++      }
++      record.items.push({ tab, snapshot, animation });
++    }
++    if (!record.items.some(item => item.animation)) {
++      this.#finishStackAnimation(key);
++      if (direction === "collapse") {
++        for (const tab of tabs) {
++          tab.setAttribute(ATTR_STACK_HIDDEN, "true");
++        }
++        gBrowser.tabContainer._invalidateCachedTabs?.();
++      }
++      return;
++    }
++    Promise.all(
++      record.items.map(item =>
++        item.animation ? item.animation.finished.catch(() => null) : null
++      )
++    ).then(() => {
++      if (this._stackAnimations.get(key) !== record) {
++        return;
++      }
++      this.#finishStackAnimation(key);
++    });
++  }
++
+   #renderStackHeaders() {
+     const hiddenTabs = new Set();
+     const memberTabs = new Set();
+     const expectedHeaders = new Set();
++    const animationsToStart = [];
++    const prevCollapsed = this._stackCollapsedCache || new Map();
++    const nextCollapsed = new Map();
+     const tempCollapsed = this._dragCollapsedStacks;
+     const tabCollapsed = this._tabDragCollapsedStacks;
+     for (const group of gBrowser.tabGroups || []) {
+@@ -2767,14 +2956,42 @@ export class PersonalGroupsUI {
+           header = this.#createStackHeader();
+           this._stackHeaders.set(key, header);
+         }
+-        const collapsed =
+-          Boolean(stack.collapsed) ||
+-          Boolean(tempCollapsed?.has(key)) ||
+-          Boolean(tabCollapsed?.has(key));
++        const persistedCollapsed = Boolean(stack.collapsed);
++        const isTemp =
++          Boolean(tempCollapsed?.has(key)) || Boolean(tabCollapsed?.has(key));
++        const collapsed = persistedCollapsed || isTemp;
++        nextCollapsed.set(key, persistedCollapsed);
++        const activeAnimation = this._stackAnimations?.get(key) || null;
++        if (
++          activeAnimation &&
++          activeAnimation.direction !==
++            (persistedCollapsed ? "collapse" : "expand")
++        ) {
++          this.#finishStackAnimation(key);
++        }
++        const remainingAnimation = this._stackAnimations?.get(key) || null;
++        const prev = prevCollapsed.get(key);
++        const hasTabs = tabs.length > 0;
++        const canAnimate =
++          prev !== undefined &&
++          prev !== persistedCollapsed &&
++          !isTemp &&
++          !this._dragCollapsedStacks?.size &&
++          !this._tabDragCollapsedStacks?.size &&
++          !this.#prefersReducedMotion() &&
++          hasTabs &&
++          !remainingAnimation;
++        const animateDirection = canAnimate
++          ? persistedCollapsed
++            ? "collapse"
++            : "expand"
++          : null;
++        const keepVisibleForCollapse =
++          remainingAnimation?.direction === "collapse" ||
++          animateDirection === "collapse";
+         const label =
+           stack.label || this.manager.defaultStackLabel || "Folder";
+         const color = stack.color || "blue";
+-        const hasTabs = tabs.length > 0;
+         const unnamed = !stack.label;
+         const dragging =
+           this._stackPress?.dragging === true &&
+@@ -2834,11 +3051,18 @@ export class PersonalGroupsUI {
+           emptyByReference.get(target).push(header);
+           continue;
+         }
+-        if (collapsed) {
++        if (collapsed && !keepVisibleForCollapse) {
+           for (const tab of tabs) {
+             hiddenTabs.add(tab);
+           }
+         }
++        if (animateDirection) {
++          animationsToStart.push({
++            key,
++            direction: animateDirection,
++            tabs: [...tabs],
++          });
++        }
+         for (let index = 0; index < tabs.length; index++) {
+           const tab = tabs[index];
+           const edge =
+@@ -2892,10 +3116,12 @@ export class PersonalGroupsUI {
+     }
+     for (const [key, header] of [...this._stackHeaders]) {
+       if (!expectedHeaders.has(key) || !header.isConnected) {
++        this.#finishStackAnimation(key);
+         header.remove();
+         this._stackHeaders.delete(key);
+       }
+     }
++    this._stackCollapsedCache = nextCollapsed;
+     for (const tab of [...this._stackMemberTabs]) {
+       if (!memberTabs.has(tab) || !tab.isConnected) {
+         tab.removeAttribute("personal-stack-edge");
+@@ -2926,31 +3152,18 @@ export class PersonalGroupsUI {
+     if (hiddenChanged) {
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+     }
++    for (const item of animationsToStart) {
++      this.#startStackAnimation(item);
++    }
+   }
+ 
+   endTabDragCollapse() {
+     this.#endTabDragCollapse();
+   }
+ 
+-  #ensureStackDropIndicator() {
+-    if (
+-      !this._stackDropIndicator ||
+-      !this._stackDropIndicator.isConnected
+-    ) {
+-      this._stackDropIndicator = h("div", {
+-        class: "personal-stack-drop-indicator",
+-        hidden: true,
+-        "aria-hidden": "true",
+-      });
+-      this.#mountLayer(this._stackDropIndicator);
+-    }
+-    return this._stackDropIndicator;
+-  }
+-
+-  #folderDragBlocks(press) {
+-    const blocks = [];
+-    const seenStacks = new Set();
++  #buildStackDragLayout(press) {
+     const group = press.group;
++    const vertical = press.vertical;
+     const getRect = element => {
+       if (!element?.isConnected) {
+         return null;
+@@ -2967,91 +3180,105 @@ export class PersonalGroupsUI {
+           }
+         : null;
+     };
+-    const unionRect = (a, b) => {
+-      if (!a) {
+-        return b;
+-      }
+-      if (!b) {
+-        return a;
+-      }
+-      const left = Math.min(a.left, b.left);
+-      const top = Math.min(a.top, b.top);
+-      const right = Math.max(a.right, b.right);
+-      const bottom = Math.max(a.bottom, b.bottom);
+-      return {
+-        left,
+-        top,
+-        width: right - left,
+-        height: bottom - top,
+-        right,
+-        bottom,
+-      };
+-    };
+-    const addStackBlock = (stackId, header) => {
+-      if (
+-        !stackId ||
+-        stackId === press.stackId ||
+-        seenStacks.has(stackId)
+-      ) {
+-        return;
+-      }
+-      seenStacks.add(stackId);
+-      const members = [...group.tabs].filter(
+-        tab => getTabStackId(tab) === stackId
+-      );
+-      let rect = header ? getRect(header) : null;
+-      let lastNode = header || null;
+-      let firstNode = header || null;
+-      for (const member of members) {
+-        if (member.parentNode !== group) {
+-          continue;
+-        }
+-        if (!firstNode) {
+-          firstNode = member;
+-        }
+-        rect = unionRect(rect, getRect(member));
+-        lastNode = member;
+-      }
+-      if (!rect || !firstNode) {
+-        return;
+-      }
+-      blocks.push({ firstNode, lastNode, rect });
+-    };
++    const blocks = [];
++    let dragged = null;
++    let fromIndex = 0;
+     for (const node of [...group.children]) {
+       if (node === press.header) {
++        const rect = getRect(node);
++        if (rect) {
++          const style = getComputedStyle(node);
++          const size = vertical ? rect.height : rect.width;
++          const marginStart =
++            parseFloat(
++              vertical ? style.marginBlockStart : style.marginInlineStart
++            ) || 0;
++          const marginEnd =
++            parseFloat(vertical ? style.marginBlockEnd : style.marginInlineEnd) ||
++            0;
++          dragged = {
++            element: node,
++            rect,
++            size,
++            outerSize: size + marginStart + marginEnd,
++            start: vertical ? rect.top : rect.left,
++          };
++          fromIndex = blocks.length;
++        }
+         continue;
+       }
+       if (node.classList?.contains("personal-stack-header")) {
+-        addStackBlock(node.dataset.stackId || "", node);
++        const stackId = node.dataset.stackId || "";
++        if (!stackId) {
++          continue;
++        }
++        const rect = getRect(node);
++        if (!rect) {
++          continue;
++        }
++        const members = [...group.tabs].filter(
++          tab => tab.parentNode === group && getTabStackId(tab) === stackId
++        );
++        const lastNode = members.length
++          ? members[members.length - 1]
++          : node;
++        blocks.push({
++          kind: "header",
++          element: node,
++          stackId,
++          firstNode: node,
++          lastNode,
++          rect,
++        });
+         continue;
+       }
+       if (node.matches?.(".tabbrowser-tab")) {
+         if (
+           node.pinned ||
+           node.hasAttribute("personal-pinned") ||
+-          node.hasAttribute(ATTR_STACK_HIDDEN)
++          node.hasAttribute(ATTR_STACK_HIDDEN) ||
++          node.closing
+         ) {
+           continue;
+         }
+-        const stackId = getTabStackId(node);
+-        if (stackId) {
+-          addStackBlock(stackId, null);
++        if (getTabStackId(node)) {
+           continue;
+         }
+         const rect = getRect(node);
+-        if (rect) {
+-          blocks.push({ firstNode: node, lastNode: node, rect });
++        if (!rect) {
++          continue;
+         }
++        blocks.push({
++          kind: "tab",
++          element: node,
++          firstNode: node,
++          lastNode: node,
++          rect,
++        });
+         continue;
+       }
+       if (node.localName === "tab-split-view-wrapper") {
+         const rect = getRect(node);
+         if (rect) {
+-          blocks.push({ firstNode: node, lastNode: node, rect });
++          blocks.push({
++            kind: "split",
++            element: node,
++            firstNode: node,
++            lastNode: node,
++            rect,
++          });
+         }
+       }
+     }
+-    return blocks;
++    if (!dragged) {
++      return null;
++    }
++    for (const block of blocks) {
++      block.center = vertical
++        ? block.rect.top + block.rect.height / 2
++        : block.rect.left + block.rect.width / 2;
++    }
++    return { blocks, dragged, fromIndex };
+   }
+ 
+   #onStackPointerDown(event, header) {
+@@ -3067,6 +3294,7 @@ export class PersonalGroupsUI {
+       this.#cancelStackDrag();
+     }
+     this._suppressStackClick = null;
++    const headerRect = header.getBoundingClientRect();
+     this._stackPress = {
+       pointerId: event.pointerId,
+       header,
+@@ -3075,11 +3303,13 @@ export class PersonalGroupsUI {
+       vertical: this.#isVerticalMode(),
+       startX: event.clientX,
+       startY: event.clientY,
++      grabOffsetX: event.clientX - headerRect.left,
++      grabOffsetY: event.clientY - headerRect.top,
+       dragging: false,
+-      collapsedKey: `${group.id}:${stack.id}`,
+-      collapsedTemporarily: false,
+-      referenceNode: null,
+-      canDrop: false,
++      collapsedKeys: new Set(),
++      layout: null,
++      target: 0,
++      translate: 0,
+     };
+     try {
+       header.setPointerCapture?.(event.pointerId);
+@@ -3104,15 +3334,19 @@ export class PersonalGroupsUI {
+         return;
+       }
+       press.dragging = true;
+-      press.header.classList.add("personal-stack-header-dragging");
++      this.#finishAllStackAnimations();
+       press.group.setAttribute("personal-stack-dragging", "true");
+-      const stack = this.manager.findStackById?.(press.group, press.stackId);
+-      if (stack && !stack.collapsed) {
+-        this._dragCollapsedStacks.add(press.collapsedKey);
+-        press.collapsedTemporarily = true;
++      press.collapsedKeys = new Set();
++      for (const stack of this.manager.getStacks?.(press.group) || []) {
++        const key = `${press.group.id}:${stack.id}`;
++        this._dragCollapsedStacks.add(key);
++        press.collapsedKeys.add(key);
+       }
+       this.#renderStackHeaders();
+       press.header.classList.add("personal-stack-header-dragging");
++      press.layout = this.#buildStackDragLayout(press);
++      press.target = press.layout?.fromIndex ?? 0;
++      press.translate = 0;
+       this.scheduleUpdate();
+       try {
+         press.header.setPointerCapture(press.pointerId);
+@@ -3123,67 +3357,157 @@ export class PersonalGroupsUI {
+     }
+     press.pointerX = event.clientX;
+     press.pointerY = event.clientY;
+-    this.#updateStackDropTarget(press, event.clientX, event.clientY);
++    this.#updateStackDragPosition(press, event.clientX, event.clientY);
+     event.preventDefault();
+   }
+ 
+-  #updateStackDropTarget(press, clientX, clientY) {
+-    const indicator = this.#ensureStackDropIndicator();
+-    if (!press.group?.isConnected) {
+-      indicator.hidden = true;
+-      press.canDrop = false;
+-      press.referenceNode = null;
+-      return;
+-    }
+-    const blocks = this.#folderDragBlocks(press);
+-    if (!blocks.length) {
+-      indicator.hidden = true;
+-      press.canDrop = false;
+-      press.referenceNode = null;
++  #updateStackDragPosition(press, clientX, clientY) {
++    const layout = press.layout;
++    if (!press.group?.isConnected || !layout?.dragged) {
+       return;
+     }
+     const vertical = press.vertical;
++    const translateAxis = vertical ? "translateY" : "translateX";
+     const pointer = vertical ? clientY : clientX;
+-    let targetBlock = null;
+-    for (const block of blocks) {
+-      const center = vertical
+-        ? block.rect.top + block.rect.height / 2
+-        : block.rect.left + block.rect.width / 2;
+-      if (pointer < center) {
+-        targetBlock = block;
++    const grabOffset = vertical ? press.grabOffsetY : press.grabOffsetX;
++    const desiredStart = pointer - grabOffset;
++    const scrollbox = gBrowser.tabContainer.arrowScrollbox;
++    const strip =
++      scrollbox?.getBoundingClientRect?.() ||
++      gBrowser.tabContainer.getBoundingClientRect();
++    if (!strip) {
++      return;
++    }
++    const stripStart = vertical ? strip.top : strip.left;
++    const stripEnd = vertical ? strip.bottom : strip.right;
++    const minTranslate = stripStart - layout.dragged.start;
++    const maxTranslate = stripEnd - (layout.dragged.start + layout.dragged.size);
++    let translate = desiredStart - layout.dragged.start;
++    if (minTranslate <= maxTranslate) {
++      translate = Math.min(Math.max(translate, minTranslate), maxTranslate);
++    } else {
++      translate = 0;
++    }
++    press.translate = translate;
++    press.header.style.transform = `${translateAxis}(${translate}px)`;
++    const center =
++      layout.dragged.start + translate + layout.dragged.size / 2;
++    const rtl =
++      !vertical && getComputedStyle(press.group).direction === "rtl";
++    let target = 0;
++    for (const block of layout.blocks) {
++      const isBefore = rtl ? center > block.center : center < block.center;
++      if (isBefore) {
+         break;
+       }
++      target++;
++    }
++    press.target = Math.max(0, Math.min(layout.blocks.length, target));
++    const shift = layout.dragged.outerSize;
++    const visualSign = rtl ? -1 : 1;
++    for (let index = 0; index < layout.blocks.length; index++) {
++      const block = layout.blocks[index];
++      let delta = 0;
++      if (
++        press.target > layout.fromIndex &&
++        index >= layout.fromIndex &&
++        index < press.target
++      ) {
++        delta = -shift * visualSign;
++      } else if (
++        press.target < layout.fromIndex &&
++        index >= press.target &&
++        index < layout.fromIndex
++      ) {
++        delta = shift * visualSign;
++      }
++      const transform = delta ? `${translateAxis}(${delta}px)` : "";
++      if (block.element.style.transform !== transform) {
++        block.element.style.transform = transform;
++      }
+     }
+-    let rect;
+-    let referenceNode;
+-    let after = false;
+-    if (targetBlock) {
+-      rect = targetBlock.rect;
+-      referenceNode = targetBlock.firstNode;
+-    } else {
+-      const last = blocks[blocks.length - 1];
+-      rect = last.rect;
+-      referenceNode = last.lastNode.nextSibling;
+-      after = true;
++    press.header.dataset.stackDropTarget = String(press.target);
++  }
++
++  #stackDragReferenceNode(press) {
++    const layout = press.layout;
++    if (!layout?.blocks) {
++      return null;
+     }
+-    if (vertical) {
+-      indicator.style.left = `${Math.round(rect.left + 2)}px`;
+-      indicator.style.top = `${Math.round(
+-        (after ? rect.bottom : rect.top) - 1
+-      )}px`;
+-      indicator.style.width = `${Math.max(4, Math.round(rect.width - 4))}px`;
+-      indicator.style.height = "2px";
+-    } else {
+-      indicator.style.left = `${Math.round(
+-        (after ? rect.right : rect.left) - 1
+-      )}px`;
+-      indicator.style.top = `${Math.round(rect.top + 2)}px`;
+-      indicator.style.width = "2px";
+-      indicator.style.height = `${Math.max(4, Math.round(rect.height - 4))}px`;
++    if (!layout.blocks.length) {
++      return null;
++    }
++    const target = press.target ?? layout.fromIndex;
++    if (target < layout.blocks.length) {
++      return layout.blocks[target].firstNode;
++    }
++    const last = layout.blocks[layout.blocks.length - 1];
++    return last.lastNode?.nextSibling ?? null;
++  }
++
++  #captureStackDragRects(press) {
++    const rects = new Map();
++    const group = press.group;
++    if (!group?.isConnected) {
++      return rects;
++    }
++    for (const child of group.children) {
++      if (
++        !(
++          child.classList?.contains("personal-stack-header") ||
++          child.matches?.(".tabbrowser-tab") ||
++          child.localName === "tab-split-view-wrapper"
++        )
++      ) {
++        continue;
++      }
++      if (
++        child.hasAttribute(ATTR_STACK_HIDDEN) ||
++        child.hidden ||
++        child.closing
++      ) {
++        continue;
++      }
++      const rect = child.getBoundingClientRect();
++      if (rect.width > 0.5 && rect.height > 0.5) {
++        rects.set(child, rect);
++      }
++    }
++    return rects;
++  }
++
++  #animateStackDrop(beforeRects) {
++    if (!beforeRects?.size || this.#prefersReducedMotion()) {
++      return;
++    }
++    for (const [element, before] of beforeRects) {
++      if (!element?.isConnected) {
++        continue;
++      }
++      const after = element.getBoundingClientRect();
++      if (after.width <= 0.5 || after.height <= 0.5) {
++        continue;
++      }
++      const dx = before.left - after.left;
++      const dy = before.top - after.top;
++      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
++        continue;
++      }
++      try {
++        element.animate(
++          [
++            { transform: `translate(${dx}px, ${dy}px)` },
++            { transform: "none" },
++          ],
++          {
++            duration: STACK_COLLAPSE_DURATION_MS,
++            easing: "cubic-bezier(0.2, 0, 0, 1)",
++          }
++        );
++      } catch (error) {
++        // Ignore animations when the platform does not support WAAPI.
++      }
+     }
+-    indicator.hidden = false;
+-    press.referenceNode = referenceNode;
+-    press.canDrop = true;
+   }
+ 
+   #onStackPointerUp(event) {
+@@ -3193,16 +3517,20 @@ export class PersonalGroupsUI {
+     }
+     this._stackPress = null;
+     const wasDragging = press.dragging;
+-    const canDrop = press.canDrop;
+-    const referenceNode = press.referenceNode;
+-    const hadTempCollapse = press.collapsedTemporarily;
+-    this.#clearStackDragVisuals(press);
+-    if (hadTempCollapse) {
+-      this._dragCollapsedStacks.delete(press.collapsedKey);
+-    }
+     if (!wasDragging) {
++      this.#clearStackDragVisuals(press);
+       return;
+     }
++    const layout = press.layout;
++    const willMove = Boolean(
++      layout && press.target !== layout.fromIndex && press.group?.isConnected
++    );
++    const referenceNode = willMove ? this.#stackDragReferenceNode(press) : null;
++    const beforeRects = willMove ? this.#captureStackDragRects(press) : null;
++    this.#clearStackDragVisuals(press);
++    for (const key of press.collapsedKeys) {
++      this._dragCollapsedStacks.delete(key);
++    }
+     this.#renderStackHeaders();
+     this.scheduleUpdate();
+     event.preventDefault();
+@@ -3219,7 +3547,7 @@ export class PersonalGroupsUI {
+         this._suppressStackClick = null;
+       }
+     }, 500);
+-    if (canDrop && press.group?.isConnected) {
++    if (willMove && press.group?.isConnected) {
+       this.manager.moveStackBeforeNode?.(
+         press.group,
+         press.stackId,
+@@ -3227,6 +3555,7 @@ export class PersonalGroupsUI {
+       );
+       this.#renderStackHeaders();
+       this.scheduleUpdate();
++      this.#animateStackDrop(beforeRects);
+     }
+   }
+ 
+@@ -3244,10 +3573,12 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this._stackPress = null;
+-    const hadTempCollapse = press.collapsedTemporarily;
++    const wasDragging = press.dragging;
+     this.#clearStackDragVisuals(press);
+-    if (hadTempCollapse) {
+-      this._dragCollapsedStacks.delete(press.collapsedKey);
++    for (const key of press.collapsedKeys || []) {
++      this._dragCollapsedStacks.delete(key);
++    }
++    if (wasDragging) {
+       this.#renderStackHeaders();
+       this.scheduleUpdate();
+     }
+@@ -3255,7 +3586,18 @@ export class PersonalGroupsUI {
+ 
+   #clearStackDragVisuals(press) {
+     press.header?.classList.remove("personal-stack-header-dragging");
++    if (press.header) {
++      press.header.style.transform = "";
++      delete press.header.dataset.stackDropTarget;
++    }
+     press.group?.removeAttribute("personal-stack-dragging");
++    if (press.layout?.blocks) {
++      for (const block of press.layout.blocks) {
++        if (block.element) {
++          block.element.style.transform = "";
++        }
++      }
++    }
+     if (this._stackDropIndicator) {
+       this._stackDropIndicator.hidden = true;
+     }
+@@ -3266,6 +3608,102 @@ export class PersonalGroupsUI {
+     }
+   }
+ 
++  #showMemberDragUnderline(group, stackId) {
++    this.#hideMemberDragUnderline();
++    if (!group?.isConnected || !stackId) {
++      return;
++    }
++    let header = this._stackHeaders.get(`${group.id}:${stackId}`) || null;
++    if (!header?.isConnected || header.parentNode !== group) {
++      header =
++        [...group.children].find(
++          child =>
++            child.classList?.contains("personal-stack-header") &&
++            child.dataset.stackId === stackId
++        ) || null;
++    }
++    if (!header?.isConnected) {
++      return;
++    }
++    const members = [...group.tabs].filter(
++      tab =>
++        tab.parentNode === group &&
++        getTabStackId(tab) === stackId &&
++        !tab.hasAttribute(ATTR_STACK_HIDDEN)
++    );
++    if (!members.length) {
++      return;
++    }
++    const firstRect = header.getBoundingClientRect();
++    const lastRect = members[members.length - 1].getBoundingClientRect();
++    if (firstRect.width <= 0.5 || lastRect.width <= 0.5) {
++      return;
++    }
++    const vertical = this.#isVerticalMode();
++    const headerStyle = getComputedStyle(header);
++    const thickness = Math.max(
++      2,
++      parseFloat(headerStyle.getPropertyValue("--personal-stack-underline-height")) ||
++        3
++    );
++    const overlay = h("div", {
++      class: "personal-stack-underline-overlay",
++      "aria-hidden": "true",
++    });
++    overlay.style.setProperty(
++      "--personal-stack-color",
++      headerStyle.getPropertyValue("--personal-stack-color") ||
++        "var(--tab-group-blue, #5e6a77)"
++    );
++    if (vertical) {
++      const marginBlock =
++        parseFloat(headerStyle.getPropertyValue("--tab-margin-block-vertical")) ||
++        2;
++      const top = firstRect.top;
++      const bottom = lastRect.bottom - marginBlock;
++      overlay.style.left = `${Math.round(firstRect.left)}px`;
++      overlay.style.top = `${Math.round(top)}px`;
++      overlay.style.width = `${Math.round(thickness)}px`;
++      overlay.style.height = `${Math.max(0, Math.round(bottom - top))}px`;
++      overlay.style.borderEndEndRadius = `${thickness / 2}px`;
++    } else {
++      const distance =
++        parseFloat(
++          headerStyle.getPropertyValue(
++            "--tab-group-line-toolbar-border-distance"
++          )
++        ) || 1;
++      const radius =
++        parseFloat(headerStyle.getPropertyValue("--tab-border-radius")) || 8;
++      const left = firstRect.left;
++      const right = lastRect.right - Math.max(0, radius) / 2;
++      const top = firstRect.bottom - distance - thickness;
++      overlay.style.left = `${left}px`;
++      overlay.style.top = `${top}px`;
++      overlay.style.width = `${Math.max(0, right - left)}px`;
++      overlay.style.height = `${thickness}px`;
++      overlay.style.borderEndEndRadius = `${thickness / 2}px`;
++    }
++    this.#mountLayer(overlay);
++    const elements = [header, ...members];
++    for (const element of elements) {
++      element.setAttribute("personal-stack-underline-hidden", "true");
++    }
++    this._memberDragUnderline = { overlay, elements };
++  }
++
++  #hideMemberDragUnderline() {
++    const current = this._memberDragUnderline;
++    if (!current) {
++      return;
++    }
++    this._memberDragUnderline = null;
++    current.overlay.remove();
++    for (const element of current.elements) {
++      element.removeAttribute("personal-stack-underline-hidden");
++    }
++  }
++
+   #attachTabDragCollapse() {
+     const tabs = gBrowser.tabContainer;
+     if (!tabs || this._tabDragHandlers) {
+@@ -3298,6 +3736,7 @@ export class PersonalGroupsUI {
+     if (!tab || tab.pinned || tab.hasAttribute("personal-pinned")) {
+       return;
+     }
++    this.#finishAllStackAnimations();
+     const sourceGroup = tab.group;
+     const sourceStackId = getTabStackId(tab);
+     const groupsToCollapse = sourceGroup?.isConnected
+@@ -3312,15 +3751,101 @@ export class PersonalGroupsUI {
+         collapsed.add(`${group.id}:${stack.id}`);
+       }
+     }
+-    if (!this._tabDragCollapsedStacks.size && !collapsed.size) {
++    const hasCollapse = collapsed.size > 0;
++    if (!this._tabDragCollapsedStacks.size && !hasCollapse) {
++      if (sourceStackId && sourceGroup?.isConnected) {
++        this.#showMemberDragUnderline(sourceGroup, sourceStackId);
++      }
+       return;
+     }
++    let dragAnchor = null;
++    if (!sourceStackId && sourceGroup?.isConnected) {
++      const anchorRect = tab.getBoundingClientRect();
++      if (anchorRect.width > 0.5 && anchorRect.height > 0.5) {
++        const frozen = [];
++        for (const child of sourceGroup.children) {
++          if (
++            !child.matches?.(".tabbrowser-tab") ||
++            child.pinned ||
++            child.hasAttribute("personal-pinned") ||
++            child.hasAttribute(ATTR_STACK_HIDDEN) ||
++            child.hidden ||
++            child.closing
++          ) {
++            continue;
++          }
++          const rect = child.getBoundingClientRect();
++          if (rect.width <= 0.5) {
++            continue;
++          }
++          const style = child.style;
++          frozen.push({
++            element: child,
++            width: rect.width,
++            height: rect.height,
++            props: {
++              width: style.width,
++              minWidth: style.minWidth,
++              maxWidth: style.maxWidth,
++              height: style.height,
++              minHeight: style.minHeight,
++              maxHeight: style.maxHeight,
++              flex: style.flex,
++              flexGrow: style.flexGrow,
++              flexShrink: style.flexShrink,
++              flexBasis: style.flexBasis,
++            },
++          });
++        }
++        dragAnchor = {
++          left: anchorRect.left,
++          top: anchorRect.top,
++          width: anchorRect.width,
++          height: anchorRect.height,
++          frozen,
++          deltaX: 0,
++          deltaY: 0,
++        };
++      }
++    }
+     this._tabDragCollapsedStacks = collapsed;
+     this.#renderStackHeaders();
++    if (dragAnchor) {
++      const vertical = this.#isVerticalMode();
++      for (const item of dragAnchor.frozen) {
++        const element = item.element;
++        if (
++          !element?.isConnected ||
++          element.hasAttribute(ATTR_STACK_HIDDEN) ||
++          element.hidden
++        ) {
++          continue;
++        }
++        const style = element.style;
++        style.flex = "0 0 auto";
++        if (vertical) {
++          style.height = `${item.height}px`;
++          style.minHeight = `${item.height}px`;
++          style.maxHeight = `${item.height}px`;
++        } else {
++          style.width = `${item.width}px`;
++          style.minWidth = `${item.width}px`;
++          style.maxWidth = `${item.width}px`;
++        }
++      }
++      const currentRect = tab.getBoundingClientRect();
++      dragAnchor.deltaX = dragAnchor.left - currentRect.left;
++      dragAnchor.deltaY = dragAnchor.top - currentRect.top;
++      tab._personalDragAnchor = dragAnchor;
++    }
+     this.scheduleUpdate();
++    if (sourceStackId && sourceGroup?.isConnected) {
++      this.#showMemberDragUnderline(sourceGroup, sourceStackId);
++    }
+   }
+ 
+   #endTabDragCollapse() {
++    this.#hideMemberDragUnderline();
+     if (!this._tabDragCollapsedStacks?.size) {
+       return;
+     }
+@@ -3491,7 +4016,7 @@ export class PersonalGroupsUI {
+           "Remove all tabs from folder",
+           () => {
+             this.closePopups();
+-            this.manager.removeAllTabsFromStack?.(group, stack.id);
++            this.#confirmRemoveAllStackTabs(group, stack.id);
+           }
+         ),
+         this.#createMenuItem(
+@@ -3655,6 +4180,30 @@ export class PersonalGroupsUI {
+     input.select();
+   }
+ 
++  #confirmRemoveAllStackTabs(group, stackId) {
++    const stack = this.manager.findStackById?.(group, stackId);
++    if (!stack) {
++      return;
++    }
++    const tabs = this.manager.getStackTabs?.(group, stackId) || [];
++    const tabCount = tabs.length;
++    if (!tabCount) {
++      return;
++    }
++    const name = stack.label || this.manager.defaultStackLabel || "Folder";
++    this.openConfirmDialog({
++      titleId: "personal-stacks-dialog-remove-all-title",
++      titleFallback: "Remove all tabs from folder?",
++      messageId: "personal-stacks-dialog-remove-all-message",
++      messageFallback: `Remove all tabs from folder ?${name}? (${tabCount})? The tabs will stay open after the folder.`,
++      messageArgs: { name, tabCount },
++      confirmId: "personal-stacks-dialog-remove-all-confirm",
++      confirmFallback: "Remove tabs from folder",
++      confirmStyle: "primary",
++      onConfirm: () => this.manager.removeAllTabsFromStack?.(group, stackId),
++    });
++  }
++
+   #confirmCloseStackTabs(group, stackId) {
+     const stack = this.manager.findStackById?.(group, stackId);
+     if (!stack) {
+@@ -3705,6 +4254,7 @@ export class PersonalGroupsUI {
+       "Delete folder?",
+       { name }
+     );
++    dialog.classList.add("personal-dialog-confirm");
+     const message = l10n(
+       h("p", { class: "personal-dialog-message" }),
+       "personal-stacks-dialog-delete-message",
+@@ -4043,6 +4593,7 @@ export class PersonalGroupsUI {
+     onConfirm,
+   }) {
+     const dialog = this.#createDialog(titleId, titleFallback, titleArgs);
++    dialog.classList.add("personal-dialog-confirm");
+     const message = l10n(
+       h("p", { class: "personal-dialog-message" }),
+       messageId,
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index aa03622ec7c7..8a800642bd7c 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1549,6 +1549,27 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   outline-offset: 2px;
+ }
+ 
++.personal-dialog-confirm {
++  width: min(460px, calc(100vw - 32px));
++  gap: 14px;
++  padding: 24px;
++  text-align: center;
++  font-size: 15px;
++}
++
++.personal-dialog-confirm .personal-dialog-title {
++  font-size: 20px;
++  line-height: 1.3;
++  text-align: center;
++  text-wrap: balance;
++}
++
++.personal-dialog-confirm .personal-dialog-message {
++  font-size: 15px;
++  line-height: 1.5;
++  text-align: center;
++}
++
+ .personal-dialog-footer {
+   display: flex;
+   flex-wrap: wrap;
+@@ -1557,6 +1578,39 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   margin-top: 2px;
+ }
+ 
++.personal-dialog-confirm .personal-dialog-footer {
++  flex-direction: column;
++  align-items: stretch;
++  justify-content: center;
++  gap: 10px;
++  width: 100%;
++  margin-top: 4px;
++}
++
++.personal-dialog-confirm .personal-dialog-button {
++  width: 100%;
++  min-height: 38px;
++  padding: 9px 16px;
++  font-size: 15px;
++  text-align: center;
++}
++
++.personal-dialog-confirm .personal-dialog-button-primary {
++  order: 1;
++}
++
++.personal-dialog-confirm .personal-dialog-button-danger {
++  order: 2;
++  margin-inline-end: 0;
++}
++
++.personal-dialog-confirm
++  .personal-dialog-button:not(.personal-dialog-button-primary):not(
++    .personal-dialog-button-danger
++  ) {
++  order: 3;
++}
++
+ .personal-dialog-button {
+   box-sizing: border-box;
+   min-width: var(--personal-dialog-button-min-width);
+@@ -1661,7 +1715,21 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+ }
+ 
+ .personal-stack-header-dragging {
+-  opacity: 0.68;
++  opacity: 1;
++}
++
++tab-group[personal-stack-dragging] > .tabbrowser-tab,
++tab-group[personal-stack-dragging] > .tab-split-view-wrapper,
++tab-group[personal-stack-dragging] > .personal-stack-header {
++  transition: var(--tab-dragover-transition);
++  will-change: transform;
++}
++
++tab-group[personal-stack-dragging]
++  > .personal-stack-header.personal-stack-header-dragging {
++  z-index: 10 !important;
++  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
++  transition: none !important;
+ }
+ 
+ #tabbrowser-tabs[movingtab] .personal-stack-header,
+@@ -1670,16 +1738,21 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   will-change: transform;
+ }
+ 
+-.personal-stack-drop-indicator {
++.personal-stack-underline-overlay {
+   position: fixed;
+-  z-index: 2147483646;
++  z-index: 2147483600;
+   pointer-events: none;
+-  border-radius: 2px;
+-  background: var(--focus-outline-color, #0061e0);
+-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.35);
++  background-color: color-mix(
++    in srgb,
++    var(--personal-stack-color) 88%,
++    transparent
++  );
+ }
+ 
+-.personal-stack-drop-indicator[hidden] {
++tab-group > .personal-stack-header[personal-stack-underline-hidden]::after,
++tab-group
++  > .tabbrowser-tab[personal-stack-edge][personal-stack-underline-hidden]
++  > .tab-stack::before {
+   display: none !important;
+ }
+ 
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 3c41aa1e9037..89e5f8780394 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -76,6 +76,7 @@ const DEFAULT_GROUP_LABEL = "Main";
+ const DEFAULT_GROUP_COLOR = "blue";
+ const DEFAULT_STACK_LABEL = "Folder";
+ const PREF_INSERT_AFTER_CURRENT = "browser.tabs.insertAfterCurrent";
++const STACK_POSITION_KEY = "personal-stack-position";
+ 
+ class PersonalTabGroupsManager {
+   constructor() {
+@@ -602,29 +603,86 @@ class PersonalTabGroupsManager {
+     if (!snapshot) {
+       return;
+     }
++    const group = tab.group;
++    const members = group
++      ? [...group.tabs].filter(
++          member =>
++            member.parentNode === group &&
++            getTabStackId(member) === stack.id
++        )
++      : [];
++    const stackIndex = Math.max(0, members.indexOf(tab));
++    const nonPinned = group ? this.#nonPinnedTabs(group) : [];
++    const firstMember = members[0] || tab;
++    const blockSlot = Math.max(0, nonPinned.indexOf(firstMember));
+     try {
+       SessionStore.setCustomTabValue(
+         tab,
+         STACK_SNAPSHOT_KEY,
+         JSON.stringify(snapshot)
+       );
++      SessionStore.setCustomTabValue(
++        tab,
++        STACK_POSITION_KEY,
++        JSON.stringify({ index: stackIndex, blockSlot })
++      );
+     } catch (error) {
+       // The tab is already gone or SessionStore is unavailable.
+     }
+   }
+ 
++  #insertRestoredTabIntoStack(group, tab, members, index) {
++    if (!group?.isConnected || !members?.length) {
++      return false;
++    }
++    const clamped = Math.max(0, Math.min(members.length, index));
++    const parent = group;
++    let reference;
++    if (clamped < members.length && members[clamped]?.parentNode === parent) {
++      reference = members[clamped];
++    } else {
++      const last = members[members.length - 1];
++      reference = last?.parentNode === parent ? last.nextSibling : null;
++    }
++    if (tab.parentNode === parent && tab.nextSibling === reference) {
++      return false;
++    }
++    parent.insertBefore(tab, reference);
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++    return true;
++  }
++
+   restoreClosedTabFromState(tab) {
+     if (!tab?.isConnected) {
+       return;
+     }
+     let snapshot = null;
++    let position = null;
+     try {
+       const raw = SessionStore.getCustomTabValue(tab, STACK_SNAPSHOT_KEY);
+       if (raw) {
+         snapshot = normalizeStack(JSON.parse(raw));
+       }
++      const rawPosition = SessionStore.getCustomTabValue(
++        tab,
++        STACK_POSITION_KEY
++      );
++      if (rawPosition) {
++        const parsed = JSON.parse(rawPosition);
++        if (
++          parsed &&
++          Number.isFinite(parsed.index) &&
++          Number.isFinite(parsed.blockSlot)
++        ) {
++          position = {
++            index: Math.max(0, Math.floor(parsed.index)),
++            blockSlot: Math.max(0, Math.floor(parsed.blockSlot)),
++          };
++        }
++      }
+     } catch (error) {
+       snapshot = null;
++      position = null;
+     }
+     if (!snapshot) {
+       return;
+@@ -649,12 +707,25 @@ class PersonalTabGroupsManager {
+     const stacks = readGroupStacks(group);
+     let existing = stacks.find(item => item.id === snapshot.id) || null;
+     if (!existing) {
+-      existing = snapshot;
+-      stacks.push(snapshot);
++      existing = {
++        ...snapshot,
++        slot:
++          snapshot.slot !== null
++            ? snapshot.slot
++            : position
++              ? position.blockSlot
++              : null,
++      };
++      stacks.push(existing);
+       writeGroupStacks(group, stacks);
+     }
+     if (isStackableTab(tab)) {
+-      const slot = existing.slot;
++      const slot =
++        existing.slot !== null
++          ? existing.slot
++          : position && position.blockSlot !== undefined
++            ? position.blockSlot
++            : null;
+       const previousMembers = getTabsForStack(group, snapshot.id).filter(
+         member => member !== tab
+       );
+@@ -662,14 +733,41 @@ class PersonalTabGroupsManager {
+       if (!previousMembers.length && slot !== null) {
+         this.#insertBlockAtSlot(group, [tab], slot);
+       } else if (previousMembers.length) {
+-        this.#appendTabsToStackBlock(group, [tab], previousMembers);
++        this.#insertRestoredTabIntoStack(
++          group,
++          tab,
++          previousMembers,
++          position ? position.index : previousMembers.length
++        );
+       }
+       this.#setStackSlot(group, snapshot.id, null);
+       this.#ensureStackContiguous(group, snapshot.id);
++      if (gBrowser.selectedTab === tab) {
++        this.#expandStackForTab(tab);
++      }
+     }
+     this.#notifyStacksChanged(group);
+   }
+ 
++  #getNextStackName(group) {
++    const base = this.defaultStackLabel || DEFAULT_STACK_LABEL;
++    const used = new Set(
++      readGroupStacks(group)
++        .map(stack => stack.label)
++        .filter(Boolean)
++    );
++    if (!used.has(base)) {
++      return base;
++    }
++    for (let number = 2; number <= 999; number++) {
++      const candidate = `${base} ${number}`;
++      if (!used.has(candidate)) {
++        return candidate;
++      }
++    }
++    return base;
++  }
++
+   createStackFromTabs(tabs, options = {}) {
+     const requested = [...new Set(tabs || [])].filter(tab =>
+       isStackableTab(tab)
+@@ -701,7 +799,10 @@ class PersonalTabGroupsManager {
+     );
+     const stack = normalizeStack({
+       id: makeStackId(),
+-      label: this.defaultStackLabel || DEFAULT_STACK_LABEL,
++      label:
++        options.label !== undefined
++          ? options.label
++          : this.#getNextStackName(group),
+       color,
+       icon: "folder",
+       collapsed: false,
+@@ -734,7 +835,10 @@ class PersonalTabGroupsManager {
+     const slot = this.#nonPinnedTabs(group).length;
+     const stack = normalizeStack({
+       id: makeStackId(),
+-      label: this.defaultStackLabel || DEFAULT_STACK_LABEL,
++      label:
++        options.label !== undefined
++          ? options.label
++          : this.#getNextStackName(group),
+       color,
+       icon: "folder",
+       collapsed: false,
+@@ -940,30 +1044,137 @@ class PersonalTabGroupsManager {
+     return true;
+   }
+ 
++  #stackHeaderFor(group, stackId) {
++    if (!group?.isConnected || !stackId) {
++      return null;
++    }
++    for (const child of group.children) {
++      if (
++        child.classList?.contains("personal-stack-header") &&
++        child.dataset.stackId === stackId
++      ) {
++        return child;
++      }
++    }
++    return null;
++  }
++
++  #moveTabsAfterStackBlock(group, stackId, members, removedSet) {
++    if (!group?.isConnected || !members?.length || !removedSet?.size) {
++      return false;
++    }
++    const removed = members.filter(
++      tab =>
++        removedSet.has(tab) &&
++        tab?.isConnected &&
++        tab.group === group &&
++        tab.parentNode === group
++    );
++    if (!removed.length) {
++      return false;
++    }
++    const remaining = members.filter(
++      tab =>
++        !removedSet.has(tab) &&
++        tab?.isConnected &&
++        tab.group === group &&
++        tab.parentNode === group
++    );
++    const anchor = remaining.length
++      ? remaining[remaining.length - 1]
++      : this.#stackHeaderFor(group, stackId);
++    if (!anchor?.isConnected || anchor.parentNode !== group) {
++      return false;
++    }
++    let current = anchor;
++    let moved = false;
++    this.suppressEvents++;
++    try {
++      for (const tab of removed) {
++        if (current.nextSibling === tab) {
++          current = tab;
++          continue;
++        }
++        current.after(tab);
++        current = tab;
++        moved = true;
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot move tabs after folder", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    if (moved) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++    }
++    return moved;
++  }
++
+   removeTabsFromStack(tabs) {
+-    const groups = new Map();
+-    let changed = false;
+-    for (const tab of new Set(tabs || [])) {
++    const entries = [];
++    const seen = new Set();
++    for (const tab of tabs || []) {
++      if (!tab || seen.has(tab)) {
++        continue;
++      }
++      seen.add(tab);
+       const stackId = getTabStackId(tab);
+       if (!stackId) {
+         continue;
+       }
+-      const group = tab.group;
+-      if (group?.isConnected) {
+-        if (!groups.has(group)) {
+-          groups.set(group, []);
+-        }
+-        groups.get(group).push(tab);
+-      }
+-      setTabStackId(tab, "");
+-      changed = true;
++      entries.push({ tab, group: tab.group, stackId });
+     }
+-    if (!changed) {
++    if (!entries.length) {
+       return false;
+     }
+-    for (const [group, removedTabs] of groups) {
++    const groups = new Map();
++    for (const entry of entries) {
++      const group = entry.group;
++      if (!group?.isConnected) {
++        continue;
++      }
++      if (!groups.has(group)) {
++        groups.set(group, { removedTabs: new Set(), stacks: new Map() });
++      }
++      const record = groups.get(group);
++      record.removedTabs.add(entry.tab);
++      if (!record.stacks.has(entry.stackId)) {
++        record.stacks.set(entry.stackId, {
++          stackId: entry.stackId,
++          members: getTabsForStack(group, entry.stackId),
++        });
++      }
++    }
++    let changed = false;
++    for (const [group, record] of groups) {
++      const removedTabs = [...record.removedTabs];
++      if (!removedTabs.length) {
++        continue;
++      }
+       this.#rememberStackSlotsBeforeRemoval(group, removedTabs);
++      for (const tab of removedTabs) {
++        setTabStackId(tab, "");
++      }
++      for (const stackRecord of record.stacks.values()) {
++        this.#moveTabsAfterStackBlock(
++          group,
++          stackRecord.stackId,
++          stackRecord.members,
++          record.removedTabs
++        );
++      }
+       cleanupGroupStacks(group);
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++      changed = true;
++    }
++    for (const entry of entries) {
++      if (!entry.group?.isConnected) {
++        setTabStackId(entry.tab, "");
++        changed = true;
++      }
++    }
++    if (!changed) {
++      return false;
+     }
+     this.sync?.notifyLocalChange();
+     this.ui?.scheduleUpdate();
+@@ -979,10 +1190,12 @@ class PersonalTabGroupsManager {
+     if (!tabs.length) {
+       return false;
+     }
++    const removedSet = new Set(tabs);
+     this.#rememberStackSlotsBeforeRemoval(group, tabs);
+     for (const tab of tabs) {
+       setTabStackId(tab, "");
+     }
++    this.#moveTabsAfterStackBlock(group, stack.id, tabs, removedSet);
+     this.#notifyStacksChanged(group);
+     return true;
+   }
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index cded434b0b69..dea53a5140e2 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -2209,13 +2209,21 @@ export class TabDragAndDrop {
+         ).x
+       : 0;
+ 
++    const dragAnchor = tab._personalDragAnchor || null;
+     for (let movingTab of movingTabs) {
+       movingTab = elementToMove(movingTab);
+-      movingTab.style.width = rect.width + "px";
++      const anchored = Boolean(dragAnchor && movingTab === elementToMove(tab));
++      movingTab.style.width = `${anchored ? dragAnchor.width : rect.width}px`;
+       // "dragtarget" contains the following rules which must only be set AFTER the above
+       // elements have been adjusted. {z-index: 3 !important, position: absolute !important}
+       movingTab.setAttribute("dragtarget", "");
+-      if (isTabGroupLabel(tab)) {
++      if (anchored && !isGrid) {
++        if (this._tabbrowserTabs.verticalMode) {
++          movingTab.style.top = dragAnchor.top - tabContainerRect.top + "px";
++        } else {
++          movingTab.style.left = dragAnchor.left - movingTabsOffsetX + "px";
++        }
++      } else if (isTabGroupLabel(tab)) {
+         if (this._tabbrowserTabs.verticalMode) {
+           movingTab.style.top = rect.top - tabContainerRect.top + "px";
+         } else {
+@@ -3750,6 +3758,19 @@ export class TabDragAndDrop {
+       splitviewWrapper.removeAttribute("small-stack");
+       splitviewWrapper.removeAttribute("big-stack");
+     }
++    const dragAnchor = draggedTab?._personalDragAnchor;
++    if (dragAnchor?.frozen) {
++      for (const item of dragAnchor.frozen) {
++        const style = item.element?.style;
++        if (!style) {
++          continue;
++        }
++        for (const [property, value] of Object.entries(item.props)) {
++          style[property] = value;
++        }
++      }
++      delete draggedTab._personalDragAnchor;
++    }
+     for (let header of draggedTabDocument.getElementsByClassName(
+       "personal-stack-header"
+     )) {
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 4b80ca65e10e..403316e2f265 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -608,6 +608,9 @@ personal-stacks-dialog-icon-clear =
+     .aria-label = No icon
+ personal-stacks-dialog-close-title = Close folder tabs?
+ personal-stacks-dialog-close-message = Close all tabs in folder “{ $name }” ({ $tabCount })?
++personal-stacks-dialog-remove-all-title = Remove all tabs from folder?
++personal-stacks-dialog-remove-all-message = Remove all tabs from folder “{ $name }” ({ $tabCount })? The tabs will stay open after the folder.
++personal-stacks-dialog-remove-all-confirm = Remove tabs from folder
+ personal-stacks-menu-collapse = Collapse folder
+ personal-stacks-menu-expand = Expand folder
+ personal-stacks-menu-settings = Configure…

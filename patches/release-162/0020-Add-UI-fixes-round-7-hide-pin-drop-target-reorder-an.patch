@@ -1,0 +1,645 @@
+From c637e122b458cb5dccc93b216b24d68c83236d85 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 01:11:31 +0300
+Subject: [PATCH 020/158] Add UI fixes round 7: hide pin drop target, reorder
+ and close pinned tabs, fix move-to-start
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 233 +++++++++++++++++-
+ .../personal/content/personal-groups.css      |  40 +++
+ .../personal/content/personal-tab-groups.mjs  | 149 +++++++++++
+ .../tabbrowser/content/drag-and-drop.mjs      |  11 +-
+ 4 files changed, 429 insertions(+), 4 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 28e477d2a16d..af90ee236de5 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -22,6 +22,7 @@ const CHIPS_WHEEL_DURATION = 150;
+ const CHIPS_ARROW_DURATION = 280;
+ const CHIPS_PAGE_SCROLL_RATIO = 0.75;
+ const DOUBLE_CLICK_MS = 350;
++const PINNED_DRAG_THRESHOLD = 4;
+ 
+ function truncateChipName(name) {
+   const chars = Array.from(name);
+@@ -92,6 +93,8 @@ export class PersonalGroupsUI {
+     this.dialogBackdrop = null;
+     this.railResizer = null;
+     this._railPress = null;
++    this._pinnedPress = null;
++    this._pinnedSuppressClick = null;
+     this._lastResizerClick = null;
+     this._resizeObserver = null;
+     this._railMaxWidth = 0;
+@@ -276,10 +279,20 @@ export class PersonalGroupsUI {
+     this._handlers = {
+       mousedown: event => this.#onGlobalMouseDown(event),
+       keydown: event => this.#onGlobalKeyDown(event),
+-      pointermove: event => this.#onResizerPointerMove(event),
+-      pointerup: event => this.#onResizerPointerUp(event),
+-      pointercancel: event => this.#onResizerPointerCancel(event),
++      pointermove: event => {
++        this.#onResizerPointerMove(event);
++        this.#onPinnedPointerMove(event);
++      },
++      pointerup: event => {
++        this.#onResizerPointerUp(event);
++        this.#onPinnedPointerUp(event);
++      },
++      pointercancel: event => {
++        this.#onResizerPointerCancel(event);
++        this.#onPinnedPointerCancel(event);
++      },
+       resize: () => {
++        this.#cancelPinnedDrag();
+         this.#updateRailMaxWidth();
+         if (!this._railPress) {
+           this.#applyRailCap();
+@@ -288,6 +301,7 @@ export class PersonalGroupsUI {
+         this.scheduleUpdate();
+       },
+       uidensitychanged: () => {
++        this.#cancelPinnedDrag();
+         this.#updateRailMaxWidth();
+         if (!this._railPress) {
+           this.#applyRailCap();
+@@ -301,6 +315,7 @@ export class PersonalGroupsUI {
+         // elements inside the window (blur in capture phase catches both).
+         if (event.target === window) {
+           this.#cancelRailDrag();
++          this.#cancelPinnedDrag();
+           this.closePopups();
+         }
+       },
+@@ -332,6 +347,12 @@ export class PersonalGroupsUI {
+   }
+ 
+   #onGlobalKeyDown(event) {
++    if (event.key === "Escape" && this._pinnedPress?.dragging) {
++      event.preventDefault();
++      event.stopPropagation();
++      this.#cancelPinnedDrag();
++      return;
++    }
+     if (event.key === "Escape" && this._railPress?.dragging) {
+       event.preventDefault();
+       event.stopPropagation();
+@@ -954,6 +975,7 @@ export class PersonalGroupsUI {
+           title,
+           "aria-label": title,
+           "aria-pressed": String(tab.selected),
++          draggable: "false",
+         },
+         [
+           h("img", {
+@@ -967,7 +989,21 @@ export class PersonalGroupsUI {
+         ]
+       );
+       button._personalTab = tab;
++      button.addEventListener("pointerdown", event =>
++        this.#onPinnedPointerDown(event, button, tab)
++      );
++      button.addEventListener("mousedown", event => {
++        if (event.button === 1) {
++          // Prevent middle-click autoscroll; the auxclick handler closes the tab.
++          event.preventDefault();
++        }
++      });
+       button.addEventListener("click", event => {
++        if (this.#consumePinnedClickSuppression(tab)) {
++          event.preventDefault();
++          event.stopPropagation();
++          return;
++        }
+         if (event.button !== 0) {
+           return;
+         }
+@@ -978,6 +1014,14 @@ export class PersonalGroupsUI {
+           gBrowser.selectedTab = tab;
+         }
+       });
++      button.addEventListener("auxclick", event => {
++        if (event.button !== 1) {
++          return;
++        }
++        event.preventDefault();
++        event.stopPropagation();
++        this.#closePinnedTabWithMiddleClick(tab, event);
++      });
+       button.addEventListener("contextmenu", event => {
+         event.preventDefault();
+         event.stopPropagation();
+@@ -987,6 +1031,7 @@ export class PersonalGroupsUI {
+           popup.openPopupAtScreen(event.screenX, event.screenY, true, event);
+         }
+       });
++      button.addEventListener("dragstart", event => event.preventDefault());
+       buttons.push(button);
+     }
+     rail.replaceChildren(...buttons);
+@@ -1029,6 +1074,188 @@ export class PersonalGroupsUI {
+     rail.hidden = !pinnedTabs.length || useInline;
+   }
+ 
++  #onPinnedPointerDown(event, button, tab) {
++    if (event.button !== 0 || !tab?.isConnected || !tab.group) {
++      return;
++    }
++    if (this._pinnedPress) {
++      this.#cancelPinnedDrag();
++    }
++    this._pinnedPress = {
++      pointerId: event.pointerId,
++      tab,
++      button,
++      startX: event.clientX,
++      startY: event.clientY,
++      dragging: false,
++      beforeTab: null,
++      marker: null,
++      dropSide: null,
++    };
++  }
++
++  #onPinnedPointerMove(event) {
++    const press = this._pinnedPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    if (!press.dragging) {
++      const deltaX = event.clientX - press.startX;
++      const deltaY = event.clientY - press.startY;
++      if (Math.hypot(deltaX, deltaY) < PINNED_DRAG_THRESHOLD) {
++        return;
++      }
++      if (
++        !press.button.isConnected ||
++        !press.tab.isConnected ||
++        press.tab.group !== this.manager.activeGroup ||
++        !press.tab.hasAttribute("personal-pinned")
++      ) {
++        this.#cancelPinnedDrag();
++        return;
++      }
++      press.dragging = true;
++      this.pinnedRail?.setAttribute("data-pinned-dragging", "true");
++      press.button.classList.add("personal-pinned-tab-dragging");
++      try {
++        press.button.setPointerCapture(press.pointerId);
++      } catch (error) {
++        // Pointer capture may be unavailable for synthetic events.
++      }
++    }
++    this.#updatePinnedDropIndicator(press, event.clientX);
++    event.preventDefault();
++  }
++
++  #updatePinnedDropIndicator(press, clientX) {
++    const rail = this.pinnedRail;
++    if (!rail) {
++      return;
++    }
++    const buttons = [...rail.querySelectorAll(".personal-pinned-tab")].filter(
++      button =>
++        button !== press.button &&
++        button._personalTab?.group === press.tab.group
++    );
++    if (!buttons.length) {
++      this.#clearPinnedDropIndicator(press);
++      press.beforeTab = null;
++      return;
++    }
++    const rtl = getComputedStyle(rail).direction === "rtl";
++    const position = rtl ? -clientX : clientX;
++    let beforeButton = null;
++    for (const button of buttons) {
++      const rect = button.getBoundingClientRect();
++      const centerX = rect.left + rect.width / 2;
++      const center = rtl ? -centerX : centerX;
++      if (position < center) {
++        beforeButton = button;
++        break;
++      }
++    }
++    const marker = beforeButton || buttons.at(-1);
++    const dropSide = beforeButton ? "before" : "after";
++    if (press.marker !== marker || press.dropSide !== dropSide) {
++      this.#clearPinnedDropIndicator(press);
++      marker.setAttribute("data-pinned-drop", dropSide);
++      press.marker = marker;
++      press.dropSide = dropSide;
++    }
++    press.beforeTab = beforeButton?._personalTab || null;
++  }
++
++  #clearPinnedDropIndicator(press) {
++    if (press?.marker?.isConnected) {
++      press.marker.removeAttribute("data-pinned-drop");
++    }
++    if (press) {
++      press.marker = null;
++      press.dropSide = null;
++    }
++    for (const element of this.pinnedRail?.querySelectorAll(
++      "[data-pinned-drop]"
++    ) || []) {
++      element.removeAttribute("data-pinned-drop");
++    }
++  }
++
++  #onPinnedPointerUp(event) {
++    const press = this._pinnedPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    this._pinnedPress = null;
++    const wasDragging = press.dragging;
++    const beforeTab = press.beforeTab;
++    this.#clearPinnedDragState(press);
++    if (!wasDragging) {
++      return;
++    }
++    event.preventDefault();
++    this._pinnedSuppressClick = press.tab;
++    window.setTimeout(() => {
++      if (this._pinnedSuppressClick === press.tab) {
++        this._pinnedSuppressClick = null;
++      }
++    }, 0);
++    if (beforeTab !== press.tab) {
++      this.manager.reorderPinnedTab(press.tab, beforeTab);
++    }
++  }
++
++  #onPinnedPointerCancel(event) {
++    const press = this._pinnedPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    this.#cancelPinnedDrag();
++  }
++
++  #cancelPinnedDrag() {
++    const press = this._pinnedPress;
++    if (!press) {
++      return;
++    }
++    this._pinnedPress = null;
++    this.#clearPinnedDragState(press);
++  }
++
++  #clearPinnedDragState(press) {
++    press.button?.classList.remove("personal-pinned-tab-dragging");
++    this.pinnedRail?.removeAttribute("data-pinned-dragging");
++    this.#clearPinnedDropIndicator(press);
++    if (press.dragging) {
++      try {
++        press.button?.releasePointerCapture(press.pointerId);
++      } catch (error) {
++        // Pointer capture may already be released.
++      }
++    }
++  }
++
++  #consumePinnedClickSuppression(tab) {
++    if (this._pinnedSuppressClick !== tab) {
++      return false;
++    }
++    this._pinnedSuppressClick = null;
++    return true;
++  }
++
++  #closePinnedTabWithMiddleClick(tab, event) {
++    if (!tab?.isConnected || tab.closing || !tab.group?.isConnected) {
++      return;
++    }
++    this.#cancelPinnedDrag();
++    gBrowser.removeTab(tab, {
++      animate: true,
++      triggeringEvent: event,
++      metricsContext: gBrowser.TabMetrics.userTriggeredContext(
++        gBrowser.TabMetrics.METRIC_SOURCE.MIDDLE_CLICK
++      ),
++    });
++  }
++
+   #createChip(group) {
+     const name = this.manager.getGroupLabel(group);
+     const count = this.manager.getTabCount(group);
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 99ea33f8ee2b..42984a0380c8 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -28,6 +28,7 @@
+   --personal-pinned-rail-gap: 2px;
+   --personal-pinned-rail-padding: 2px;
+   --personal-pinned-icon-size: 16px;
++  --personal-pinned-drop-offset: -2px;
+   --personal-popup-padding: 6px;
+   --personal-popup-header-padding: 6px 9px 5px;
+   --personal-group-row-height: 32px;
+@@ -60,6 +61,7 @@
+   --personal-pinned-rail-gap: 2px;
+   --personal-pinned-rail-padding: 2px;
+   --personal-pinned-icon-size: 16px;
++  --personal-pinned-drop-offset: -2px;
+   --personal-popup-padding: 5px;
+   --personal-popup-header-padding: 5px 8px 4px;
+   --personal-group-row-height: 28px;
+@@ -100,6 +102,7 @@
+   --personal-pinned-rail-gap: 4px;
+   --personal-pinned-rail-padding: 3px;
+   --personal-pinned-icon-size: 20px;
++  --personal-pinned-drop-offset: -3px;
+   --personal-popup-padding: 8px;
+   --personal-popup-header-padding: 8px 11px 6px;
+   --personal-group-row-height: 40px;
+@@ -632,9 +635,40 @@
+   background: transparent;
+   color: inherit;
+   cursor: pointer;
++  touch-action: none;
++  user-select: none;
+   appearance: none;
+ }
+ 
++.personal-pinned-tab-dragging {
++  opacity: 0.45;
++  cursor: grabbing;
++}
++
++#personal-pinned-rail[data-pinned-dragging="true"] {
++  cursor: grabbing;
++}
++
++.personal-pinned-tab[data-pinned-drop]::after {
++  content: "";
++  position: absolute;
++  z-index: 2;
++  top: calc(var(--personal-pinned-rail-padding) + 2px);
++  bottom: calc(var(--personal-pinned-rail-padding) + 2px);
++  width: 2px;
++  border-radius: 2px;
++  background: var(--focus-outline-color, #0061e0);
++  pointer-events: none;
++}
++
++.personal-pinned-tab[data-pinned-drop="before"]::after {
++  inset-inline-start: var(--personal-pinned-drop-offset);
++}
++
++.personal-pinned-tab[data-pinned-drop="after"]::after {
++  inset-inline-end: var(--personal-pinned-drop-offset);
++}
++
+ .personal-pinned-tab::before {
+   content: "";
+   position: absolute;
+@@ -682,6 +716,12 @@
+   display: none !important;
+ }
+ 
++/* Personal groups use their own per-group pinned tabs; hide native pin drop UI. */
++
++#tabbrowser-tabs > #pinned-drop-indicator {
++  display: none !important;
++}
++
+ /* Native tab group chrome is replaced by the chips rail and group menu. */
+ 
+ tab-group[personal-keep-empty] > .tab-group-label-container,
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 157500d7c444..591d0c75d9c9 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -34,6 +34,8 @@ class PersonalTabGroupsManager {
+     this._localeObserver = null;
+     this._localeRefreshTimer = 0;
+     this._prefObserver = null;
++    this._originalMoveTabToStart = null;
++    this._originalMoveTabToEnd = null;
+   }
+ 
+   get groups() {
+@@ -221,6 +223,7 @@ class PersonalTabGroupsManager {
+     this.#normalizeGroups();
+     this.ui = new PersonalGroupsUI(this);
+     this.ui.init();
++    this.#installMoveTabOverrides();
+     this.#applyUiFontSize();
+     this.#attachPrefObserver();
+     this.#attachListeners();
+@@ -373,6 +376,7 @@ class PersonalTabGroupsManager {
+       TabUngrouped: event => this.#handleTabUngrouped(event.detail),
+       TabGroupCollapse: event => this.#handleTabGroupCollapse(event.target),
+       TabGroupExpand: () => this.ui?.scheduleUpdate(),
++      TabMove: event => this.#handleTabMove(event.target),
+       unload: () => this.#detachListeners(),
+     };
+     for (const [type, listener] of Object.entries(this._handlers)) {
+@@ -385,6 +389,12 @@ class PersonalTabGroupsManager {
+   }
+ 
+   #detachListeners() {
++    if (this._originalMoveTabToStart) {
++      gBrowser.moveTabToStart = this._originalMoveTabToStart;
++      gBrowser.moveTabToEnd = this._originalMoveTabToEnd;
++      this._originalMoveTabToStart = null;
++      this._originalMoveTabToEnd = null;
++    }
+     if (this._localeObserver) {
+       Services.obs.removeObserver(
+         this._localeObserver,
+@@ -582,6 +592,100 @@ class PersonalTabGroupsManager {
+     }
+   }
+ 
++  #handleTabMove(tab) {
++    if (!this.initialized || this.suppressEvents || !tab?.group) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    queueMicrotask(() => {
++      if (!this.initialized || !tab.isConnected || !tab.group) {
++        return;
++      }
++      this.suppressEvents++;
++      try {
++        this.#sortPinnedTabs(tab.group);
++      } finally {
++        this.suppressEvents--;
++      }
++      this.ui?.scheduleUpdate();
++    });
++  }
++
++  #installMoveTabOverrides() {
++    if (this._originalMoveTabToStart) {
++      return;
++    }
++    this._originalMoveTabToStart = gBrowser.moveTabToStart;
++    this._originalMoveTabToEnd = gBrowser.moveTabToEnd;
++    gBrowser.moveTabToStart = (aTab = gBrowser.selectedTab, options = {}) => {
++      const tab = aTab || gBrowser.selectedTab;
++      if (
++        this.#isGroupedTab(tab) &&
++        this.#moveTabToGroupEdge(tab, "start", options)
++      ) {
++        return;
++      }
++      this._originalMoveTabToStart.call(gBrowser, aTab, options);
++    };
++    gBrowser.moveTabToEnd = (aTab = gBrowser.selectedTab, options = {}) => {
++      const tab = aTab || gBrowser.selectedTab;
++      if (
++        this.#isGroupedTab(tab) &&
++        this.#moveTabToGroupEdge(tab, "end", options)
++      ) {
++        return;
++      }
++      this._originalMoveTabToEnd.call(gBrowser, aTab, options);
++    };
++  }
++
++  #isGroupedTab(tab) {
++    return Boolean(
++      tab?.isConnected && !tab.closing && tab.group?.isConnected
++    );
++  }
++
++  #moveTabToGroupEdge(tab, edge, { metricsContext } = {}) {
++    const group = tab?.group;
++    if (!group?.isConnected) {
++      return false;
++    }
++    const tabs = group.tabs;
++    const pinned = tab.hasAttribute(PERSONAL_PINNED);
++    const section = tabs.filter(
++      item => item.hasAttribute(PERSONAL_PINNED) === pinned
++    );
++    if (!section.length) {
++      return true;
++    }
++    const atEdge =
++      edge === "start" ? section[0] === tab : section.at(-1) === tab;
++    if (atEdge) {
++      return true;
++    }
++    const remaining = section.filter(item => item !== tab);
++    let reference = null;
++    if (edge === "start" && remaining.length) {
++      reference = remaining[0];
++    } else if (pinned) {
++      reference =
++        tabs.find(item => !item.hasAttribute(PERSONAL_PINNED)) || null;
++    }
++    gBrowser.handleTabMove(
++      tab,
++      () => {
++        if (reference?.isConnected && reference.group === group) {
++          group.insertBefore(tab, reference);
++        } else {
++          group.appendChild(tab);
++        }
++      },
++      { metricsContext }
++    );
++    this.ui?.scheduleUpdate();
++    return true;
++  }
++
+   #sortPinnedTabs(group) {
+     if (!group?.isConnected) {
+       return;
+@@ -838,6 +942,51 @@ class PersonalTabGroupsManager {
+     return true;
+   }
+ 
++  reorderPinnedTab(tab, beforeTab = null) {
++    const group = tab?.group;
++    if (
++      !tab?.isConnected ||
++      !tab.hasAttribute(PERSONAL_PINNED) ||
++      !group?.isConnected
++    ) {
++      return false;
++    }
++    const pinnedTabs = group.tabs.filter(item =>
++      item.hasAttribute(PERSONAL_PINNED)
++    );
++    const currentIndex = pinnedTabs.indexOf(tab);
++    if (currentIndex === -1) {
++      return false;
++    }
++    const target =
++      beforeTab &&
++      beforeTab !== tab &&
++      beforeTab.isConnected &&
++      beforeTab.group === group &&
++      beforeTab.hasAttribute(PERSONAL_PINNED)
++        ? beforeTab
++        : null;
++    const others = pinnedTabs.filter(item => item !== tab);
++    const insertIndex = target ? others.indexOf(target) : others.length;
++    if (insertIndex === -1 || insertIndex === currentIndex) {
++      return true;
++    }
++    let reference = target;
++    if (!reference) {
++      reference =
++        group.tabs.find(item => !item.hasAttribute(PERSONAL_PINNED)) || null;
++    }
++    gBrowser.handleTabMove(tab, () => {
++      if (reference?.isConnected && reference.group === group) {
++        group.insertBefore(tab, reference);
++      } else {
++        group.appendChild(tab);
++      }
++    });
++    this.ui?.scheduleUpdate();
++    return true;
++  }
++
+   addTabsToGroup(tabs, target) {
+     if (!target?.isConnected) {
+       return false;
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index d17e33fd7f72..8d639ad3fe2d 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -368,16 +368,21 @@ export class TabDragAndDrop {
+         dropIndex = tabs[tabs.length - 1].elementIndex;
+       }
+ 
++      const personalGroupsMode = Boolean(
++        this._tabbrowserTabs.ownerDocument.defaultView?.PersonalTabGroups
++      );
+       const dragToPinTargets = [
+         this._tabbrowserTabs.pinnedTabsContainer,
+         this._dragToPinPromoCard,
+       ];
+       let shouldPin =
++        !personalGroupsMode &&
+         movingTabs.some(t => isTab(t)) &&
+         !draggedTab.pinned &&
+         (overPinnedDropIndicator ||
+           dragToPinTargets.some(el => el.contains(event.target)));
+       let shouldUnpin =
++        !personalGroupsMode &&
+         isTab(draggedTab) &&
+         draggedTab.pinned &&
+         this._tabbrowserTabs.arrowScrollbox.contains(event.target);
+@@ -2194,7 +2199,11 @@ export class TabDragAndDrop {
+       translate = Math.min(Math.max(translate, startBound), endBound);
+     }
+ 
+-    if (!gBrowser.pinnedTabCount && !this._dragToPinPromoCard.shouldRender) {
++    if (
++      !this._tabbrowserTabs.ownerDocument.defaultView?.PersonalTabGroups &&
++      !gBrowser.pinnedTabCount &&
++      !this._dragToPinPromoCard.shouldRender
++    ) {
+       let pinnedDropIndicatorMargin = parseFloat(
+         window.getComputedStyle(this._pinnedDropIndicator).marginInline
+       );

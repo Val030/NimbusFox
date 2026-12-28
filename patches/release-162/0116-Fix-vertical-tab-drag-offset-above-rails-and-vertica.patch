@@ -1,0 +1,79 @@
+From d8e115dcd65aa28f31e29d6dbf78e88f8a4dbe88 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 26 Dec 2026 00:46:40 +0300
+Subject: [PATCH 116/158] Fix vertical tab drag offset above rails and vertical
+ group chip weight jump
+
+---
+ .../personal/content/personal-groups.css      |  1 -
+ .../tabbrowser/content/drag-and-drop.mjs      | 19 +++++++++----------
+ 2 files changed, 9 insertions(+), 11 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index e53c5f15345e..7c05eb93e1d8 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -956,7 +956,6 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   border-color: color-mix(in srgb, var(--personal-group-color) 55%, transparent);
+   background: color-mix(in srgb, var(--personal-group-color) 22%, transparent);
+   box-shadow: none;
+-  font-weight: var(--font-weight-semibold, 600);
+ }
+ 
+ #personal-groups-rail[data-vertical] .personal-group-chip-name {
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index fc3e36d7d775..da885811d3e4 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -2083,9 +2083,6 @@ export class TabDragAndDrop {
+     let unpinnedRect = window.windowUtils.getBoundsWithoutFlushing(
+       this._tabbrowserTabs.arrowScrollbox.scrollbox
+     );
+-    let tabContainerRect = window.windowUtils.getBoundsWithoutFlushing(
+-      this._tabbrowserTabs
+-    );
+ 
+     if (this._tabbrowserTabs.pinnedTabsContainer.firstChild) {
+       this._tabbrowserTabs.pinnedTabsContainer.scrollbox.style.height =
+@@ -2147,10 +2144,12 @@ export class TabDragAndDrop {
+     // transform style property, making it the containing block for all its descendants.
+     // Position:absolute elements need to account for this when updating position using
+     // other measurements whose origin is the viewport or documentElement's 0,0
+-    let movingTabsOffsetX = tabStripItemElement.offsetParent
+-      ? window.windowUtils.getBoundsWithoutFlushing(
+-          tabStripItemElement.offsetParent
+-        ).x
++    let offsetParent = tabStripItemElement.offsetParent;
++    let movingTabsOffsetX = offsetParent
++      ? window.windowUtils.getBoundsWithoutFlushing(offsetParent).x
++      : 0;
++    let movingTabsOffsetY = offsetParent
++      ? window.windowUtils.getBoundsWithoutFlushing(offsetParent).y
+       : 0;
+ 
+     const dragAnchor = tab._personalDragAnchor || null;
+@@ -2163,13 +2162,13 @@ export class TabDragAndDrop {
+       movingTab.setAttribute("dragtarget", "");
+       if (anchored && !isGrid) {
+         if (this._tabbrowserTabs.verticalMode) {
+-          movingTab.style.top = dragAnchor.top - tabContainerRect.top + "px";
++          movingTab.style.top = dragAnchor.top - movingTabsOffsetY + "px";
+         } else {
+           movingTab.style.left = dragAnchor.left - movingTabsOffsetX + "px";
+         }
+       } else if (isTabGroupLabel(tab)) {
+         if (this._tabbrowserTabs.verticalMode) {
+-          movingTab.style.top = rect.top - tabContainerRect.top + "px";
++          movingTab.style.top = rect.top - movingTabsOffsetY + "px";
+         } else {
+           movingTab.style.left = rect.left - movingTabsOffsetX + "px";
+           movingTab.style.height = rect.height + "px";
+@@ -2178,7 +2177,7 @@ export class TabDragAndDrop {
+         movingTab.style.top = rect.top - pinnedRect.top + "px";
+         movingTab.style.left = rect.left - movingTabsOffsetX + "px";
+       } else if (this._tabbrowserTabs.verticalMode) {
+-        movingTab.style.top = rect.top - tabContainerRect.top + "px";
++        movingTab.style.top = rect.top - movingTabsOffsetY + "px";
+       } else if (this._rtlMode) {
+         movingTab.style.left = rect.left - movingTabsOffsetX + "px";
+       } else {

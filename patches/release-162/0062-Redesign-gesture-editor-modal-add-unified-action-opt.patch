@@ -1,0 +1,1115 @@
+From 6131968f179a7a7a5d978caa8889352b2f394b7d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 19:02:49 +0300
+Subject: [PATCH 062/158] Redesign gesture editor: modal add, unified action
+ options, screen scroll
+
+---
+ browser/app/profile/firefox.js                |   2 +-
+ .../actors/PersonalMouseGesturesChild.sys.mjs |  40 +-
+ .../content/personal-gestures-data.mjs        |  89 ++++-
+ .../content/personal-mouse-gestures.mjs       |  50 ++-
+ .../nimbus-fox-gesture-editor.css             | 117 +++---
+ .../nimbus-fox-gesture-editor.mjs             | 367 ++++++++++++------
+ browser/locales/en-US/browser/personal.ftl    |  40 +-
+ 7 files changed, 500 insertions(+), 205 deletions(-)
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index d79162cc5824..bf6fd028e25c 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1238,7 +1238,7 @@ pref("browser.personal.gestures.sensitivity", 24);
+ pref("browser.personal.gestures.blacklist", "");
+ pref(
+   "browser.personal.gestures.map",
+-  '[{"gesture":"L","action":"back"},{"gesture":"R","action":"forward"},{"gesture":"U","action":"scrollTop"},{"gesture":"D","action":"scrollBottom"},{"gesture":"DU","action":"reload"},{"gesture":"DL","action":"closeTabLeft"},{"gesture":"DR","action":"closeTabRight"},{"gesture":"UR","action":"newTab"},{"gesture":"UD","action":"reopenClosedTab"},{"gesture":"LR","action":"nextTab"},{"gesture":"RL","action":"prevTab"}]'
++  '[{"gesture":"L","action":"back"},{"gesture":"R","action":"forward"},{"gesture":"U","action":"scrollTop"},{"gesture":"D","action":"scrollBottom"},{"gesture":"DU","action":"reload"},{"gesture":"DL","action":"closeTab","closeTarget":"left"},{"gesture":"DR","action":"closeTab","closeTarget":"right"},{"gesture":"UR","action":"newTab"},{"gesture":"UD","action":"reopenClosedTab"},{"gesture":"LR","action":"nextTab"},{"gesture":"RL","action":"prevTab"}]'
+ );
+ 
+ // Personal browser: smooth scrolling (MSD physics) enabled by default when
+diff --git a/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs b/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+index 7249246bd5db..10ef0cdb737d 100644
+--- a/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
++++ b/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+@@ -41,22 +41,38 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+ 
+   receiveMessage(message) {
+     if (message.name === "PersonalMouseGestures:Scroll") {
+-      const { top = false } = message.data || {};
++      const data = message.data || {};
++      const mode = data.mode || (data.top ? "top" : "bottom");
+       const smooth =
+         Services.prefs.getBoolPref("general.smoothScroll", true) &&
+         !this.contentWindow.matchMedia("(prefers-reduced-motion: reduce)")
+           .matches;
+-      this.contentWindow.scrollTo({
+-        top: top
+-          ? 0
+-          : Math.max(
+-              0,
+-              (this.contentWindow.document.scrollingElement?.scrollHeight ||
+-                this.contentWindow.document.documentElement?.scrollHeight ||
+-                0) - this.contentWindow.innerHeight
+-            ),
+-        behavior: smooth ? "smooth" : "instant",
+-      });
++      const behavior = smooth ? "smooth" : "instant";
++      const doc = this.contentWindow.document;
++      if (mode === "top" || mode === "bottom") {
++        this.contentWindow.scrollTo({
++          top:
++            mode === "top"
++              ? 0
++              : Math.max(
++                  0,
++                  (doc.scrollingElement?.scrollHeight ||
++                    doc.documentElement?.scrollHeight ||
++                    0) - this.contentWindow.innerHeight
++                ),
++          behavior,
++        });
++      } else if (mode === "pageUp" || mode === "pageDown") {
++        const viewportHeight =
++          this.contentWindow.visualViewport?.height ||
++          this.contentWindow.innerHeight ||
++          doc.documentElement?.clientHeight ||
++          600;
++        this.contentWindow.scrollBy({
++          top: mode === "pageDown" ? viewportHeight : -viewportHeight,
++          behavior,
++        });
++      }
+       return true;
+     }
+     return null;
+diff --git a/browser/components/personal/content/personal-gestures-data.mjs b/browser/components/personal/content/personal-gestures-data.mjs
+index 527de0c346a6..2364e12c9b32 100644
+--- a/browser/components/personal/content/personal-gestures-data.mjs
++++ b/browser/components/personal/content/personal-gestures-data.mjs
+@@ -41,12 +41,12 @@ export const GESTURE_ACTIONS = [
+   { id: "reload", l10nId: "personal-gesture-action-reload" },
+   { id: "scrollTop", l10nId: "personal-gesture-action-scroll-top" },
+   { id: "scrollBottom", l10nId: "personal-gesture-action-scroll-bottom" },
+-  { id: "closeTabLeft", l10nId: "personal-gesture-action-close-tab-left" },
+-  { id: "closeTabRight", l10nId: "personal-gesture-action-close-tab-right" },
++  { id: "scrollPageUp", l10nId: "personal-gesture-action-scroll-page-up" },
+   {
+-    id: "closeTabLastActive",
+-    l10nId: "personal-gesture-action-close-tab-last-active",
++    id: "scrollPageDown",
++    l10nId: "personal-gesture-action-scroll-page-down",
+   },
++  { id: "closeTab", l10nId: "personal-gesture-action-close-tab" },
+   { id: "newTab", l10nId: "personal-gesture-action-new-tab" },
+   { id: "duplicateTab", l10nId: "personal-gesture-action-duplicate-tab" },
+   {
+@@ -78,14 +78,33 @@ export const ACTION_BY_ID = new Map(
+ export const RELOAD_BYPASS_HINT_L10N_ID =
+   "personal-gesture-action-reload-bypass-cache";
+ 
++export const RELOAD_MODE_OPTIONS = [
++  { value: "normal", l10nId: "personal-gesture-reload-normal" },
++  { value: "bypass", l10nId: "personal-gesture-reload-bypass" },
++];
++
++export const CLOSE_TARGET_OPTIONS = [
++  { value: "default", l10nId: "personal-gesture-close-target-default" },
++  { value: "left", l10nId: "personal-gesture-close-target-left" },
++  { value: "right", l10nId: "personal-gesture-close-target-right" },
++  { value: "lastActive", l10nId: "personal-gesture-close-target-last-active" },
++];
++
++export const CLOSE_TARGET_HINT_L10N_IDS = {
++  default: "personal-gesture-action-close-tab",
++  left: "personal-gesture-action-close-tab-left",
++  right: "personal-gesture-action-close-tab-right",
++  lastActive: "personal-gesture-action-close-tab-last-active",
++};
++
+ export const DEFAULT_GESTURES = [
+   { gesture: "L", action: "back" },
+   { gesture: "R", action: "forward" },
+   { gesture: "U", action: "scrollTop" },
+   { gesture: "D", action: "scrollBottom" },
+   { gesture: "DU", action: "reload" },
+-  { gesture: "DL", action: "closeTabLeft" },
+-  { gesture: "DR", action: "closeTabRight" },
++  { gesture: "DL", action: "closeTab", closeTarget: "left" },
++  { gesture: "DR", action: "closeTab", closeTarget: "right" },
+   { gesture: "UR", action: "newTab" },
+   { gesture: "UD", action: "reopenClosedTab" },
+   { gesture: "LR", action: "nextTab" },
+@@ -109,9 +128,47 @@ export function getActionHintL10nId(entry) {
+   if (entry.action === "reload" && entry.bypassCache) {
+     return RELOAD_BYPASS_HINT_L10N_ID;
+   }
++  if (entry.action === "closeTab") {
++    return (
++      CLOSE_TARGET_HINT_L10N_IDS[entry.closeTarget || "default"] ||
++      CLOSE_TARGET_HINT_L10N_IDS.default
++    );
++  }
+   return ACTION_BY_ID.get(entry.action)?.l10nId || "";
+ }
+ 
++function isLegacyV1DefaultMap(raw) {
++  if (!Array.isArray(raw) || raw.length !== 11) {
++    return false;
++  }
++  const expected = new Map([
++    ["L", "back"],
++    ["R", "forward"],
++    ["U", "scrollTop"],
++    ["D", "scrollBottom"],
++    ["DU", "reload"],
++    ["UD", "reloadBypassCache"],
++    ["DR", "closeTab"],
++    ["UR", "newTab"],
++    ["LR", "nextTab"],
++    ["RL", "prevTab"],
++    ["DL", "reopenClosedTab"],
++  ]);
++  const seen = new Set();
++  for (const item of raw) {
++    if (!item || typeof item !== "object") {
++      return false;
++    }
++    const gesture = String(item.gesture || "").toUpperCase();
++    const action = String(item.action || "");
++    if (expected.get(gesture) !== action || seen.has(gesture)) {
++      return false;
++    }
++    seen.add(gesture);
++  }
++  return seen.size === expected.size;
++}
++
+ export function normalizeGestureMap(value) {
+   let raw = value;
+   if (typeof raw === "string") {
+@@ -127,6 +184,9 @@ export function normalizeGestureMap(value) {
+   if (!Array.isArray(raw)) {
+     return cloneDefaultGestures();
+   }
++  if (isLegacyV1DefaultMap(raw)) {
++    return cloneDefaultGestures();
++  }
+   const result = [];
+   const seen = new Set();
+   for (const item of raw) {
+@@ -136,11 +196,23 @@ export function normalizeGestureMap(value) {
+     const gesture = String(item.gesture || "").toUpperCase();
+     let action = String(item.action || "");
+     let bypassCache = item.bypassCache === true;
++    let closeTarget = "";
+     if (action === "reloadBypassCache") {
+       action = "reload";
+       bypassCache = true;
++    } else if (action === "closeTabLeft") {
++      action = "closeTab";
++      closeTarget = "left";
++    } else if (action === "closeTabRight") {
++      action = "closeTab";
++      closeTarget = "right";
++    } else if (action === "closeTabLastActive") {
++      action = "closeTab";
++      closeTarget = "lastActive";
+     } else if (action === "closeTab") {
+-      action = "closeTabRight";
++      if (["left", "right", "lastActive"].includes(item.closeTarget)) {
++        closeTarget = item.closeTarget;
++      }
+     }
+     if (
+       !/^[LRUD]{1,8}$/.test(gesture) ||
+@@ -154,6 +226,9 @@ export function normalizeGestureMap(value) {
+     if (action === "reload" && bypassCache) {
+       entry.bypassCache = true;
+     }
++    if (action === "closeTab" && closeTarget) {
++      entry.closeTarget = closeTarget;
++    }
+     result.push(entry);
+   }
+   return result;
+diff --git a/browser/components/personal/content/personal-mouse-gestures.mjs b/browser/components/personal/content/personal-mouse-gestures.mjs
+index c4dfc6513a08..5692d6f312b8 100644
+--- a/browser/components/personal/content/personal-mouse-gestures.mjs
++++ b/browser/components/personal/content/personal-mouse-gestures.mjs
+@@ -7,6 +7,7 @@
+ import {
+   clampGestureThreshold,
+   clampTrailThickness,
++  CLOSE_TARGET_HINT_L10N_IDS,
+   DEFAULT_TRAIL_COLOR,
+   DEFAULT_TRAIL_THICKNESS,
+   formatGesture,
+@@ -96,6 +97,7 @@ export class PersonalMouseGesturesManager {
+     const ids = [
+       ...new Set([
+         ...GESTURE_ACTIONS.map(action => action.l10nId),
++        ...Object.values(CLOSE_TARGET_HINT_L10N_IDS),
+         RELOAD_BYPASS_HINT_L10N_ID,
+         CANCEL_ZONE_L10N_ID,
+         NO_ACTION_L10N_ID,
+@@ -489,10 +491,14 @@ export class PersonalMouseGesturesManager {
+     this.executeAction(entry.action, {
+       linkUrl,
+       bypassCache: entry.bypassCache === true,
++      closeTarget: entry.closeTarget || "default",
+     });
+   }
+ 
+-  executeAction(actionId, { linkUrl = null, bypassCache = false } = {}) {
++  executeAction(
++    actionId,
++    { linkUrl = null, bypassCache = false, closeTarget = "default" } = {}
++  ) {
+     const win = this.win;
+     const gBrowser = this.gBrowser;
+     if (!gBrowser || win.closed) {
+@@ -531,16 +537,24 @@ export class PersonalMouseGesturesManager {
+           this.executeAction("reload", { linkUrl, bypassCache: true });
+           break;
+         case "scrollTop":
+-          this._scrollContent(true);
++          this._scrollContent("top");
+           break;
+         case "scrollBottom":
+-          this._scrollContent(false);
++          this._scrollContent("bottom");
++          break;
++        case "scrollPageUp":
++          this._scrollContent("pageUp");
++          break;
++        case "scrollPageDown":
++          this._scrollContent("pageDown");
++          break;
++        case "closeTab":
++          this._closeTab(tab, closeTarget);
+           break;
+         case "closeTabLeft":
+           this._closeTab(tab, "left");
+           break;
+         case "closeTabRight":
+-        case "closeTab":
+           this._closeTab(tab, "right");
+           break;
+         case "closeTabLastActive":
+@@ -636,31 +650,39 @@ export class PersonalMouseGesturesManager {
+     }
+   }
+ 
+-  _scrollContent(top) {
++  _scrollContent(mode = "top") {
+     const gBrowser = this.gBrowser;
+     const actor = gBrowser.selectedBrowser?.browsingContext?.currentWindowGlobal
+       ?.getActor?.("PersonalMouseGestures");
+     if (actor) {
+-      actor.sendAsyncMessage("PersonalMouseGestures:Scroll", { top });
++      actor.sendAsyncMessage("PersonalMouseGestures:Scroll", { mode });
+       return;
+     }
+-    if (top) {
+-      this.win.goDoCommand?.("cmd_scrollTop");
+-    } else {
+-      this.win.goDoCommand?.("cmd_scrollBottom");
+-    }
++    const commandByMode = {
++      top: "cmd_scrollTop",
++      bottom: "cmd_scrollBottom",
++      pageUp: "cmd_scrollPageUp",
++      pageDown: "cmd_scrollPageDown",
++    };
++    this.win.goDoCommand?.(commandByMode[mode] || "cmd_scrollTop");
+   }
+ 
+-  _closeTab(tab, closeTarget = "right") {
++  _closeTab(tab, closeTarget = "default") {
+     const gBrowser = this.gBrowser;
+     if (!tab || tab.closing) {
+       return;
+     }
++    if (!["left", "right", "lastActive"].includes(closeTarget)) {
++      // "default": let Firefox use its normal close/next-tab logic, including
++      // the browser.tabs.selectMRUOnClose setting.
++      gBrowser.removeTab(tab);
++      return;
++    }
+     const visible = gBrowser.visibleTabs.filter(t => t !== tab && !t.closing);
+     let next = null;
+-    if (closeTarget === "left") {
++    if (closeTarget === "left" || closeTarget === "right") {
+       next = gBrowser.tabContainer.findNextTab(tab, {
+-        direction: -1,
++        direction: closeTarget === "left" ? -1 : 1,
+         filter: candidate => visible.includes(candidate),
+       });
+     } else if (closeTarget === "lastActive") {
+diff --git a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+index fe4d7a5a74e5..0425ade9bf9d 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
++++ b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+@@ -16,42 +16,37 @@
+ }
+ 
+ .gesture-row {
+-  display: flex;
++  display: grid;
++  grid-template-columns: auto minmax(0, 1.35fr) minmax(0, 1.15fr) auto;
+   align-items: center;
+-  flex-wrap: wrap;
+-  gap: var(--space-small, 4px);
++  gap: var(--space-xsmall, 4px);
+   min-block-size: 32px;
+ }
+ 
+-.bypass-cache {
+-  display: inline-flex;
+-  align-items: center;
+-  gap: 4px;
+-  font-size: 0.9em;
+-  white-space: nowrap;
+-  color: var(--text-color-deemphasized, inherit);
+-}
+-
+-.bypass-cache[hidden] {
+-  display: none;
+-}
+-
+-.bypass-cache input[type="checkbox"] {
+-  margin: 0;
+-  accent-color: var(--color-accent-primary, #0a84ff);
+-}
+-
+ .gesture-sequence {
+-  flex: 0 0 auto;
+-  min-inline-size: 4.5em;
++  min-inline-size: 1.7em;
+   font-size: 1.15em;
+   letter-spacing: 0.08em;
+   font-weight: 600;
++  white-space: nowrap;
++}
++
++.gesture-remove {
++  --button-padding: var(--space-xsmall, 4px) var(--space-small, 8px);
+ }
+ 
+-.gesture-action-select {
+-  flex: 1 1 auto;
++.gesture-action-select,
++.gesture-option-select {
++  inline-size: 100%;
+   min-inline-size: 0;
++  --select-margin-inline: 0;
++  --select-space-inline: var(--space-small, 8px);
++}
++
++.gesture-option-placeholder,
++.capture-option-placeholder {
++  display: block;
++  inline-size: 100%;
+ }
+ 
+ .gesture-empty {
+@@ -59,28 +54,52 @@
+   padding-block: var(--space-small, 4px);
+ }
+ 
+-.gesture-record {
++.gesture-footer {
++  display: flex;
++  align-items: center;
++  gap: var(--space-small, 8px);
++  margin-block-start: var(--space-small, 4px);
++}
++
++/* Add-gesture dialog */
++
++.gesture-dialog {
++  inline-size: min(640px, calc(100vw - 64px));
++  max-inline-size: 640px;
++  padding: 0;
++  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
++  border-radius: 12px;
++  background-color: var(--background-color-box, #2b2a33);
++  color: var(--text-color, inherit);
++  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
++}
++
++.gesture-dialog::backdrop {
++  background-color: rgba(0, 0, 0, 0.45);
++}
++
++.gesture-dialog-content {
+   display: flex;
+   flex-direction: column;
+-  gap: var(--space-small, 4px);
+-  padding: var(--space-medium, 8px);
+-  border: 1px solid var(--input-border-color, color-mix(in srgb, currentColor 25%, transparent));
+-  border-radius: var(--border-radius-small, 4px);
+-  background-color: var(--background-color-box, transparent);
++  gap: var(--space-small, 8px);
++  padding: var(--space-large, 20px);
+ }
+ 
+-.gesture-record-title {
++.gesture-dialog-title {
++  margin: 0;
++  font-size: 1.15em;
+   font-weight: 600;
+ }
+ 
+-.gesture-record-hint {
++.gesture-dialog-hint {
++  margin: 0;
+   color: var(--text-color-deemphasized, inherit);
+   font-size: 0.92em;
+ }
+ 
+ #gesture-capture {
+   inline-size: 100%;
+-  block-size: 120px;
++  block-size: 140px;
+   border: 1px dashed var(--input-border-color, color-mix(in srgb, currentColor 30%, transparent));
+   border-radius: var(--border-radius-small, 4px);
+   background-color: color-mix(in srgb, currentColor 4%, transparent);
+@@ -88,27 +107,37 @@
+   touch-action: none;
+ }
+ 
+-.gesture-record-controls {
+-  display: flex;
++.gesture-duplicate {
++  margin: 0;
++  color: var(--color-warning-text, #ffb86b);
++  font-size: 0.9em;
++}
++
++.gesture-dialog-controls {
++  display: grid;
++  grid-template-columns: 3.6em minmax(0, 1.2fr) minmax(0, 1fr);
+   align-items: center;
+-  gap: var(--space-small, 4px);
+-  flex-wrap: wrap;
++  gap: var(--space-xsmall, 4px);
+ }
+ 
+ .capture-sequence {
+-  flex: 0 0 auto;
+-  min-inline-size: 4.5em;
+   font-size: 1.15em;
+   letter-spacing: 0.08em;
+   font-weight: 600;
++  white-space: nowrap;
+ }
+ 
+-.gesture-capture-action {
+-  flex: 1 1 180px;
++.gesture-capture-action,
++.capture-option {
++  inline-size: 100%;
+   min-inline-size: 0;
++  --select-margin-inline: 0;
++  --select-space-inline: var(--space-small, 8px);
+ }
+ 
+-.gesture-footer {
++.gesture-dialog-footer {
+   display: flex;
+-  justify-content: flex-start;
++  justify-content: flex-end;
++  gap: var(--space-small, 8px);
++  margin-block-start: var(--space-small, 4px);
+ }
+diff --git a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+index 9ea6fa68fec3..ad4791aff7e3 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+@@ -9,31 +9,43 @@ import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
+ import {
+   clampGestureThreshold,
+   cloneDefaultGestures,
++  CLOSE_TARGET_OPTIONS,
+   DEFAULT_GESTURE_THRESHOLD,
+   formatGesture,
+   GestureRecognizer,
+   GESTURE_ACTIONS,
+   normalizeGestureMap,
+   PREF_GESTURES_SENSITIVITY,
++  RELOAD_MODE_OPTIONS,
+ } from "chrome://browser/content/personal/personal-gestures-data.mjs";
+ 
+ /**
+  * Editor for the NimbusFox mouse gesture map. Shows one row per gesture
+- * (arrow sequence + action select + remove button) and a recording area where
+- * a right-button drag is recognized into a gesture sequence.
++ * (arrow sequence + action select + action option + remove button) and a
++ * modal dialog for recording a new gesture with the right mouse button.
+  *
+  * @tagname nimbus-fox-gesture-editor
+  */
+ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+   static inputLayout = "block";
+ 
++  static properties = {
++    _dialogOpen: { state: true },
++    _captureSequence: { state: true },
++    _captureAction: { state: true },
++    _captureBypassCache: { state: true },
++    _captureCloseTarget: { state: true },
++  };
++
+   constructor() {
+     super();
+     this.value = "";
++    this._dialogOpen = false;
++    this._capturing = false;
+     this._captureSequence = "";
+     this._captureAction = "back";
+     this._captureBypassCache = false;
+-    this._capturing = false;
++    this._captureCloseTarget = "default";
+     this._capturePoints = [];
+     this._captureRecognizer = null;
+   }
+@@ -45,6 +57,13 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     />`;
+   }
+ 
++  updated() {
++    const canvas = this.renderRoot?.querySelector("#gesture-capture");
++    if (canvas && this._capturePoints.length) {
++      this.#drawCapture(canvas, this._capturePoints);
++    }
++  }
++
+   get gestures() {
+     let parsed = null;
+     try {
+@@ -73,16 +92,19 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     if (action !== "reload") {
+       delete next.bypassCache;
+     }
++    if (action !== "closeTab") {
++      delete next.closeTarget;
++    }
+     map[index] = next;
+     this.#commit(map);
+   }
+ 
+-  #toggleBypassCache(index, checked) {
++  #changeReloadMode(index, mode) {
+     const map = this.gestures.map(item => ({ ...item }));
+     if (!map[index] || map[index].action !== "reload") {
+       return;
+     }
+-    if (checked) {
++    if (mode === "bypass") {
+       map[index].bypassCache = true;
+     } else {
+       delete map[index].bypassCache;
+@@ -90,6 +112,19 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     this.#commit(map);
+   }
+ 
++  #changeCloseTarget(index, target) {
++    const map = this.gestures.map(item => ({ ...item }));
++    if (!map[index] || map[index].action !== "closeTab") {
++      return;
++    }
++    if (target && target !== "default") {
++      map[index].closeTarget = target;
++    } else {
++      delete map[index].closeTarget;
++    }
++    this.#commit(map);
++  }
++
+   #remove(index) {
+     const map = this.gestures.map(item => ({ ...item }));
+     if (index < 0 || index >= map.length) {
+@@ -100,36 +135,46 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+   }
+ 
+   #resetDefaults() {
+-    this.#clearCapture();
+     this.#commit(cloneDefaultGestures());
+   }
+ 
+-  #clearCapture() {
++  #resetDialogState() {
++    this._dialogOpen = false;
+     this._capturing = false;
+     this._captureSequence = "";
++    this._captureAction = "back";
++    this._captureBypassCache = false;
++    this._captureCloseTarget = "default";
+     this._capturePoints = [];
+     this._captureRecognizer = null;
+-    this._captureBypassCache = false;
+-    const canvas = this.renderRoot?.querySelector("#gesture-capture");
+-    if (canvas) {
+-      const ctx = canvas.getContext("2d");
+-      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+-    }
+-    this.#updateCaptureUI();
+   }
+ 
+-  #updateCaptureUI() {
+-    const root = this.renderRoot;
+-    if (!root) {
++  async #openDialog() {
++    if (this._dialogOpen) {
+       return;
+     }
+-    const sequenceEl = root.querySelector(".capture-sequence");
+-    if (sequenceEl) {
+-      sequenceEl.textContent = formatGesture(this._captureSequence) || "—";
++    this.#resetDialogState();
++    this._dialogOpen = true;
++    await this.updateComplete;
++    const dialog = this.renderRoot?.querySelector(".gesture-dialog");
++    if (dialog && !dialog.open) {
++      dialog.showModal();
++    }
++  }
++
++  #closeDialog() {
++    const dialog = this.renderRoot?.querySelector(".gesture-dialog");
++    if (dialog?.open) {
++      dialog.close();
+     }
+-    const addButton = root.querySelector("#gesture-add");
+-    if (addButton) {
+-      addButton.disabled = !this._captureSequence;
++    this.#resetDialogState();
++    this.requestUpdate();
++  }
++
++  #onDialogClosed() {
++    if (this._dialogOpen) {
++      this.#resetDialogState();
++      this.requestUpdate();
+     }
+   }
+ 
+@@ -146,8 +191,8 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+       return;
+     }
+     const rect = canvas.getBoundingClientRect();
+-    const width = Math.max(1, Math.round(rect.width || 360));
+-    const height = Math.max(1, Math.round(rect.height || 120));
++    const width = Math.max(1, Math.round(rect.width || 400));
++    const height = Math.max(1, Math.round(rect.height || 140));
+     const dpr = window.devicePixelRatio || 1;
+     const pixelWidth = Math.round(width * dpr);
+     const pixelHeight = Math.round(height * dpr);
+@@ -211,7 +256,6 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+       canvas.setPointerCapture(event.pointerId);
+     } catch {}
+     this.#drawCapture(canvas, this._capturePoints);
+-    this.#updateCaptureUI();
+   }
+ 
+   #onPointerMove(event) {
+@@ -224,7 +268,6 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     this._captureSequence = this._captureRecognizer.sequence;
+     this._capturePoints.push(point);
+     this.#drawCapture(canvas, this._capturePoints);
+-    this.#updateCaptureUI();
+   }
+ 
+   #onPointerUp(event) {
+@@ -236,7 +279,6 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     try {
+       event.currentTarget.releasePointerCapture(event.pointerId);
+     } catch {}
+-    this.#updateCaptureUI();
+   }
+ 
+   #onPointerCancel() {
+@@ -245,43 +287,197 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     }
+     this._capturing = false;
+     this._captureSequence = this._captureRecognizer?.sequence || "";
+-    this.#updateCaptureUI();
+   }
+ 
+-  #addCapture() {
++  #saveDialog() {
+     const sequence = this._captureSequence;
+     if (!sequence) {
+       return;
+     }
+     const map = this.gestures.map(item => ({ ...item }));
+-    const existing = map.findIndex(item => item.gesture === sequence);
+     const entry = { gesture: sequence, action: this._captureAction };
+     if (this._captureAction === "reload" && this._captureBypassCache) {
+       entry.bypassCache = true;
+     }
++    if (
++      this._captureAction === "closeTab" &&
++      this._captureCloseTarget !== "default"
++    ) {
++      entry.closeTarget = this._captureCloseTarget;
++    }
++    const existing = map.findIndex(item => item.gesture === sequence);
+     if (existing >= 0) {
+       map[existing] = entry;
+     } else {
+       map.push(entry);
+     }
+-    this._capturing = false;
+-    this._captureSequence = "";
+-    this._capturePoints = [];
+-    this._captureRecognizer = null;
+-    this._captureBypassCache = false;
+     this.#commit(map);
++    this.#closeDialog();
++  }
++
++  #actionOptions() {
++    return GESTURE_ACTIONS.map(
++      action =>
++        html`<moz-option
++          value=${action.id}
++          data-l10n-id=${action.l10nId}
++        ></moz-option>`
++    );
++  }
++
++  #optionSelect(item, index) {
++    if (item.action === "reload") {
++      return html`<moz-select
++        class="gesture-option-select gesture-reload-mode"
++        .value=${item.bypassCache ? "bypass" : "normal"}
++        @change=${event => this.#changeReloadMode(index, event.target.value)}
++      >
++        ${RELOAD_MODE_OPTIONS.map(
++          option =>
++            html`<moz-option
++              value=${option.value}
++              data-l10n-id=${option.l10nId}
++            ></moz-option>`
++        )}
++      </moz-select>`;
++    }
++    if (item.action === "closeTab") {
++      return html`<moz-select
++        class="gesture-option-select gesture-close-target"
++        .value=${item.closeTarget || "default"}
++        @change=${event => this.#changeCloseTarget(index, event.target.value)}
++      >
++        ${CLOSE_TARGET_OPTIONS.map(
++          option =>
++            html`<moz-option
++              value=${option.value}
++              data-l10n-id=${option.l10nId}
++            ></moz-option>`
++        )}
++      </moz-select>`;
++    }
++    return html`<span class="gesture-option-placeholder"></span>`;
++  }
++
++  #captureOptionSelect() {
++    if (this._captureAction === "reload") {
++      return html`<moz-select
++        class="capture-option gesture-capture-reload"
++        .value=${this._captureBypassCache ? "bypass" : "normal"}
++        @change=${event => {
++          this._captureBypassCache = event.target.value === "bypass";
++        }}
++      >
++        ${RELOAD_MODE_OPTIONS.map(
++          option =>
++            html`<moz-option
++              value=${option.value}
++              data-l10n-id=${option.l10nId}
++            ></moz-option>`
++        )}
++      </moz-select>`;
++    }
++    if (this._captureAction === "closeTab") {
++      return html`<moz-select
++        class="capture-option gesture-capture-close"
++        .value=${this._captureCloseTarget}
++        @change=${event => {
++          this._captureCloseTarget = event.target.value;
++        }}
++      >
++        ${CLOSE_TARGET_OPTIONS.map(
++          option =>
++            html`<moz-option
++              value=${option.value}
++              data-l10n-id=${option.l10nId}
++            ></moz-option>`
++        )}
++      </moz-select>`;
++    }
++    return html`<span class="capture-option-placeholder"></span>`;
++  }
++
++  #dialogTemplate() {
++    return html`
++      <dialog
++        class="gesture-dialog"
++        @close=${() => this.#onDialogClosed()}
++        @click=${event => {
++          if (event.target === event.currentTarget) {
++            this.#closeDialog();
++          }
++        }}
++      >
++        <div class="gesture-dialog-content">
++          <h2
++            class="gesture-dialog-title"
++            data-l10n-id="personal-gesture-dialog-title"
++          ></h2>
++          <p
++            class="gesture-dialog-hint"
++            data-l10n-id="personal-gesture-dialog-hint"
++          ></p>
++          <canvas
++            id="gesture-capture"
++            width="400"
++            height="140"
++            @pointerdown=${event => this.#onPointerDown(event)}
++            @pointermove=${event => this.#onPointerMove(event)}
++            @pointerup=${event => this.#onPointerUp(event)}
++            @pointercancel=${event => this.#onPointerCancel(event)}
++            @contextmenu=${event => {
++              event.preventDefault();
++              event.stopPropagation();
++            }}
++          ></canvas>
++          <p
++            class="gesture-duplicate"
++            ?hidden=${!this._captureSequence ||
++            !this.gestures.some(
++              item => item.gesture === this._captureSequence
++            )}
++            data-l10n-id="personal-gesture-duplicate"
++          ></p>
++          <div class="gesture-dialog-controls">
++            <span class="capture-sequence"
++              >${formatGesture(this._captureSequence) || "—"}</span
++            >
++            <moz-select
++              class="gesture-capture-action"
++              .value=${this._captureAction}
++              @change=${event => {
++                this._captureAction = event.target.value;
++                if (this._captureAction === "reload") {
++                  this._captureCloseTarget = "default";
++                } else if (this._captureAction === "closeTab") {
++                  this._captureBypassCache = false;
++                }
++              }}
++            >
++              ${this.#actionOptions()}
++            </moz-select>
++            ${this.#captureOptionSelect()}
++          </div>
++          <div class="gesture-dialog-footer">
++            <moz-button
++              class="gesture-dialog-cancel"
++              data-l10n-id="personal-gesture-dialog-cancel"
++              @click=${() => this.#closeDialog()}
++            ></moz-button>
++            <moz-button
++              id="gesture-dialog-save"
++              data-l10n-id="personal-gesture-dialog-save"
++              ?disabled=${!this._captureSequence}
++              @click=${() => this.#saveDialog()}
++            ></moz-button>
++          </div>
++        </div>
++      </dialog>
++    `;
+   }
+ 
+   inputTemplate() {
+     const gestures = this.gestures;
+-    const actionOptions = () =>
+-      GESTURE_ACTIONS.map(
+-        action =>
+-          html`<moz-option
+-            value=${action.id}
+-            data-l10n-id=${action.l10nId}
+-          ></moz-option>`
+-      );
+     return html`
+       <div class="gesture-editor">
+         <div class="gesture-rows">
+@@ -298,23 +494,9 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+                       @change=${event =>
+                         this.#changeAction(index, event.target.value)}
+                     >
+-                      ${actionOptions()}
++                      ${this.#actionOptions()}
+                     </moz-select>
+-                    ${item.action === "reload"
+-                      ? html`<label class="bypass-cache"
+-                          ><input
+-                            type="checkbox"
+-                            .checked=${item.bypassCache === true}
+-                            @change=${event =>
+-                              this.#toggleBypassCache(
+-                                index,
+-                                event.target.checked
+-                              )}
+-                          /><span
+-                            data-l10n-id="personal-gesture-editor-bypass-cache"
+-                          ></span
+-                        ></label>`
+-                      : ""}
++                    ${this.#optionSelect(item, index)}
+                     <moz-button
+                       class="gesture-remove"
+                       data-l10n-id="personal-gesture-editor-remove"
+@@ -329,71 +511,20 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+               ></div>`}
+         </div>
+ 
+-        <div class="gesture-record">
+-          <div
+-            class="gesture-record-title"
+-            data-l10n-id="personal-gesture-editor-capture-title"
+-          ></div>
+-          <div
+-            class="gesture-record-hint"
+-            data-l10n-id="personal-gesture-editor-hint"
+-          ></div>
+-          <canvas
+-            id="gesture-capture"
+-            width="360"
+-            height="120"
+-            @pointerdown=${event => this.#onPointerDown(event)}
+-            @pointermove=${event => this.#onPointerMove(event)}
+-            @pointerup=${event => this.#onPointerUp(event)}
+-            @pointercancel=${event => this.#onPointerCancel(event)}
+-            @contextmenu=${event => {
+-              event.preventDefault();
+-              event.stopPropagation();
+-            }}
+-          ></canvas>
+-          <div class="gesture-record-controls">
+-            <span class="capture-sequence"
+-              >${formatGesture(this._captureSequence) || "—"}</span
+-            >
+-            <moz-select
+-              class="gesture-capture-action"
+-              .value=${this._captureAction}
+-              @change=${event => {
+-                this._captureAction = event.target.value;
+-                const bypass = this.renderRoot?.querySelector(".capture-bypass");
+-                if (bypass) {
+-                  bypass.hidden = this._captureAction !== "reload";
+-                }
+-              }}
+-            >
+-              ${actionOptions()}
+-            </moz-select>
+-            <label class="bypass-cache capture-bypass" ?hidden=${this._captureAction !== "reload"}>
+-              <input
+-                type="checkbox"
+-                .checked=${this._captureBypassCache}
+-                @change=${event => {
+-                  this._captureBypassCache = event.target.checked;
+-                }}
+-              />
+-              <span data-l10n-id="personal-gesture-editor-bypass-cache"></span>
+-            </label>
+-            <moz-button
+-              id="gesture-add"
+-              data-l10n-id="personal-gesture-editor-add"
+-              ?disabled=${!this._captureSequence}
+-              @click=${() => this.#addCapture()}
+-            ></moz-button>
+-          </div>
+-        </div>
+-
+         <div class="gesture-footer">
++          <moz-button
++            class="gesture-add-btn"
++            data-l10n-id="personal-gesture-editor-add"
++            @click=${() => this.#openDialog()}
++          ></moz-button>
+           <moz-button
+             class="gesture-reset"
+             data-l10n-id="personal-gesture-editor-reset"
+             @click=${() => this.#resetDefaults()}
+           ></moz-button>
+         </div>
++
++        ${this._dialogOpen ? this.#dialogTemplate() : ""}
+       </div>
+     `;
+   }
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index a856e44860bd..d87ae40dc135 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -179,17 +179,33 @@ personal-nimbusfox-gestures-blacklist =
+     .description = Domains separated by commas, for example: youtube.com, example.com. Gestures are disabled on these sites.
+ personal-nimbusfox-gestures-map =
+     .label = Gesture assignments
+-    .description = Pick an action for each gesture, remove it, or record a new gesture with the right mouse button.
+-personal-gesture-editor-capture-title = Record a new gesture
+-personal-gesture-editor-hint = Hold the right mouse button in the area below and draw a gesture, then choose an action and press Add.
++    .description = Pick an action and option for each gesture, remove it, or add a new gesture.
+ personal-gesture-editor-add =
+     .label = Add
+ personal-gesture-editor-reset =
+     .label = Reset to preset
+ personal-gesture-editor-remove =
+     .label = Remove
+-personal-gesture-editor-empty = No gestures yet — record one below.
+-personal-gesture-editor-bypass-cache = Bypass cache (Ctrl+F5)
++personal-gesture-editor-empty = No gestures yet — press Add.
++personal-gesture-dialog-title = New gesture
++personal-gesture-dialog-hint = Hold the right mouse button in the area below and draw a gesture, then choose an action and press Save.
++personal-gesture-dialog-save =
++    .label = Save
++personal-gesture-dialog-cancel =
++    .label = Cancel
++personal-gesture-duplicate = This gesture is already assigned — its action will be replaced.
++personal-gesture-reload-normal =
++    .label = Normal reload
++personal-gesture-reload-bypass =
++    .label = Bypass cache (Ctrl+F5)
++personal-gesture-close-target-default =
++    .label = As in browser
++personal-gesture-close-target-left =
++    .label = Tab to the left
++personal-gesture-close-target-right =
++    .label = Tab to the right
++personal-gesture-close-target-last-active =
++    .label = Last active
+ personal-gesture-hint-no-action = No action
+ personal-gesture-cancel-zone = Cancel
+ personal-gesture-action-back = Back
+@@ -200,10 +216,16 @@ personal-gesture-action-reload = Reload
+     .label = Reload
+ personal-gesture-action-reload-bypass-cache = Reload bypassing cache
+     .label = Reload bypassing cache
+-personal-gesture-action-scroll-top = Scroll to top
+-    .label = Scroll to top
+-personal-gesture-action-scroll-bottom = Scroll to bottom
+-    .label = Scroll to bottom
++personal-gesture-action-scroll-top = To top of page
++    .label = To top of page
++personal-gesture-action-scroll-bottom = To bottom of page
++    .label = To bottom of page
++personal-gesture-action-scroll-page-up = Page up (one screen)
++    .label = Page up (one screen)
++personal-gesture-action-scroll-page-down = Page down (one screen)
++    .label = Page down (one screen)
++personal-gesture-action-close-tab = Close tab
++    .label = Close tab
+ personal-gesture-action-close-tab-left = Close tab → left
+     .label = Close tab → left
+ personal-gesture-action-close-tab-right = Close tab → right

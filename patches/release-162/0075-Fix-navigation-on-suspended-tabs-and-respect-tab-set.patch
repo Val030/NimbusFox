@@ -1,0 +1,250 @@
+From 99f76a1c7546127a9f5caa4e8d65e73fdf4b7584 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 21 Dec 2026 21:03:52 +0300
+Subject: [PATCH 075/158] Fix navigation on suspended tabs and respect tab
+ settings
+
+---
+ .../content/personal-tab-suspension.mjs       | 68 ++++++++++---------
+ .../sessionstore/SessionStore.sys.mjs         | 47 +++++++++++++
+ .../components/tabbrowser/Tabbrowser.sys.mjs  | 30 ++++++++
+ browser/components/tabbrowser/content/tab.mjs |  5 +-
+ 4 files changed, 118 insertions(+), 32 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index 0deb9ea514c9..ccb48ef677f0 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -88,7 +88,6 @@ export class PersonalTabSuspensionManager {
+     this._onPagePopupShowing = null;
+     this._onPageMenuCommand = null;
+     this._onPlaceholderClick = null;
+-    this._onPlaceholderKeyDown = null;
+     this._onSplitViewChanged = null;
+     this._onPrefChanged = null;
+     this._onUnload = null;
+@@ -514,12 +513,6 @@ export class PersonalTabSuspensionManager {
+       if (this._onPlaceholderClick) {
+         this._placeholder.removeEventListener("click", this._onPlaceholderClick);
+       }
+-      if (this._onPlaceholderKeyDown) {
+-        this._placeholder.removeEventListener(
+-          "keydown",
+-          this._onPlaceholderKeyDown
+-        );
+-      }
+       this._placeholder.hidden = true;
+     }
+     if (this._onPrefChanged) {
+@@ -556,21 +549,7 @@ export class PersonalTabSuspensionManager {
+     this._onPlaceholderClick = () => {
+       this.#restoreSelectedSuspendedTab();
+     };
+-    this._onPlaceholderKeyDown = event => {
+-      if (
+-        event.key === "Enter" ||
+-        event.key === " " ||
+-        event.key === "Spacebar"
+-      ) {
+-        event.preventDefault();
+-        this.#restoreSelectedSuspendedTab();
+-      }
+-    };
+     this._placeholder.addEventListener("click", this._onPlaceholderClick);
+-    this._placeholder.addEventListener(
+-      "keydown",
+-      this._onPlaceholderKeyDown
+-    );
+     this._placeholder.hidden = true;
+   }
+ 
+@@ -641,6 +620,40 @@ export class PersonalTabSuspensionManager {
+     return restored;
+   }
+ 
++  /**
++   * Cancels the suspended state before browser chrome navigates the tab to a
++   * new URL, so the saved page cannot be restored over the requested load.
++   *
++   * @param {MozTabbrowserTab} tab
++   */
++  prepareSuspendedTabForNavigation(tab) {
++    if (!tab?.isConnected || tab.closing) {
++      return false;
++    }
++    if (
++      !tab.hasAttribute(ATTR_TAB_SUSPENDED) &&
++      !tab.hasAttribute(ATTR_TAB_SUSPENDED_URL) &&
++      !tab.hasAttribute(ATTR_TAB_SUSPENDED_TITLE)
++    ) {
++      return false;
++    }
++    this._tabState.delete(tab);
++    this._dirtyFormTabs.delete(tab);
++    this._nativePreparedState.delete(tab);
++    clearSuspendedTabData(tab);
++    try {
++      lazy.SessionStore.discardPendingTabRestore?.(tab);
++    } catch (error) {
++      console.error(
++        "PersonalTabSuspension: failed to discard pending restore",
++        error
++      );
++    }
++    this.#hidePlaceholder();
++    this.#updatePlaceholder();
++    return true;
++  }
++
+   #handleTabSelected() {
+     const tab = this.gBrowser.selectedTab;
+     if (tab?.splitview) {
+@@ -792,16 +805,6 @@ export class PersonalTabSuspensionManager {
+     pane.addEventListener("click", () => {
+       this.#restoreTabFromPlaceholder(tab);
+     });
+-    pane.addEventListener("keydown", event => {
+-      if (
+-        event.key === "Enter" ||
+-        event.key === " " ||
+-        event.key === "Spacebar"
+-      ) {
+-        event.preventDefault();
+-        this.#restoreTabFromPlaceholder(tab);
+-      }
+-    });
+     host.appendChild(pane);
+     this._panePlaceholders.set(tab, pane);
+     return pane;
+@@ -927,6 +930,9 @@ export class PersonalTabSuspensionManager {
+     const expectedUrl = state.url || "";
+ 
+     const attempt = async () => {
++      if (this._tabState.get(tab) !== state) {
++        return;
++      }
+       if (!tab.isConnected || tab.closing) {
+         this._tabState.delete(tab);
+         return;
+diff --git a/browser/components/sessionstore/SessionStore.sys.mjs b/browser/components/sessionstore/SessionStore.sys.mjs
+index 2766daed6a8c..f1ac48238afe 100644
+--- a/browser/components/sessionstore/SessionStore.sys.mjs
++++ b/browser/components/sessionstore/SessionStore.sys.mjs
+@@ -3612,6 +3612,53 @@ class _SessionStore {
+     return false;
+   }
+ 
++  /**
++   * Drops the saved state of a pending tab before browser chrome navigates it
++   * to a new URL, so the old page cannot be restored over the new load.
++   *
++   * @param {MozTabbrowserTab} aTab
++   */
++  discardPendingTabRestore(aTab) {
++    if (!aTab) {
++      return;
++    }
++    let browser = aTab.linkedBrowser;
++    if (browser && TAB_STATE_FOR_BROWSER.has(browser)) {
++      this.#resetTabRestoringState(aTab);
++    } else {
++      if (browser?.permanentKey) {
++        this.#restoreListeners.get(browser.permanentKey)?.unregister();
++      }
++      try {
++        browser?.browsingContext?.clearRestoreState();
++      } catch (error) {
++        // The browser may not be inserted yet.
++      }
++    }
++    TAB_LAZY_STATES.delete(aTab);
++    TabRestoreQueue.remove(aTab);
++    if (browser?.permanentKey) {
++      try {
++        lazy.TabStateCache.update(browser.permanentKey, {
++          history: { entries: [], index: 0 },
++          scroll: null,
++          formdata: null,
++          storage: null,
++          disallow: null,
++          userTypedValue: "",
++          userTypedClear: 0,
++          image: "",
++          searchMode: null,
++        });
++      } catch (error) {
++        // Cache reset is best-effort.
++      }
++    }
++    aTab.removeAttribute("pending");
++    aTab.removeAttribute("discarded");
++    aTab.removeAttribute("discarded-skip-on-close");
++  }
++
+   /**
+    * @param {BrowserWindow} aWindow
+    * @param {MozTabbrowserTab} aTab
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 3b3f4775fffb..9a57574a66e2 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -998,6 +998,20 @@ export class Tabbrowser {
+     const unchangedRemoteness = [];
+ 
+     for (const tab of this.selectedTabs) {
++      if (
++        tab.hasAttribute("personal-suspended") &&
++        tab.hasAttribute("pending")
++      ) {
++        try {
++          tab.documentGlobal?.PersonalTabSuspension?.restoreTab?.(tab);
++        } catch (error) {
++          console.error(
++            "PersonalTabSuspension: cannot restore tab for reload",
++            error
++          );
++        }
++        continue;
++      }
+       const browser = tab.linkedBrowser;
+       const url = browser.currentURI;
+       const urlSpec = url.spec;
+@@ -11408,6 +11422,22 @@ let URILoadingWrapper = {
+       uri = this._fixupURIString(browser, uriString, loadURIOptions);
+     }
+ 
++    let win =
++      browser.documentGlobal ||
++      browser.ownerDocument?.defaultView ||
++      browser.ownerGlobal;
++    let host = win?.gBrowser?.getTabForBrowser?.(browser);
++    if (host?.hasAttribute("personal-suspended")) {
++      try {
++        win.PersonalTabSuspension?.prepareSuspendedTabForNavigation?.(host);
++      } catch (error) {
++        console.error(
++          "PersonalTabSuspension: cannot prepare tab for navigation",
++          error
++        );
++      }
++    }
++
+     this._updateTriggerMetadataForLoad(
+       browser,
+       uriString || uri.spec,
+diff --git a/browser/components/tabbrowser/content/tab.mjs b/browser/components/tabbrowser/content/tab.mjs
+index 4484c28a7bb5..05d5b37eff7d 100644
+--- a/browser/components/tabbrowser/content/tab.mjs
++++ b/browser/components/tabbrowser/content/tab.mjs
+@@ -358,7 +358,10 @@ export class MozTabbrowserTab extends MozElements.MozTab {
+   // Like isEmpty, but ignoring the load in progress. Only for callers which
+   // know that load is being taken away from the tab.
+   get isEmptyIgnoringLoad() {
+-    if (this.hasAttribute("customizemode")) {
++    if (
++      this.hasAttribute("customizemode") ||
++      this.hasAttribute("personal-suspended")
++    ) {
+       return false;
+     }
+ 

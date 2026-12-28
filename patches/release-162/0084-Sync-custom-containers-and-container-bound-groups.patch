@@ -1,0 +1,1399 @@
+From 1766439c95611112dec73ba75083125d7ce1bd5f Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 22 Dec 2026 21:58:33 +0300
+Subject: [PATCH 084/158] Sync custom containers and container-bound groups
+
+---
+ .../personal/content/personal-groups-ui.mjs   |   4 +-
+ .../content/personal-sync-containers.mjs      | 504 ++++++++++++++++++
+ .../personal/content/personal-sync-engine.mjs |   9 +
+ .../personal/content/personal-sync-groups.mjs | 142 ++++-
+ .../personal/content/personal-sync-store.mjs  |   4 +
+ .../personal/content/personal-sync.mjs        | 148 ++++-
+ .../personal/content/personal-tab-groups.mjs  |  86 ++-
+ browser/components/personal/jar.mn            |   1 +
+ browser/locales/en-US/browser/personal.ftl    |  10 +-
+ 9 files changed, 831 insertions(+), 77 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-sync-containers.mjs
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 8b8f93572895..805260f59e08 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -2869,7 +2869,7 @@ export class PersonalGroupsUI {
+         titleId: "personal-groups-dialog-container-title",
+         titleFallback: "Bind group to container?",
+         messageId: "personal-groups-dialog-container-bind-message",
+-        messageFallback: `Tabs in this group will be reopened in container “${name}”. Cookies and sessions are not transferred. The group will stay local and won't be synced.`,
++        messageFallback: `Tabs in this group will be reopened in container “${name}”. Cookies and sessions are not transferred. The container and group will sync, but cookies and sessions stay on this device.`,
+         messageArgs: { name },
+         confirmId: "personal-groups-dialog-container-bind-confirm",
+         confirmFallback: "Bind container",
+@@ -2883,7 +2883,7 @@ export class PersonalGroupsUI {
+       titleFallback: "Remove container from group?",
+       messageId: "personal-groups-dialog-container-unbind-message",
+       messageFallback:
+-        "Tabs in this group will be reopened without a container. The group will stay local.",
++        "Tabs in this group will be reopened without a container. The group will remain a regular synced group.",
+       confirmId: "personal-groups-dialog-container-unbind-confirm",
+       confirmFallback: "Remove container",
+       confirmStyle: "primary",
+diff --git a/browser/components/personal/content/personal-sync-containers.mjs b/browser/components/personal/content/personal-sync-containers.mjs
+new file mode 100644
+index 000000000000..8d28fcb5f7a9
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-containers.mjs
+@@ -0,0 +1,504 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* global Services */
++
++import {
++  GROUP_COLORS,
++  getContainerIcons,
++  getPublicContainer,
++  getPublicContainers,
++  isContainersEnabled,
++  isPublicContainerId,
++  normalizeGroupIcon,
++} from "chrome://browser/content/personal/personal-containers.mjs";
++import {
++  compareClocks,
++  nextTimestamp,
++} from "chrome://browser/content/personal/personal-sync-engine.mjs";
++
++const lazy = {};
++
++ChromeUtils.defineESModuleGetters(lazy, {
++  ContextualIdentityService:
++    "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
++});
++
++export const CONTAINER_RECORD_VERSION = 1;
++export const CONTAINER_MAP_PREF = "browser.personal.sync.containerMap";
++export const DEFAULT_CONTAINER_SLOT_COUNT = 4;
++export const CONTAINER_SYNC_ID_RE =
++  /^(?:default-[1-4]|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
++
++function readMapping() {
++  let raw = "";
++  try {
++    raw = Services.prefs.getStringPref(CONTAINER_MAP_PREF, "");
++  } catch (error) {
++    raw = "";
++  }
++  if (!raw) {
++    return {};
++  }
++  let parsed;
++  try {
++    parsed = JSON.parse(raw);
++  } catch (error) {
++    return {};
++  }
++  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
++    return {};
++  }
++  const mapping = {};
++  for (const [syncId, localId] of Object.entries(parsed)) {
++    if (!isValidContainerSyncId(syncId)) {
++      continue;
++    }
++    const id = Number(localId);
++    if (Number.isInteger(id) && id > 0 && id !== 0xffffffff) {
++      mapping[syncId] = id;
++    }
++  }
++  return mapping;
++}
++
++function writeMapping(mapping) {
++  const cleaned = {};
++  for (const [syncId, localId] of Object.entries(mapping || {})) {
++    if (isValidContainerSyncId(syncId) && Number.isInteger(localId) && localId > 0) {
++      cleaned[syncId] = localId;
++    }
++  }
++  try {
++    Services.prefs.setStringPref(CONTAINER_MAP_PREF, JSON.stringify(cleaned));
++  } catch (error) {
++    // Pref may be locked by policy.
++  }
++}
++
++export function isValidContainerSyncId(syncId) {
++  return typeof syncId === "string" && CONTAINER_SYNC_ID_RE.test(syncId);
++}
++
++export function getDefaultContainerSyncId(localId) {
++  return localId >= 1 && localId <= DEFAULT_CONTAINER_SLOT_COUNT
++    ? `default-${localId}`
++    : "";
++}
++
++export function registerContainerMapping(syncId, localId) {
++  if (!isValidContainerSyncId(syncId) || !Number.isInteger(localId) || localId <= 0) {
++    return false;
++  }
++  if (syncId.startsWith("default-")) {
++    return false;
++  }
++  const mapping = readMapping();
++  let changed = false;
++  for (const key of Object.keys(mapping)) {
++    if (mapping[key] === localId) {
++      delete mapping[key];
++      changed = true;
++    }
++  }
++  if (mapping[syncId] !== localId) {
++    mapping[syncId] = localId;
++    changed = true;
++  }
++  if (changed) {
++    writeMapping(mapping);
++  }
++  return changed;
++}
++
++export function forgetContainerLocalId(localId) {
++  const id = Number(localId);
++  if (!Number.isInteger(id) || id <= 0) {
++    return false;
++  }
++  const mapping = readMapping();
++  let changed = false;
++  for (const [syncId, mappedId] of Object.entries(mapping)) {
++    if (mappedId === id) {
++      delete mapping[syncId];
++      changed = true;
++    }
++  }
++  if (changed) {
++    writeMapping(mapping);
++  }
++  return changed;
++}
++
++export function forgetContainerSyncId(syncId) {
++  const mapping = readMapping();
++  if (!(syncId in mapping)) {
++    return false;
++  }
++  delete mapping[syncId];
++  writeMapping(mapping);
++  return true;
++}
++
++export function getContainerSyncIdForLocalId(localId, { create = false } = {}) {
++  const id = Number(localId);
++  if (!Number.isInteger(id) || id <= 0 || id === 0xffffffff) {
++    return "";
++  }
++  const defaultSyncId = getDefaultContainerSyncId(id);
++  if (defaultSyncId) {
++    return defaultSyncId;
++  }
++  const mapping = readMapping();
++  for (const [syncId, mappedId] of Object.entries(mapping)) {
++    if (mappedId === id) {
++      return syncId;
++    }
++  }
++  if (!create) {
++    return "";
++  }
++  const syncId = Services.uuid
++    .generateUUID()
++    .toString()
++    .slice(1, -1)
++    .toLowerCase();
++  mapping[syncId] = id;
++  writeMapping(mapping);
++  return syncId;
++}
++
++export function resolveLocalContainerId(syncId) {
++  if (!isValidContainerSyncId(syncId)) {
++    return 0;
++  }
++  if (syncId.startsWith("default-")) {
++    const id = Number(syncId.slice("default-".length));
++    return isPublicContainerId(id) ? id : 0;
++  }
++  const mapping = readMapping();
++  const localId = Number(mapping[syncId] || 0);
++  return localId > 0 && isPublicContainerId(localId) ? localId : 0;
++}
++
++export function normalizeContainerRecord(
++  value,
++  expectedSyncId = null
++) {
++  if (!value || typeof value !== "object" || Array.isArray(value)) {
++    throw new Error("invalid-container-record");
++  }
++  const syncId = String(value.syncId || "");
++  if (
++    value.version !== CONTAINER_RECORD_VERSION ||
++    !isValidContainerSyncId(syncId) ||
++    (expectedSyncId && syncId !== expectedSyncId)
++  ) {
++    throw new Error("invalid-container-record");
++  }
++  const updatedAt = Number(value.updatedAt);
++  const deviceId = String(value.deviceId || "");
++  if (value.deleted) {
++    return {
++      version: CONTAINER_RECORD_VERSION,
++      syncId,
++      deleted: true,
++      updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
++      deviceId,
++    };
++  }
++  return {
++    version: CONTAINER_RECORD_VERSION,
++    syncId,
++    deleted: false,
++    name: String(value.name ?? "").trim().slice(0, 200),
++    icon: String(value.icon ?? "").trim().slice(0, 64),
++    color: String(value.color ?? "").trim().slice(0, 64),
++    updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
++    deviceId,
++  };
++}
++
++export function cloneContainerRecord(record) {
++  return normalizeContainerRecord(record, record?.syncId || null);
++}
++
++function normalizeContainerFields(fields) {
++  return {
++    name: String(fields?.name ?? "").trim().slice(0, 200),
++    icon: String(fields?.icon ?? "").trim().slice(0, 64),
++    color: String(fields?.color ?? "").trim().slice(0, 64),
++  };
++}
++
++function containerFieldsEqual(existing, fields) {
++  return (
++    !existing.deleted &&
++    String(existing.name || "") === fields.name &&
++    String(existing.icon || "") === fields.icon &&
++    String(existing.color || "") === fields.color
++  );
++}
++
++/**
++ * Fold live public containers into the sync shadow. Missing live records are
++ * tombstoned so container deletions propagate to other devices.
++ */
++export function collectLocalContainersIntoShadow(
++  shadowContainers,
++  localEntries,
++  deviceId,
++  { now = () => Date.now() } = {}
++) {
++  let changed = false;
++  const visited = new Set();
++  for (const entry of localEntries || []) {
++    const syncId = String(entry?.syncId || "");
++    if (!isValidContainerSyncId(syncId) || visited.has(syncId)) {
++      continue;
++    }
++    visited.add(syncId);
++    const fields = normalizeContainerFields(entry.fields);
++    const existing = shadowContainers[syncId];
++    if (!existing) {
++      shadowContainers[syncId] = {
++        version: CONTAINER_RECORD_VERSION,
++        syncId,
++        ...fields,
++        deleted: false,
++        updatedAt: nextTimestamp(0, now()),
++        deviceId: String(deviceId || ""),
++      };
++      changed = true;
++    } else if (existing.deleted || !containerFieldsEqual(existing, fields)) {
++      const existingFields = existing.deleted
++        ? normalizeContainerFields({})
++        : normalizeContainerFields(existing);
++      if (
++        existing.deleted ||
++        existingFields.name !== fields.name ||
++        existingFields.icon !== fields.icon ||
++        existingFields.color !== fields.color
++      ) {
++        shadowContainers[syncId] = {
++          version: CONTAINER_RECORD_VERSION,
++          syncId,
++          ...fields,
++          deleted: false,
++          updatedAt: nextTimestamp(existing.updatedAt, now()),
++          deviceId: String(deviceId || ""),
++        };
++        changed = true;
++      }
++    }
++  }
++  for (const [syncId, existing] of Object.entries(shadowContainers)) {
++    if (visited.has(syncId) || existing.deleted) {
++      continue;
++    }
++    shadowContainers[syncId] = {
++      version: CONTAINER_RECORD_VERSION,
++      syncId,
++      deleted: true,
++      updatedAt: nextTimestamp(existing.updatedAt, now()),
++      deviceId: String(deviceId || ""),
++    };
++    changed = true;
++  }
++  return changed;
++}
++
++export function mergeContainerRecord(local, remote) {
++  if (!local && !remote) {
++    return null;
++  }
++  if (!local) {
++    return cloneContainerRecord(remote);
++  }
++  if (!remote) {
++    return cloneContainerRecord(local);
++  }
++  const localRecord = cloneContainerRecord(local);
++  const remoteRecord = cloneContainerRecord(remote);
++  return compareClocks(localRecord, remoteRecord) >= 0
++    ? localRecord
++    : remoteRecord;
++}
++
++export function mergeContainerWorld(shadowContainers, remoteContainers) {
++  const remoteMap =
++    remoteContainers instanceof Map
++      ? remoteContainers
++      : new Map(Object.entries(remoteContainers || {}));
++  const keys = new Set([
++    ...Object.keys(shadowContainers || {}),
++    ...remoteMap.keys(),
++  ]);
++  const merged = {};
++  for (const syncId of [...keys].sort()) {
++    if (!isValidContainerSyncId(syncId)) {
++      continue;
++    }
++    const winner = mergeContainerRecord(
++      shadowContainers?.[syncId] || null,
++      remoteMap.get(syncId) || null
++    );
++    if (winner) {
++      merged[syncId] = winner;
++    }
++  }
++  return merged;
++}
++
++export function sameContainerRecord(a, b) {
++  if (!a || !b) {
++    return false;
++  }
++  const left = cloneContainerRecord(a);
++  const right = cloneContainerRecord(b);
++  return JSON.stringify(left) === JSON.stringify(right);
++}
++
++export function collectLocalContainers() {
++  const entries = [];
++  if (!isContainersEnabled()) {
++    return entries;
++  }
++  const liveIds = new Set();
++  for (const identity of getPublicContainers()) {
++    if (identity?.policy) {
++      continue;
++    }
++    const localId = Number(identity.userContextId);
++    if (!Number.isInteger(localId) || localId <= 0) {
++      continue;
++    }
++    liveIds.add(localId);
++    const syncId = getContainerSyncIdForLocalId(localId, { create: true });
++    if (!syncId) {
++      continue;
++    }
++    entries.push({
++      syncId,
++      fields: {
++        name: identity.name ? String(identity.name).trim() : "",
++        icon: String(identity.icon || ""),
++        color: String(identity.color || ""),
++      },
++    });
++  }
++  // Drop mappings for containers that no longer exist locally.
++  const mapping = readMapping();
++  let mappingChanged = false;
++  for (const [syncId, localId] of Object.entries(mapping)) {
++    if (!liveIds.has(localId)) {
++      delete mapping[syncId];
++      mappingChanged = true;
++    }
++  }
++  if (mappingChanged) {
++    writeMapping(mapping);
++  }
++  return entries;
++}
++
++function normalizedContainerIcon(icon, fallback) {
++  const normalized = normalizeGroupIcon(icon);
++  if (normalized) {
++    return normalized;
++  }
++  if (fallback && normalizeGroupIcon(fallback)) {
++    return normalizeGroupIcon(fallback);
++  }
++  return getContainerIcons()[0] || "briefcase";
++}
++
++function normalizedContainerColor(color, fallback) {
++  if (GROUP_COLORS.has(color)) {
++    return color;
++  }
++  if (GROUP_COLORS.has(fallback)) {
++    return fallback;
++  }
++  return "blue";
++}
++
++function applyContainerRecord(manager, syncId, record) {
++  const localId = resolveLocalContainerId(syncId);
++  if (record.deleted) {
++    if (!localId) {
++      forgetContainerSyncId(syncId);
++      return;
++    }
++    try {
++      lazy.ContextualIdentityService.remove(localId);
++    } catch (error) {
++      // Container may already be gone.
++    }
++    forgetContainerLocalId(localId);
++    return;
++  }
++  const existing = localId ? getPublicContainer(localId) : null;
++  const rawName = String(record.name || "").trim();
++  const icon = normalizedContainerIcon(record.icon, existing?.icon);
++  const color = normalizedContainerColor(record.color, existing?.color);
++  if (existing) {
++    const isDefault = localId <= DEFAULT_CONTAINER_SLOT_COUNT;
++    if (isDefault && !rawName) {
++      // Preserve localized built-in container labels unless the user
++      // explicitly renamed the built-in container.
++      return;
++    }
++    const name = rawName || String(existing.name || "").trim();
++    if (!name) {
++      return;
++    }
++    if (
++      existing.name === name &&
++      existing.icon === icon &&
++      existing.color === color
++    ) {
++      return;
++    }
++    try {
++      lazy.ContextualIdentityService.update(localId, name, icon, color);
++    } catch (error) {
++      // Keep the existing container when it cannot be updated.
++    }
++    return;
++  }
++  if (syncId.startsWith("default-")) {
++    return;
++  }
++  const name = rawName || "Container";
++  try {
++    const created = lazy.ContextualIdentityService.create(name, icon, color);
++    if (created?.userContextId) {
++      registerContainerMapping(syncId, Number(created.userContextId));
++    }
++  } catch (error) {
++    // Keep syncing other containers if one cannot be created.
++  }
++}
++
++export function applyMergedContainers(manager, mergedContainers) {
++  if (!isContainersEnabled() || !mergedContainers) {
++    return;
++  }
++  const previousSkip = manager.skipContainerReopenOnRemove;
++  manager.skipContainerReopenOnRemove = true;
++  manager.suppressEvents++;
++  try {
++    for (const syncId of Object.keys(mergedContainers).sort()) {
++      const record = mergedContainers[syncId];
++      if (!record || !isValidContainerSyncId(syncId)) {
++        continue;
++      }
++      applyContainerRecord(manager, syncId, record);
++    }
++  } finally {
++    manager.suppressEvents--;
++    manager.skipContainerReopenOnRemove = previousSkip;
++  }
++}
+diff --git a/browser/components/personal/content/personal-sync-engine.mjs b/browser/components/personal/content/personal-sync-engine.mjs
+index 41b322a44573..8fbac026a9ea 100644
+--- a/browser/components/personal/content/personal-sync-engine.mjs
++++ b/browser/components/personal/content/personal-sync-engine.mjs
+@@ -61,6 +61,7 @@ function normalizeGroupFields(fields, { deleted = false, updatedAt, deviceId })
+     defaultLabel: deleted ? false : Boolean(fields?.defaultLabel),
+     pinnedToPanel: deleted ? true : fields?.pinnedToPanel !== false,
+     noSuspend: deleted ? false : Boolean(fields?.noSuspend),
++    containerId: deleted ? "" : String(fields?.containerId || ""),
+     order: deleted ? null : normalizeOrder(fields?.order),
+     deleted: Boolean(deleted),
+     updatedAt: numberOrZero(updatedAt),
+@@ -102,6 +103,7 @@ function normalizeTabEntry(entry) {
+     pinned: Boolean(entry.pinned),
+     order: Number.isFinite(order) ? Math.max(0, Math.floor(order)) : 0,
+     splitKey: String(entry.splitKey || ""),
++    containerId: String(entry.containerId || ""),
+     suspended: Boolean(entry.suspended),
+     suspendedTitle: String(entry.suspendedTitle || ""),
+     scrollY: normalizeScrollY(entry.scrollY),
+@@ -121,6 +123,7 @@ function cloneGroup(group) {
+       defaultLabel: false,
+       pinnedToPanel: true,
+       noSuspend: false,
++      containerId: "",
+       order: null,
+       deleted: true,
+       updatedAt: numberOrZero(group.updatedAt),
+@@ -134,6 +137,7 @@ function cloneGroup(group) {
+     defaultLabel: Boolean(group.defaultLabel),
+     pinnedToPanel: group.pinnedToPanel !== false,
+     noSuspend: Boolean(group.noSuspend),
++    containerId: String(group.containerId || ""),
+     order: normalizeOrder(group.order),
+     deleted: false,
+     updatedAt: numberOrZero(group.updatedAt),
+@@ -154,6 +158,7 @@ function cloneTab(entry) {
+     pinned: Boolean(entry.pinned),
+     order: Math.max(0, Math.floor(Number(entry.order) || 0)),
+     splitKey: String(entry.splitKey || ""),
++    containerId: String(entry.containerId || ""),
+     suspended: Boolean(entry.suspended),
+     suspendedTitle: String(entry.suspendedTitle || ""),
+     scrollY: normalizeScrollY(entry.scrollY),
+@@ -306,6 +311,7 @@ function groupFieldsFromSnapshot(group) {
+     icon: String(group.icon || ""),
+     pinnedToPanel: group.pinnedToPanel !== false,
+     noSuspend: Boolean(group.noSuspend),
++    containerId: String(group.containerId || ""),
+     order: normalizeOrder(group.order),
+   };
+ }
+@@ -316,6 +322,7 @@ function tabFieldsFromSnapshot(tab) {
+     pinned: Boolean(tab.pinned),
+     order: Math.max(0, Math.floor(Number(tab.order) || 0)),
+     splitKey: String(tab.splitKey || ""),
++    containerId: String(tab.containerId || ""),
+     suspended: Boolean(tab.suspended),
+     suspendedTitle: String(tab.suspendedTitle || ""),
+     scrollY: normalizeScrollY(tab.scrollY),
+@@ -332,6 +339,7 @@ function groupFieldsEqual(group, fields) {
+     group.defaultLabel === fields.defaultLabel &&
+     group.pinnedToPanel === fields.pinnedToPanel &&
+     Boolean(group.noSuspend) === fields.noSuspend &&
++    String(group.containerId || "") === String(fields.containerId || "") &&
+     normalizeOrder(group.order) === fields.order
+   );
+ }
+@@ -344,6 +352,7 @@ function tabFieldsEqual(entry, fields) {
+     entry.pinned === fields.pinned &&
+     entry.order === fields.order &&
+     String(entry.splitKey || "") === String(fields.splitKey || "") &&
++    String(entry.containerId || "") === String(fields.containerId || "") &&
+     Boolean(entry.suspended) === Boolean(fields.suspended) &&
+     String(entry.suspendedTitle || "") === String(fields.suspendedTitle || "") &&
+     normalizeScrollY(entry.scrollY) === normalizeScrollY(fields.scrollY) &&
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 459ebbddaec8..ba3e7a9561b4 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -50,8 +50,15 @@ import {
+   getGroupContainerId,
+   getTabContainerId,
+   isPrivateTab,
++  isPublicContainerId,
+   normalizeGroupIcon,
++  setGroupContainerId,
+ } from "chrome://browser/content/personal/personal-containers.mjs";
++import {
++  getContainerSyncIdForLocalId,
++  isValidContainerSyncId,
++  resolveLocalContainerId,
++} from "chrome://browser/content/personal/personal-sync-containers.mjs";
+ 
+ export const ATTR_CLOUD = "personal-cloud";
+ export const ATTR_CLOUD_ID = "personal-cloud-id";
+@@ -99,14 +106,19 @@ const NON_SYNCED_URLS = new Set([
+ ]);
+ 
+ export function isSyncableTab(tab) {
++  if (!tab?.isConnected) {
++    return false;
++  }
++  const containerId = getTabContainerId(tab);
++  if (containerId !== 0 && !isPublicContainerId(containerId)) {
++    return false;
++  }
+   return Boolean(
+-    tab?.isConnected &&
+-      !tab.closing &&
++    !tab.closing &&
+       !tab.hidden &&
+       tab.linkedBrowser &&
+       !tab.hasAttribute(ATTR_CLOSE_PLACEHOLDER) &&
+       !isPrivateTab(tab) &&
+-      getTabContainerId(tab) === 0 &&
+       !NON_SYNCED_URLS.has(getTabSyncedUrl(tab))
+   );
+ }
+@@ -117,6 +129,21 @@ export function getTabSyncedUrl(tab) {
+     if (suspendedURL) {
+       return suspendedURL;
+     }
++    try {
++      const win =
++        tab?.ownerDocument?.defaultView ||
++        Services.wm.getMostRecentWindow("navigator:browser");
++      const pendingURL = win?.PersonalTabSuspension?.getTabPageURL?.(tab) || "";
++      if (
++        pendingURL &&
++        pendingURL !== "about:blank" &&
++        pendingURL !== "about:newtab"
++      ) {
++        return pendingURL;
++      }
++    } catch (error) {
++      // Fall through to the direct browser URI.
++    }
+     const direct = tab?.linkedBrowser?.currentURI?.spec || "";
+     if (direct && direct !== "about:blank") {
+       return direct;
+@@ -162,11 +189,7 @@ export function ensureGroupCloud(manager, group, { shouldSync = true } = {}) {
+   if (!group?.isConnected || !shouldSync) {
+     return false;
+   }
+-  if (
+-    group.hasAttribute(ATTR_LOCAL_ONLY) ||
+-    getGroupContainerId(group) > 0 ||
+-    group.hasAttribute(ATTR_GROUP_CONTAINER)
+-  ) {
++  if (group.hasAttribute(ATTR_LOCAL_ONLY)) {
+     return false;
+   }
+   let cloudId = group.getAttribute(ATTR_CLOUD_ID);
+@@ -194,12 +217,19 @@ export function markAllGroupsCloudByDefault(manager, shouldSync) {
+   }
+   let changed = false;
+   for (const group of Array.from(manager.groups || [])) {
++    if (!group?.isConnected) {
++      continue;
++    }
+     if (
+-      !group?.isConnected ||
+-      group.hasAttribute(ATTR_LOCAL_ONLY) ||
+-      getGroupContainerId(group) > 0 ||
+-      group.hasAttribute(ATTR_GROUP_CONTAINER)
++      getGroupContainerId(group) > 0 &&
++      group.hasAttribute(ATTR_LOCAL_ONLY)
+     ) {
++      // Container groups used to be forced local-only; now they sync with
++      // their container binding and tabs.
++      group.removeAttribute(ATTR_LOCAL_ONLY);
++      changed = true;
++    }
++    if (group.hasAttribute(ATTR_LOCAL_ONLY)) {
+       continue;
+     }
+     if (ensureGroupCloud(manager, group, { shouldSync: true })) {
+@@ -222,8 +252,6 @@ export function collectLocalSnapshot(manager) {
+     if (
+       !group?.isConnected ||
+       group.hasAttribute(ATTR_LOCAL_ONLY) ||
+-      getGroupContainerId(group) > 0 ||
+-      group.hasAttribute(ATTR_GROUP_CONTAINER) ||
+       !group.hasAttribute(ATTR_CLOUD)
+     ) {
+       continue;
+@@ -237,6 +265,10 @@ export function collectLocalSnapshot(manager) {
+     }
+     ensureTabSyncIds(group);
+     const defaultLabel = group.hasAttribute(ATTR_DEFAULT_LABEL);
++    const groupContainerId = getGroupContainerId(group);
++    const groupContainerSyncId = groupContainerId
++      ? getContainerSyncIdForLocalId(groupContainerId, { create: true })
++      : "";
+     const groupTabs = [...group.tabs];
+     const splitKeys = new Map();
+     for (const tab of groupTabs) {
+@@ -300,11 +332,17 @@ export function collectLocalSnapshot(manager) {
+           // Custom values are best-effort.
+         }
+       }
++      const tabContainerId = getTabContainerId(tab);
++      const tabContainerSyncId =
++        tabContainerId > 0 && isPublicContainerId(tabContainerId)
++          ? getContainerSyncIdForLocalId(tabContainerId, { create: true })
++          : "";
+       tabs.push({
+         syncId,
+         url,
+         pinned: tab.hasAttribute(ATTR_PINNED),
+         splitKey: splitKeys.get(tab) || "",
++        containerId: tabContainerSyncId,
+         suspended,
+         suspendedTitle,
+         scrollY,
+@@ -322,8 +360,9 @@ export function collectLocalSnapshot(manager) {
+         ? manager.isPinnedToPanel(group)
+         : group.getAttribute(ATTR_PINNED_TO_PANEL) !== "false",
+       noSuspend: group.hasAttribute(ATTR_GROUP_NO_SUSPEND),
++      containerId: groupContainerSyncId,
+       // Order is the position among synced groups, independent of local-only
+-      // and container groups that stay on this device.
++      // groups that stay on this device.
+       order: groups.length,
+       tabs,
+     });
+@@ -343,6 +382,17 @@ function createCloudGroup(manager, cloudId, groupRecord) {
+   const color = VALID_COLORS.has(groupRecord.color)
+     ? groupRecord.color
+     : "blue";
++  const containerSyncId = String(groupRecord.containerId || "");
++  let localContainerId = 0;
++  if (containerSyncId) {
++    if (!isValidContainerSyncId(containerSyncId)) {
++      return null;
++    }
++    localContainerId = resolveLocalContainerId(containerSyncId);
++    if (!localContainerId) {
++      return null;
++    }
++  }
+   let group = null;
+   try {
+     group = gBrowser.addTabGroup([], {
+@@ -376,11 +426,19 @@ function createCloudGroup(manager, cloudId, groupRecord) {
+   if (groupRecord.defaultLabel) {
+     group.setAttribute(ATTR_DEFAULT_LABEL, "true");
+   }
++  setGroupContainerId(group, localContainerId);
+   return group;
+ }
+ 
+ function updateCloudGroup(manager, group, record, cloudId) {
+   const groupRecord = record.group;
++  const containerSyncId = String(groupRecord.containerId || "");
++  const localContainerId = containerSyncId
++    ? resolveLocalContainerId(containerSyncId)
++    : 0;
++  if (containerSyncId && !localContainerId) {
++    return false;
++  }
+   if (!group.hasAttribute(ATTR_CLOUD)) {
+     group.setAttribute(ATTR_CLOUD, "true");
+   }
+@@ -440,6 +498,8 @@ function updateCloudGroup(manager, group, record, cloudId) {
+   } else if (group.hasAttribute(ATTR_GROUP_ICON)) {
+     group.removeAttribute(ATTR_GROUP_ICON);
+   }
++  setGroupContainerId(group, localContainerId);
++  return true;
+ }
+ 
+ function findCloudGroupInWindow(manager, syncId, excludedGroup) {
+@@ -503,6 +563,17 @@ async function reconcileGroupTabs(manager, group, record) {
+   const orderedEntries = [];
+   for (const entry of desired) {
+     const { syncId, url, pinned } = entry;
++    const containerSyncId = String(
++      entry.containerId || record.group?.containerId || ""
++    );
++    let desiredContainerId = containerSyncId
++      ? resolveLocalContainerId(containerSyncId)
++      : 0;
++    if (containerSyncId && !desiredContainerId) {
++      desiredContainerId = record.group?.containerId
++        ? resolveLocalContainerId(record.group.containerId)
++        : 0;
++    }
+     let tab = localById.get(syncId) || null;
+     if (tab && tab.group !== group) {
+       tab = null;
+@@ -525,7 +596,11 @@ async function reconcileGroupTabs(manager, group, record) {
+       let created = null;
+       const wantSuspended = Boolean(entry.suspended) && Boolean(url);
+       try {
+-        const options = { inBackground: true, tabGroup: group };
++        const options = {
++          inBackground: true,
++          tabGroup: group,
++          userContextId: desiredContainerId || 0,
++        };
+         if (wantSuspended) {
+           options.createLazyBrowser = true;
+           options.lazyTabTitle = entry.suspendedTitle || url;
+@@ -536,6 +611,7 @@ async function reconcileGroupTabs(manager, group, record) {
+           created = gBrowser.addTrustedTab("about:blank", {
+             inBackground: true,
+             tabGroup: group,
++            userContextId: desiredContainerId || 0,
+           });
+         } catch (fallbackError) {
+           created = null;
+@@ -567,6 +643,36 @@ async function reconcileGroupTabs(manager, group, record) {
+       tab = created;
+       localById.set(syncId, tab);
+     }
++    if (
++      tab?.isConnected &&
++      tab.group === group &&
++      getTabContainerId(tab) !== desiredContainerId
++    ) {
++      let recreated = null;
++      try {
++        recreated = await manager.recreateTabInContext(
++          tab,
++          desiredContainerId,
++          { targetGroup: group }
++        );
++      } catch (error) {
++        recreated = null;
++      }
++      if (!recreated?.isConnected) {
++        continue;
++      }
++      if (recreated.group !== group) {
++        try {
++          group.addTabs([recreated]);
++        } catch (error) {
++          removeTabQuietly(recreated);
++          continue;
++        }
++      }
++      recreated.setAttribute(ATTR_SYNC_ID, syncId);
++      localById.set(syncId, recreated);
++      tab = recreated;
++    }
+     if (!tab?.isConnected || tab.group !== group) {
+       continue;
+     }
+@@ -924,7 +1030,9 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+       if (!group?.isConnected) {
+         continue;
+       }
+-      updateCloudGroup(manager, group, record, cloudId);
++      if (!updateCloudGroup(manager, group, record, cloudId)) {
++        continue;
++      }
+       await reconcileGroupTabs(manager, group, record);
+     }
+     const orderedGroups = entries
+diff --git a/browser/components/personal/content/personal-sync-store.mjs b/browser/components/personal/content/personal-sync-store.mjs
+index 364a528ed09e..f54ed8c6050d 100644
+--- a/browser/components/personal/content/personal-sync-store.mjs
++++ b/browser/components/personal/content/personal-sync-store.mjs
+@@ -175,6 +175,7 @@ function emptyState() {
+     deviceId: null,
+     vault: null,
+     groups: {},
++    containers: {},
+     lastSyncAt: 0,
+     lastError: null,
+     paused: false,
+@@ -195,6 +196,9 @@ function normalizeState(value) {
+   if (value.groups && typeof value.groups === "object") {
+     state.groups = value.groups;
+   }
++  if (value.containers && typeof value.containers === "object") {
++    state.containers = value.containers;
++  }
+   if (Number.isFinite(value.lastSyncAt)) {
+     state.lastSyncAt = value.lastSyncAt;
+   }
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 340b24d046a3..abc2eaf574d2 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -26,6 +26,16 @@ import {
+   markAllGroupsCloudByDefault,
+   stripCloudAttributes,
+ } from "chrome://browser/content/personal/personal-sync-groups.mjs";
++import { isContainersEnabled } from "chrome://browser/content/personal/personal-containers.mjs";
++import {
++  applyMergedContainers,
++  collectLocalContainers,
++  collectLocalContainersIntoShadow,
++  isValidContainerSyncId,
++  mergeContainerWorld,
++  normalizeContainerRecord,
++  sameContainerRecord,
++} from "chrome://browser/content/personal/personal-sync-containers.mjs";
+ import {
+   PersonalSyncStore,
+   SYNC_CATEGORY_PREFS,
+@@ -82,9 +92,11 @@ const {
+ 
+ const VAULT_FILE = "vault.json";
+ const GROUPS_DIR = "groups";
++const CONTAINERS_DIR = "containers";
+ const DATA_DIR = "data";
+ const GROUP_FILE_SUFFIX = ".json";
+ const GROUP_AAD_PREFIX = "personal-sync/groups/v1/";
++const CONTAINER_AAD_PREFIX = "personal-sync/containers/v1/";
+ const CATEGORY_AAD_PREFIX = "personal-sync/";
+ const CATEGORIES_SHADOW_FILE = "personal-sync-categories.enc.json";
+ const CATEGORIES_SHADOW_AAD = "personal-sync/shadow/v1";
+@@ -1207,6 +1219,7 @@ export class PersonalSync {
+     }
+     this.state.vault = created.vault;
+     this.state.groups = {};
++    this.state.containers = {};
+     this.state.lastSyncAt = 0;
+     this.state.lastError = null;
+     this.state.paused = false;
+@@ -1418,6 +1431,7 @@ export class PersonalSync {
+     if (this.state) {
+       this.state.vault = null;
+       this.state.groups = {};
++      this.state.containers = {};
+       this.state.lastSyncAt = 0;
+       this.state.lastError = null;
+       this.state.paused = false;
+@@ -1612,11 +1626,7 @@ export class PersonalSync {
+   }
+ 
+   saveGroupToCloud(group) {
+-    if (
+-      !group?.isConnected ||
+-      !this.active ||
+-      this.manager.isContainerGroup?.(group)
+-    ) {
++    if (!group?.isConnected || !this.active) {
+       return false;
+     }
+     if (!this.shouldSyncGroups()) {
+@@ -1978,8 +1988,23 @@ export class PersonalSync {
+       return { ok: false, code: "not-ready" };
+     }
+     this.markGroupsCloudByDefault();
++    const containersEnabled = isContainersEnabled();
++    let containersLocalChanged = false;
+     let localChanged = false;
+     try {
++      if (containersEnabled) {
++        if (
++          !this.state.containers ||
++          typeof this.state.containers !== "object"
++        ) {
++          this.state.containers = {};
++        }
++        containersLocalChanged = collectLocalContainersIntoShadow(
++          this.state.containers,
++          collectLocalContainers(),
++          this.state.deviceId
++        );
++      }
+       localChanged = collectLocalIntoShadow(
+         this.state.groups,
+         collectLocalSnapshot(this.manager),
+@@ -1996,7 +2021,7 @@ export class PersonalSync {
+       return { ok: false, code: normalized.code, error: this._lastError };
+     }
+     if (!this.masterKeyBytes) {
+-      if (localChanged) {
++      if (localChanged || containersLocalChanged) {
+         try {
+           await this.store.saveState();
+         } catch (error) {
+@@ -2041,6 +2066,7 @@ export class PersonalSync {
+     if (
+       onlyIfLocalChanges &&
+       !localChanged &&
++      !containersLocalChanged &&
+       !categoryLocalChanged &&
+       !this._forceSync &&
+       !hasUninitializedCategories
+@@ -2081,6 +2107,59 @@ export class PersonalSync {
+         this.state.vault = remoteVault;
+       }
+ 
++      const groupsKey = this.groupsKey;
++      const remoteContainers = new Map();
++      if (containersEnabled) {
++        let containerEntries;
++        try {
++          containerEntries = await provider.list(CONTAINERS_DIR);
++        } catch (error) {
++          throw normalizeError(error, "remote-list-failed");
++        }
++        for (const entry of containerEntries || []) {
++          if (!entry || entry.isDir || typeof entry.name !== "string") {
++            continue;
++          }
++          if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
++            continue;
++          }
++          const syncId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
++          if (!isValidContainerSyncId(syncId)) {
++            continue;
++          }
++          let text;
++          try {
++            text = await provider.getText(
++              `${CONTAINERS_DIR}/${entry.name}`
++            );
++          } catch (error) {
++            throw normalizeError(error, "remote-read-failed");
++          }
++          if (text === null) {
++            continue;
++          }
++          let decrypted;
++          try {
++            decrypted = await decryptJson(
++              text,
++              groupsKey,
++              `${CONTAINER_AAD_PREFIX}${syncId}`
++            );
++          } catch (error) {
++            const decryptError = makeError("decrypt-failed", error);
++            decryptError.containerId = syncId;
++            throw decryptError;
++          }
++          let record;
++          try {
++            record = normalizeContainerRecord(decrypted, syncId);
++          } catch (error) {
++            throw makeError("invalid-container-record", error);
++          }
++          remoteContainers.set(syncId, record);
++        }
++      }
++
+       let entries;
+       try {
+         entries = await provider.list(GROUPS_DIR);
+@@ -2088,7 +2167,6 @@ export class PersonalSync {
+         throw normalizeError(error, "remote-list-failed");
+       }
+       const remoteRecords = new Map();
+-      const groupsKey = this.groupsKey;
+       for (const entry of entries) {
+         if (!entry || entry.isDir || typeof entry.name !== "string") {
+           continue;
+@@ -2136,6 +2214,14 @@ export class PersonalSync {
+ 
+       // Pick up any local edits that happened while waiting for the network.
+       try {
++        if (containersEnabled) {
++          containersLocalChanged =
++            collectLocalContainersIntoShadow(
++              this.state.containers,
++              collectLocalContainers(),
++              this.state.deviceId
++            ) || containersLocalChanged;
++        }
+         localChanged =
+           collectLocalIntoShadow(
+             this.state.groups,
+@@ -2146,6 +2232,22 @@ export class PersonalSync {
+         throw normalizeError(error);
+       }
+ 
++      let mergedContainers = null;
++      if (containersEnabled) {
++        mergedContainers = mergeContainerWorld(
++          this.state.containers,
++          remoteContainers
++        );
++        this._applying = true;
++        try {
++          applyMergedContainers(this.manager, mergedContainers);
++          this.state.containers = mergedContainers;
++          await Promise.resolve();
++        } finally {
++          this._applying = false;
++        }
++      }
++
+       const merged = mergeWorld(this.state.groups, remoteRecords);
+       this._applying = true;
+       try {
+@@ -2188,6 +2290,36 @@ export class PersonalSync {
+         }
+       }
+ 
++      if (containersEnabled && mergedContainers) {
++        for (const [syncId, record] of Object.entries(mergedContainers)) {
++          if (!isValidContainerSyncId(syncId)) {
++            continue;
++          }
++          const remote = remoteContainers.get(syncId) || null;
++          if (remote && sameContainerRecord(record, remote)) {
++            continue;
++          }
++          let encrypted;
++          try {
++            encrypted = await encryptJson(
++              record,
++              groupsKey,
++              `${CONTAINER_AAD_PREFIX}${syncId}`
++            );
++          } catch (error) {
++            throw makeError("encrypt-failed", error);
++          }
++          try {
++            await provider.putText(
++              `${CONTAINERS_DIR}/${syncId}.json`,
++              encrypted
++            );
++          } catch (error) {
++            throw normalizeError(error, "remote-write-failed");
++          }
++        }
++      }
++
+       if (this._categoriesShadow) {
+         let dataEntries;
+         try {
+@@ -2222,7 +2354,7 @@ export class PersonalSync {
+       this.#emit();
+       return {
+         ok: true,
+-        localChanged,
++        localChanged: localChanged || containersLocalChanged,
+         categoryErrors: { ...this._categoryErrors },
+       };
+     } catch (error) {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index b7d0df60fa0b..9b05672596a8 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -20,6 +20,7 @@ import {
+   normalizeGroupIcon,
+   toContainerId,
+ } from "chrome://browser/content/personal/personal-containers.mjs";
++import { forgetContainerLocalId } from "chrome://browser/content/personal/personal-sync-containers.mjs";
+ 
+ const { SessionStore } = ChromeUtils.importESModule(
+   "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs"
+@@ -266,9 +267,7 @@ class PersonalTabGroupsManager {
+     }
+     group.setAttribute(ATTR_GROUP_CONTAINER, String(targetId));
+     group.setAttribute(PERSONAL_CONTAINER_AUTO_LABEL, "true");
+-    group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
+-    group.removeAttribute(PERSONAL_CLOUD);
+-    group.removeAttribute(PERSONAL_CLOUD_ID);
++    this.sync?.ensureGroupCloud(group);
+     this.ui?.scheduleUpdate();
+     return group;
+   }
+@@ -307,15 +306,8 @@ class PersonalTabGroupsManager {
+       if (this.getGroupForContainer(targetId, group)) {
+         return false;
+       }
+-      if (
+-        group.hasAttribute(PERSONAL_CLOUD) ||
+-        group.hasAttribute(PERSONAL_CLOUD_ID)
+-      ) {
+-        this.makeGroupLocalOnly(group);
+-      } else if (!group.hasAttribute(PERSONAL_LOCAL_ONLY)) {
+-        group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
+-      }
+       group.setAttribute(ATTR_GROUP_CONTAINER, String(targetId));
++      this.sync?.ensureGroupCloud(group);
+     } else {
+       group.removeAttribute(ATTR_GROUP_CONTAINER);
+     }
+@@ -797,7 +789,10 @@ class PersonalTabGroupsManager {
+         topic === "contextual-identity-updated" ||
+         topic === "contextual-identity-reordered"
+       ) {
+-        queueMicrotask(() => this.#refreshContainerAutoLabels());
++        queueMicrotask(() => {
++          this.#refreshContainerAutoLabels();
++          this.sync?.notifyLocalChange();
++        });
+         return;
+       }
+       if (topic !== "contextual-identity-deleted") {
+@@ -816,6 +811,7 @@ class PersonalTabGroupsManager {
+       if (!containerId) {
+         return;
+       }
++      forgetContainerLocalId(containerId);
+       this.#handleContainerRemoved(containerId);
+     };
+     for (const topic of [
+@@ -885,41 +881,47 @@ class PersonalTabGroupsManager {
+       group => readGroupContainerId(group) === id
+     );
+     if (!groups.length) {
++      this.sync?.notifyLocalChange();
++      this.ui?.scheduleUpdate();
+       return;
+     }
+     for (const group of groups) {
+       group.removeAttribute(ATTR_GROUP_CONTAINER);
+       group.removeAttribute(PERSONAL_CONTAINER_AUTO_LABEL);
+-      if (!group.hasAttribute(PERSONAL_LOCAL_ONLY)) {
+-        group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
+-      }
+     }
+-    this._reopenQueue = this._reopenQueue
+-      .then(async () => {
+-        for (const group of groups) {
+-          if (!group?.isConnected) {
+-            continue;
+-          }
+-          for (const tab of [...group.tabs]) {
+-            if (
+-              !tab?.isConnected ||
+-              isPrivateTab(tab) ||
+-              getTabUserContextId(tab) !== id
+-            ) {
++    if (!this.skipContainerReopenOnRemove) {
++      this._reopenQueue = this._reopenQueue
++        .then(async () => {
++          for (const group of groups) {
++            if (!group?.isConnected) {
+               continue;
+             }
+-            await this.recreateTabInContext(tab, 0, { targetGroup: group });
++            for (const tab of [...group.tabs]) {
++              if (
++                !tab?.isConnected ||
++                isPrivateTab(tab) ||
++                getTabUserContextId(tab) !== id
++              ) {
++                continue;
++              }
++              await this.recreateTabInContext(tab, 0, { targetGroup: group });
++            }
+           }
+-        }
+-      })
+-      .catch(error =>
+-        console.error(
+-          "PersonalTabGroups: cannot reopen tabs after container removal",
+-          error
++        })
++        .catch(error =>
++          console.error(
++            "PersonalTabGroups: cannot reopen tabs after container removal",
++            error
++          )
+         )
+-      );
+-    this.sync?.notifyLocalChange();
+-    this.ui?.scheduleUpdate();
++        .then(() => {
++          this.sync?.notifyLocalChange();
++          this.ui?.scheduleUpdate();
++        });
++    } else {
++      this.sync?.notifyLocalChange();
++      this.ui?.scheduleUpdate();
++    }
+   }
+ 
+   #validateGroupContainers() {
+@@ -934,9 +936,6 @@ class PersonalTabGroupsManager {
+       }
+       group.removeAttribute(ATTR_GROUP_CONTAINER);
+       group.removeAttribute(PERSONAL_CONTAINER_AUTO_LABEL);
+-      if (!group.hasAttribute(PERSONAL_LOCAL_ONLY)) {
+-        group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
+-      }
+       if (!containersEnabled || !rawId) {
+         continue;
+       }
+@@ -964,9 +963,6 @@ class PersonalTabGroupsManager {
+   }
+ 
+   getGroupCloudVisualState(group) {
+-    if (this.isContainerGroup(group)) {
+-      return "inactive";
+-    }
+     if (!this.sync?.active) {
+       return "inactive";
+     }
+@@ -2311,7 +2307,7 @@ class PersonalTabGroupsManager {
+   }
+ 
+   removeFromCloud(group) {
+-    if (!group?.isConnected || this.isContainerGroup(group)) {
++    if (!group?.isConnected) {
+       return false;
+     }
+     if (this.sync?.active) {
+@@ -2327,7 +2323,7 @@ class PersonalTabGroupsManager {
+   }
+ 
+   saveToCloud(group) {
+-    if (!group?.isConnected || this.isContainerGroup(group)) {
++    if (!group?.isConnected) {
+       return false;
+     }
+     if (this.sync?.active) {
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 2bd9e2c8c7b8..4568459b4acd 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -31,6 +31,7 @@ browser.jar:
+   content/browser/personal/personal-sync-yandex-auth.mjs (content/personal-sync-yandex-auth.mjs)
+   content/browser/personal/personal-sync-engine.mjs      (content/personal-sync-engine.mjs)
+   content/browser/personal/personal-sync-groups.mjs      (content/personal-sync-groups.mjs)
++  content/browser/personal/personal-sync-containers.mjs  (content/personal-sync-containers.mjs)
+   content/browser/personal/personal-sync-records.mjs     (content/personal-sync-records.mjs)
+   content/browser/personal/personal-sync-bookmarks.mjs   (content/personal-sync-bookmarks.mjs)
+   content/browser/personal/personal-sync-history.mjs     (content/personal-sync-history.mjs)
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 57b3c0e58cb8..085b8c51e957 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -347,18 +347,18 @@ personal-gesture-action-open-link-new-tab = Open link under pointer in a new tab
+ ## Personal browser: end-to-end encrypted sync
+ 
+ personal-groups-menu-cloud-save = Make cloud group
+-personal-groups-container-status = Container: { $name } (not synced)
++personal-groups-container-status = Container: { $name }
+ personal-groups-container-badge =
+-    .title = Container: { $name } (not synced)
+-    .aria-label = Container: { $name } (not synced)
++    .title = Container: { $name }
++    .aria-label = Container: { $name }
+ personal-groups-dialog-container = Container
+ personal-groups-container-none = No container (regular group)
+ personal-groups-container-occupied = { $name } (used by another group)
+ personal-groups-dialog-container-title = Bind group to container?
+-personal-groups-dialog-container-bind-message = Tabs in this group will be reopened in container “{ $name }”. Cookies and sessions are not transferred. The group will stay local and won't be synced.
++personal-groups-dialog-container-bind-message = Tabs in this group will be reopened in container “{ $name }”. Cookies and sessions are not transferred. The container and group will sync, but cookies and sessions stay on this device.
+ personal-groups-dialog-container-bind-confirm = Bind container
+ personal-groups-dialog-container-unbind-title = Remove container from group?
+-personal-groups-dialog-container-unbind-message = Tabs in this group will be reopened without a container. The group will stay local.
++personal-groups-dialog-container-unbind-message = Tabs in this group will be reopened without a container. The group will remain a regular synced group.
+ personal-groups-dialog-container-unbind-confirm = Remove container
+ personal-groups-dialog-manage-containers = Manage containers…
+ personal-groups-container-disabled = Containers are disabled in Settings

@@ -1,0 +1,381 @@
+From 2e4c9b73edd7730def33dce562157abd37843fd1 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 24 Dec 2026 23:17:53 +0300
+Subject: [PATCH 102/158] Unify layout animation cleanup, fix folder drag
+ restoration, single-tab duplicate placement and new-tab sizing
+
+Finish and restore all inline layout animations before folder/tab drags and tab collection changes so failed/overlapping settle, temp-expand and collapse states cannot leave fixed widths or hidden tabs. Route single-tab duplicate (duplicateTabIn) through folder placement so duplicates stay after their source.
+---
+ browser/base/content/browser.js               |  12 +-
+ .../personal/content/personal-groups-ui.mjs   | 163 +++++++++++++++---
+ .../personal/content/personal-tab-groups.mjs  |   2 +
+ 3 files changed, 145 insertions(+), 32 deletions(-)
+
+diff --git a/browser/base/content/browser.js b/browser/base/content/browser.js
+index 4f02b7de11ac..33cd85589e5b 100644
+--- a/browser/base/content/browser.js
++++ b/browser/base/content/browser.js
+@@ -4296,15 +4296,19 @@ function duplicateTabIn(aTab, where, delta) {
+       );
+       break;
+     }
+-    case "tabshifted":
+-      SessionStore.duplicateTab(window, aTab, delta);
++    case "tabshifted": {
++      const newTab = SessionStore.duplicateTab(window, aTab, delta);
++      window.PersonalTabGroups?.placeDuplicatedTabInStack?.(aTab, newTab);
+       // A background tab has been opened, nothing else to do here.
+       break;
+-    case "tab":
+-      SessionStore.duplicateTab(window, aTab, delta, true, {
++    }
++    case "tab": {
++      const newTab = SessionStore.duplicateTab(window, aTab, delta, true, {
+         inBackground: false,
+       });
++      window.PersonalTabGroups?.placeDuplicatedTabInStack?.(aTab, newTab);
+       break;
++    }
+   }
+   if (aTab.group) {
+     Glean.tabgroup.tabInteractions.duplicate.add();
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index e355763420e7..3f8bc034b100 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -145,6 +145,9 @@ export class PersonalGroupsUI {
+     this._tempCollapseRecords = new Map();
+     this._stackWidthFreeze = null;
+     this._tabSettleAnimations = null;
++    this._tempExpandRecords = new Set();
++    this._stackDropAnimations = new Set();
++    this._pendingTransitionRestores = new Map();
+     this._tabStripHover = false;
+     this._tabStripHoverHandlers = null;
+     this._stackHoldListener = null;
+@@ -2810,7 +2813,28 @@ export class PersonalGroupsUI {
+     );
+   }
+ 
++  #flushInlineTransition(element) {
++    const pending = this._pendingTransitionRestores?.get(element);
++    if (!pending) {
++      return;
++    }
++    this._pendingTransitionRestores.delete(element);
++    if (element.style.transition === "none") {
++      element.style.transition = pending.transition;
++    }
++  }
++
++  #flushAllInlineTransitions() {
++    if (!this._pendingTransitionRestores?.size) {
++      return;
++    }
++    for (const element of [...this._pendingTransitionRestores.keys()]) {
++      this.#flushInlineTransition(element);
++    }
++  }
++
+   #captureInlineStyle(element) {
++    this.#flushInlineTransition(element);
+     const snapshot = {};
+     for (const property of STACK_ANIMATION_PROPS) {
+       snapshot[property] = element.style[property];
+@@ -2819,6 +2843,7 @@ export class PersonalGroupsUI {
+   }
+ 
+   #restoreInlineStyle(element, snapshot) {
++    this.#flushInlineTransition(element);
+     for (const property of STACK_ANIMATION_PROPS) {
+       element.style[property] = snapshot[property] ?? "";
+     }
+@@ -3114,11 +3139,14 @@ export class PersonalGroupsUI {
+     if (!element?.isConnected) {
+       return;
+     }
++    const token = {};
++    this._pendingTransitionRestores.set(element, { token, transition });
+     element.style.transition = "none";
+     window.requestAnimationFrame(() => {
+-      if (!element.isConnected) {
++      if (this._pendingTransitionRestores?.get(element)?.token !== token) {
+         return;
+       }
++      this._pendingTransitionRestores.delete(element);
+       if (element.style.transition === "none") {
+         element.style.transition = transition;
+       }
+@@ -3285,6 +3313,8 @@ export class PersonalGroupsUI {
+   } = {}) {
+     const freeze = this._stackWidthFreeze;
+     if (!freeze) {
++      this.#stopStackWidthFreezeHold();
++      this.#finishTabSettleAnimations();
+       return;
+     }
+     this.#stopStackWidthFreezeHold();
+@@ -3294,6 +3324,7 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this._stackWidthFreeze = null;
++    this.#finishTabSettleAnimations();
+     const vertical = freeze.vertical;
+     const freezeItems = new Map(
+       freeze.items
+@@ -3339,13 +3370,12 @@ export class PersonalGroupsUI {
+     if (!shouldAnimate) {
+       for (const item of items) {
+         if (freezeItems.has(item.element)) {
+-          this.#restoreInlineStyle(item.element, item.snapshot);
++          this.#restoreInlineStyleSmooth(item.element, item.snapshot);
+         }
+       }
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+-    this.#finishTabSettleAnimations();
+     for (const item of items) {
+       if (freezeItems.has(item.element)) {
+         this.#restoreInlineStyle(item.element, item.snapshot);
+@@ -3535,6 +3565,65 @@ export class PersonalGroupsUI {
+     }
+   }
+ 
++  #trackStackDropAnimation(animation) {
++    if (!animation) {
++      return;
++    }
++    this._stackDropAnimations?.add(animation);
++    const remove = () => {
++      this._stackDropAnimations?.delete(animation);
++    };
++    animation.finished.then(remove, remove);
++  }
++
++  #finishAllStackDropAnimations() {
++    if (!this._stackDropAnimations?.size) {
++      return;
++    }
++    for (const animation of [...this._stackDropAnimations]) {
++      try {
++        animation.cancel();
++      } catch (error) {
++        // The animation may already be finished.
++      }
++    }
++    this._stackDropAnimations.clear();
++  }
++
++  flushLayoutForTabChange() {
++    this.#finishAllTempStackExpands();
++    this.#finishTabSettleAnimations();
++    if (this._stackWidthFreeze) {
++      this.#releaseStackWidthFreeze({ immediate: true, force: true });
++    } else {
++      this.#stopStackWidthFreezeHold();
++    }
++    this.#finishAllStackAnimations();
++    this.#finishAllStackDropAnimations();
++    this.#flushAllInlineTransitions();
++    gBrowser.tabContainer?._invalidateCachedTabs?.();
++  }
++
++  #finishAllLayoutAnimations() {
++    this.#finishAllTempStackExpands();
++    this.#finishTabSettleAnimations();
++    if (this._stackWidthFreeze) {
++      this.#releaseStackWidthFreeze({ immediate: true, force: true });
++    } else {
++      this.#stopStackWidthFreezeHold();
++    }
++    this.#finishAllTempStackCollapses({
++      applyHidden: false,
++      restoreStyles: true,
++    });
++    this.#finishAllStackAnimations();
++    this.#finishAllStackDropAnimations();
++    this._dragCollapsedStacks?.clear();
++    this._tabDragCollapsedStacks?.clear();
++    this.#flushAllInlineTransitions();
++    gBrowser.tabContainer?._invalidateCachedTabs?.();
++  }
++
+   #getTabGroupById(groupId) {
+     for (const group of gBrowser.tabGroups || []) {
+       if (group?.id === groupId) {
+@@ -3582,7 +3671,7 @@ export class PersonalGroupsUI {
+         continue;
+       }
+       if (restoreStyles) {
+-        this.#restoreInlineStyle(item.tab, item.snapshot);
++        this.#restoreInlineStyleSmooth(item.tab, item.snapshot);
+       }
+       if (applyHidden) {
+         item.tab.setAttribute(ATTR_STACK_HIDDEN, "true");
+@@ -3600,6 +3689,8 @@ export class PersonalGroupsUI {
+   }
+ 
+   #startTempStackCollapse(keys) {
++    this.#finishAllTempStackExpands();
++    this.#flushAllInlineTransitions();
+     if (this.#prefersReducedMotion()) {
+       for (const key of keys || []) {
+         const sep = String(key).indexOf(":");
+@@ -3815,10 +3906,39 @@ export class PersonalGroupsUI {
+     return starts;
+   }
+ 
++  #finishTempExpandRecord(record) {
++    if (!record || !this._tempExpandRecords?.has(record)) {
++      return;
++    }
++    this._tempExpandRecords.delete(record);
++    for (const item of record.items) {
++      try {
++        item.animation?.cancel();
++      } catch (error) {
++        // The animation may already be finished.
++      }
++      if (item.tab?.isConnected) {
++        this.#restoreInlineStyleSmooth(item.tab, item.snapshot);
++      }
++    }
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++  }
++
++  #finishAllTempStackExpands() {
++    if (!this._tempExpandRecords?.size) {
++      return;
++    }
++    for (const record of [...this._tempExpandRecords]) {
++      this.#finishTempExpandRecord(record);
++    }
++  }
++
+   #animateTempStackExpand(starts) {
+     if (!starts?.size || this.#prefersReducedMotion()) {
+       return;
+     }
++    this.#finishAllTempStackExpands();
++    this.#flushAllInlineTransitions();
+     const duration = STACK_COLLAPSE_DURATION_MS;
+     const easing = "cubic-bezier(0.2, 0, 0, 1)";
+     // Measure every target size before changing any inline style: fixing one
+@@ -3854,7 +3974,7 @@ export class PersonalGroupsUI {
+           };
+       targets.push({ tab, start, targetSize, fullPadding });
+     }
+-    const records = [];
++    const record = { items: [] };
+     const animations = [];
+     for (const { tab, start, targetSize, fullPadding } of targets) {
+       const snapshot = this.#captureInlineStyle(tab);
+@@ -3914,26 +4034,17 @@ export class PersonalGroupsUI {
+         this.#restoreInlineStyle(tab, snapshot);
+         continue;
+       }
+-      records.push({ tab, snapshot, animation });
++      record.items.push({ tab, snapshot, animation });
+       animations.push(animation);
+     }
+-    if (!records.length) {
++    if (!record.items.length) {
+       return;
+     }
++    this._tempExpandRecords.add(record);
+     Promise.all(
+       animations.map(animation => animation.finished.catch(() => null))
+     ).then(() => {
+-      for (const record of records) {
+-        try {
+-          record.animation?.cancel();
+-        } catch (error) {
+-          // The animation may already be finished.
+-        }
+-        if (record.tab?.isConnected) {
+-          this.#restoreInlineStyle(record.tab, record.snapshot);
+-        }
+-      }
+-      gBrowser.tabContainer._invalidateCachedTabs?.();
++      this.#finishTempExpandRecord(record);
+     });
+   }
+ 
+@@ -4582,12 +4693,7 @@ export class PersonalGroupsUI {
+         return;
+       }
+       press.dragging = true;
+-      this.#finishAllStackAnimations();
+-      this.#finishAllTempStackCollapses({
+-        applyHidden: false,
+-        restoreStyles: true,
+-      });
+-      this.#releaseStackWidthFreeze({ immediate: true, force: true });
++      this.#finishAllLayoutAnimations();
+       press.collapsedKeys = new Set();
+       for (const stack of this.manager.getStacks?.(press.group) || []) {
+         const key = `${press.group.id}:${stack.id}`;
+@@ -4867,7 +4973,7 @@ export class PersonalGroupsUI {
+           continue;
+         }
+         try {
+-          element.animate(
++          const animation = element.animate(
+             [
+               { transform: `translate(${dx}px, ${dy}px)` },
+               { transform: "none" },
+@@ -4877,6 +4983,7 @@ export class PersonalGroupsUI {
+               easing: "cubic-bezier(0.2, 0, 0, 1)",
+             }
+           );
++          this.#trackStackDropAnimation(animation);
+         } catch (error) {
+           // Ignore animations when the platform does not support WAAPI.
+         }
+@@ -4895,13 +5002,14 @@ export class PersonalGroupsUI {
+         continue;
+       }
+       try {
+-        element.animate(
++        const animation = element.animate(
+           [{ opacity: "0" }, { opacity: "1" }],
+           {
+             duration: 200,
+             easing: "cubic-bezier(0.2, 0, 0, 1)",
+           }
+         );
++        this.#trackStackDropAnimation(animation);
+       } catch (error) {
+         // Ignore animations when the platform does not support WAAPI.
+       }
+@@ -5274,8 +5382,7 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this.#hideMemberDragUnderline();
+-    this.#finishAllStackAnimations();
+-    this.#releaseStackWidthFreeze({ immediate: true });
++    this.#finishAllLayoutAnimations();
+     const sourceGroup = tab.group;
+     const sourceStackId = getTabStackId(tab);
+     this._tabDragSource = {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 23a29f9d0741..842012cd6165 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -2987,6 +2987,7 @@ class PersonalTabGroupsManager {
+   }
+ 
+   #handleTabOpen(tab) {
++    this.ui?.flushLayoutForTabChange?.();
+     if (isPrivateContainerTab(tab)) {
+       markPrivateTab(tab);
+       this.privateTabs?.markTabPrivate(tab);
+@@ -3152,6 +3153,7 @@ class PersonalTabGroupsManager {
+   }
+ 
+   #handleTabClose(tab) {
++    this.ui?.flushLayoutForTabChange?.();
+     if (!this.initialized) {
+       this.ui?.scheduleUpdate();
+       return;

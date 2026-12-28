@@ -1,0 +1,664 @@
+From 2a1b0e9f490bf40d358d1c20943da0486ee2d20d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 12:58:16 +0300
+Subject: [PATCH 058/158] Add continuous tab drag autoscroll and drag-time
+ wheel scrolling
+
+---
+ .../tabbrowser/content/drag-and-drop.mjs      | 332 +++++++++++++++++-
+ .../content/tab-drag-wheel-hook.mjs           |  93 +++++
+ browser/components/tabbrowser/jar.mn          |   1 +
+ .../tabbrowser/win/tab-drag-wheel-hook.c      |  81 +++++
+ 4 files changed, 494 insertions(+), 13 deletions(-)
+ create mode 100644 browser/components/tabbrowser/content/tab-drag-wheel-hook.mjs
+ create mode 100644 browser/components/tabbrowser/win/tab-drag-wheel-hook.c
+
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index a76762fa8b40..43a72ca48137 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -5,6 +5,8 @@
+ /* global gBrowser, gMultiProcessBrowser, gNavToolbox, gReduceMotion,
+    MousePosTracker, RTL_UI, TAB_DROP_TYPE */
+ 
++import { WindowsTabDragWheelHook } from "chrome://browser/content/tabbrowser/tab-drag-wheel-hook.mjs";
++
+ const { Tabbrowser } = ChromeUtils.importESModule(
+   "moz-src:///browser/components/tabbrowser/Tabbrowser.sys.mjs"
+ );
+@@ -59,21 +61,37 @@ const elementToMove = element => {
+ // it.
+ const STALE_DRAG_CHECK_INTERVAL_MS = 1000;
+ 
+-// Minimum pointer travel (CSS px) required to switch the drop target again.
+-// This keeps neighbouring tabs from bouncing when the pointer jitters around
+-// the swap threshold.
+-const DROP_TARGET_HYSTERESIS_MIN_PX = 8;
++// Minimum pointer travel (CSS px, in tab-strip content coordinates) required
++// to switch the drop target again. This keeps neighbouring tabs from bouncing
++// when the pointer jitters around the swap threshold, while still letting the
++// target advance when the strip scrolls under a stationary pointer.
++const DROP_TARGET_HYSTERESIS_MIN_PX = 4;
+ const DROP_TARGET_HYSTERESIS_MAX_PX = 16;
+ const DROP_TARGET_HYSTERESIS_RATIO = 0.08;
+ 
++// Continuous auto-scroll near the edges of an overflowing tab strip while
++// dragging a tab (Chrome-like edge scroll, no extra pointer movement needed).
++const DRAG_AUTOSCROLL_EDGE_ZONE_PX = 48;
++const DRAG_AUTOSCROLL_MIN_SPEED_PX_PER_SEC = 120;
++const DRAG_AUTOSCROLL_MAX_SPEED_PX_PER_SEC = 720;
++
+ export class TabDragAndDrop {
+   #dragTime = 0;
+   #pinnedDropIndicatorTimeout = null;
+   #staleDragCheckTimer = null;
+   #dropAnimationFrame = 0;
++  #dragAutoScrollFrame = 0;
++  #dragAutoScrollVisualDir = 0;
++  #dragAutoScrollSpeed = 0;
++  #dragAutoScrollLastTime = 0;
++  #dragAutoScrollContainer = null;
++  #dragRefreshFrame = 0;
++  #lastDragRefreshScrollPos = null;
++  #lastDragOverEvent = null;
+ 
+   constructor(tabbrowserTabs) {
+     this._tabbrowserTabs = tabbrowserTabs;
++    this._windowsWheelHook = new WindowsTabDragWheelHook();
+   }
+ 
+   init() {
+@@ -129,7 +147,7 @@ export class TabDragAndDrop {
+     // buttons, even if we aren't dragging a tab, but then
+     // return to avoid drawing the drop indicator
+     var pixelsToScroll = 0;
+-    if (this._tabbrowserTabs.overflowing) {
++    if (!this.#isMovingTab() && this._tabbrowserTabs.overflowing) {
+       switch (event.originalTarget) {
+         case arrowScrollbox._scrollButtonUp:
+           pixelsToScroll = arrowScrollbox.scrollIncrement * -1;
+@@ -172,6 +190,12 @@ export class TabDragAndDrop {
+ 
+       if (dropEffect == "move") {
+         this.#setMovingTabMode(true);
++        this.#lastDragOverEvent = event;
++        if (this.#lastDragRefreshScrollPos == null) {
++          const container = this.#getDragScrollContainer(draggedTab);
++          this.#lastDragRefreshScrollPos =
++            this.#getDragScrollMetrics(container)?.current ?? 0;
++        }
+ 
+         // Pinned tabs in expanded vertical mode are on a grid format and require
+         // different logic to drag and drop.
+@@ -179,6 +203,7 @@ export class TabDragAndDrop {
+           this._animateExpandedPinnedTabMove(event);
+           return;
+         }
++        this.#updateDragAutoScroll(event);
+         this._animateTabMove(event);
+         return;
+       }
+@@ -871,16 +896,34 @@ export class TabDragAndDrop {
+     this._tabbrowserTabs.toggleAttribute("movingtab", movingTab);
+     gNavToolbox.toggleAttribute("movingtab", movingTab);
+ 
++    const arrowScrollbox = this._tabbrowserTabs.arrowScrollbox;
+     if (movingTab) {
+       this.#startStaleDragCheck();
+       window.addEventListener("dragleave", this.#onWindowDragLeave, {
+         capture: true,
+       });
++      window.addEventListener("wheel", this.#onWindowWheelDuringDrag, {
++        capture: true,
++        passive: false,
++      });
++      arrowScrollbox?.addEventListener("scroll", this.#onDragStripScroll, {
++        passive: true,
++      });
++      this._windowsWheelHook.start();
+     } else {
+       this.#stopStaleDragCheck();
+       window.removeEventListener("dragleave", this.#onWindowDragLeave, {
+         capture: true,
+       });
++      window.removeEventListener("wheel", this.#onWindowWheelDuringDrag, {
++        capture: true,
++      });
++      arrowScrollbox?.removeEventListener("scroll", this.#onDragStripScroll);
++      this._windowsWheelHook.stop();
++      this.#stopDragAutoScroll();
++      this.#cancelDragRefresh();
++      this.#lastDragRefreshScrollPos = null;
++      this.#lastDragOverEvent = null;
+     }
+   }
+ 
+@@ -894,12 +937,259 @@ export class TabDragAndDrop {
+     }
+     this._clearDragOverGroupingTimer();
+     this.#resetPinnedDropIndicator();
++    this.#stopDragAutoScroll();
++    this.#cancelDragRefresh();
+     this._tabbrowserTabs.removeAttribute("movingtab-group");
+     this._tabbrowserTabs.removeAttribute("movingtab-ungroup");
+     this._tabbrowserTabs.removeAttribute("movingtab-addToGroup");
+     this._setDragOverGroupColor(null);
+   }
+ 
++  #getDragScrollContainer(draggedTab) {
++    return draggedTab?.pinned
++      ? this._tabbrowserTabs.pinnedTabsContainer
++      : this._tabbrowserTabs.arrowScrollbox;
++  }
++
++  #getDragScrollMetrics(container) {
++    const box = container?.scrollbox;
++    if (!box) {
++      return null;
++    }
++    const vertical = this._tabbrowserTabs.verticalMode;
++    const rtl = !vertical && container.isRTLScrollbox;
++    const max = Math.max(
++      0,
++      vertical
++        ? box.scrollHeight - box.clientHeight
++        : box.scrollWidth - box.clientWidth
++    );
++    const raw = vertical ? box.scrollTop : box.scrollLeft;
++    const current = Math.min(Math.max(0, rtl ? -raw : raw), max);
++    return { container, box, vertical, rtl, max, current };
++  }
++
++  #setDragScrollPosition(metrics, position) {
++    const clamped = Math.min(Math.max(0, position), metrics.max);
++    if (metrics.vertical) {
++      metrics.box.scrollTo({ top: clamped, behavior: "instant" });
++    } else {
++      metrics.box.scrollTo({
++        left: metrics.rtl ? -clamped : clamped,
++        behavior: "instant",
++      });
++    }
++  }
++
++  #updateDragAutoScroll(event) {
++    if (!this.#isMovingTab()) {
++      this.#stopDragAutoScroll();
++      return;
++    }
++    const draggedTab = event.dataTransfer.mozGetDataAt(TAB_DROP_TYPE, 0);
++    const container = this.#getDragScrollContainer(draggedTab);
++    const metrics = this.#getDragScrollMetrics(container);
++    if (!container?.overflowing || !metrics || metrics.max <= 0.5) {
++      this.#stopDragAutoScroll();
++      return;
++    }
++    const rect = container.scrollbox.getBoundingClientRect();
++    const vertical = this._tabbrowserTabs.verticalMode;
++    const pointer = vertical ? event.clientY : event.clientX;
++    const cross = vertical ? event.clientX : event.clientY;
++    const start = vertical ? rect.top : rect.left;
++    const end = vertical ? rect.bottom : rect.right;
++    const crossStart = vertical ? rect.left : rect.top;
++    const crossEnd = vertical ? rect.right : rect.bottom;
++    const crossMargin = 20;
++    if (cross < crossStart - crossMargin || cross > crossEnd + crossMargin) {
++      this.#stopDragAutoScroll();
++      return;
++    }
++    const zone = DRAG_AUTOSCROLL_EDGE_ZONE_PX;
++    let dir = 0;
++    if (pointer <= start + zone) {
++      dir = -1;
++    } else if (pointer >= end - zone) {
++      dir = 1;
++    }
++    if (!dir) {
++      this.#stopDragAutoScroll();
++      return;
++    }
++    const edgeDist = Math.max(0, dir < 0 ? pointer - start : end - pointer);
++    const strength = Math.max(0, Math.min(1, 1 - edgeDist / zone));
++    this.#dragAutoScrollVisualDir = dir;
++    this.#dragAutoScrollSpeed =
++      DRAG_AUTOSCROLL_MIN_SPEED_PX_PER_SEC +
++      (DRAG_AUTOSCROLL_MAX_SPEED_PX_PER_SEC -
++        DRAG_AUTOSCROLL_MIN_SPEED_PX_PER_SEC) *
++        Math.pow(strength, 1.15);
++    this.#dragAutoScrollContainer = container;
++    if (!this.#dragAutoScrollFrame) {
++      this.#dragAutoScrollLastTime = 0;
++      this.#dragAutoScrollFrame = requestAnimationFrame(
++        this.#onDragAutoScrollFrame
++      );
++    }
++  }
++
++  #stopDragAutoScroll() {
++    if (this.#dragAutoScrollFrame) {
++      window.cancelAnimationFrame(this.#dragAutoScrollFrame);
++      this.#dragAutoScrollFrame = 0;
++    }
++    this.#dragAutoScrollVisualDir = 0;
++    this.#dragAutoScrollSpeed = 0;
++    this.#dragAutoScrollLastTime = 0;
++    this.#dragAutoScrollContainer = null;
++  }
++
++  #onDragAutoScrollFrame = now => {
++    this.#dragAutoScrollFrame = 0;
++    if (
++      !this.#isMovingTab() ||
++      !this.#dragAutoScrollVisualDir ||
++      !this.#dragAutoScrollContainer ||
++      !this.#lastDragOverEvent
++    ) {
++      return;
++    }
++    const container = this.#dragAutoScrollContainer;
++    const metrics = this.#getDragScrollMetrics(container);
++    if (!container.overflowing || !metrics || metrics.max <= 0.5) {
++      this.#stopDragAutoScroll();
++      return;
++    }
++    const dt = this.#dragAutoScrollLastTime
++      ? Math.min(
++          50,
++          Math.max(1, now - this.#dragAutoScrollLastTime)
++        )
++      : 16.67;
++    this.#dragAutoScrollLastTime = now;
++    const logicalDir = metrics.rtl
++      ? -this.#dragAutoScrollVisualDir
++      : this.#dragAutoScrollVisualDir;
++    const next = Math.min(
++      Math.max(
++        0,
++        metrics.current +
++          (logicalDir * this.#dragAutoScrollSpeed * dt) / 1000
++      ),
++      metrics.max
++    );
++    if (Math.abs(next - metrics.current) < 0.01) {
++      this.#dragAutoScrollVisualDir = 0;
++      return;
++    }
++    this.#setDragScrollPosition(metrics, next);
++    this.#scheduleDragRefresh();
++    this.#dragAutoScrollFrame = requestAnimationFrame(
++      this.#onDragAutoScrollFrame
++    );
++  };
++
++  #onDragStripScroll = () => {
++    if (this.#isMovingTab()) {
++      this.#scheduleDragRefresh();
++    }
++  };
++
++  #scheduleDragRefresh() {
++    if (this.#dragRefreshFrame) {
++      return;
++    }
++    this.#dragRefreshFrame = requestAnimationFrame(
++      this.#refreshDragAfterScroll
++    );
++  }
++
++  #cancelDragRefresh() {
++    if (this.#dragRefreshFrame) {
++      window.cancelAnimationFrame(this.#dragRefreshFrame);
++      this.#dragRefreshFrame = 0;
++    }
++  }
++
++  #refreshDragAfterScroll = () => {
++    this.#dragRefreshFrame = 0;
++    if (!this.#isMovingTab() || !this.#lastDragOverEvent) {
++      return;
++    }
++    const draggedTab = this._tabbrowserTabs.dragAndDropElements.find(
++      item => item._dragData
++    );
++    if (!draggedTab?._dragData) {
++      return;
++    }
++    const metrics = this.#getDragScrollMetrics(
++      this.#getDragScrollContainer(draggedTab)
++    );
++    const current = metrics?.current ?? 0;
++    const previous = this.#lastDragRefreshScrollPos;
++    this.#lastDragRefreshScrollPos = current;
++    if (previous == null || Math.abs(current - previous) < 0.01) {
++      return;
++    }
++    this._animateTabMove(this.#lastDragOverEvent, {
++      force: true,
++      scrollDirection: current > previous ? 1 : -1,
++    });
++  };
++
++  #scrollTabStripForDragWheel(
++    deltaX,
++    deltaY,
++    deltaMode,
++    ctrlKey,
++    shiftKey
++  ) {
++    if (!this.#isMovingTab() || ctrlKey) {
++      return;
++    }
++    const arrowScrollbox = this._tabbrowserTabs.arrowScrollbox;
++    if (!arrowScrollbox?.overflowing) {
++      return;
++    }
++    const handler = arrowScrollbox.on_wheel;
++    if (typeof handler !== "function") {
++      return;
++    }
++    this.#stopDragAutoScroll();
++    handler.call(arrowScrollbox, {
++      deltaX,
++      deltaY,
++      deltaMode,
++      ctrlKey,
++      shiftKey,
++      altKey: false,
++      metaKey: false,
++      preventDefault() {},
++      stopPropagation() {},
++    });
++    this.#scheduleDragRefresh();
++  }
++
++  #onWindowWheelDuringDrag = event => {
++    if (!this.#isMovingTab() || event.ctrlKey) {
++      return;
++    }
++    const arrowScrollbox = this._tabbrowserTabs.arrowScrollbox;
++    if (!arrowScrollbox?.overflowing) {
++      return;
++    }
++    event.preventDefault();
++    event.stopPropagation();
++    this.#scrollTabStripForDragWheel(
++      event.deltaX,
++      event.deltaY,
++      event.deltaMode,
++      event.ctrlKey,
++      event.shiftKey
++    );
++  };
++
+   /**
+    * A dragleave without a relatedTarget means the drag left this window.
+    * Clear the grouping and pinning feedback, which would otherwise keep
+@@ -2070,7 +2360,7 @@ export class TabDragAndDrop {
+   }
+ 
+   // eslint-disable-next-line complexity
+-  _animateTabMove(event) {
++  _animateTabMove(event, { force = false, scrollDirection = 0 } = {}) {
+     let draggedTab = event.dataTransfer.mozGetDataAt(TAB_DROP_TYPE, 0);
+     let dragData = draggedTab._dragData;
+     let movingTabs = dragData.movingTabs;
+@@ -2083,10 +2373,13 @@ export class TabDragAndDrop {
+       ? event.screenY
+       : event.screenX;
+     let screenPos = pointerPos;
+-    if (screenPos == dragData.animLastScreenPos) {
++    const pointerMoved = screenPos != dragData.animLastScreenPos;
++    if (!force && !pointerMoved) {
+       return;
+     }
+-    let screenForward = screenPos > dragData.animLastScreenPos;
++    let screenForward = pointerMoved
++      ? screenPos > dragData.animLastScreenPos
++      : (scrollDirection > 0) != this._rtlMode;
+     dragData.animLastScreenPos = screenPos;
+ 
+     this._clearDragOverGroupingTimer();
+@@ -2484,11 +2777,21 @@ export class TabDragAndDrop {
+     }
+ 
+     // Add hysteresis around drop-target switches: once the target changes,
+-    // require the pointer to travel a bit further before switching again, so
+-    // hand jitter near the threshold doesn't make neighbouring tabs bounce.
++    // require the pointer to travel a bit further (in tab-strip content
++    // coordinates, so scrolling under a stationary pointer counts) before
++    // switching again, so hand jitter doesn't make neighbouring tabs bounce.
++    const scrollMetrics = this.#getDragScrollMetrics(
++      this.#getDragScrollContainer(draggedTab)
++    );
++    const logicalPointerPos =
++      !this._tabbrowserTabs.verticalMode && this._rtlMode
++        ? -pointerPos
++        : pointerPos;
++    const contentPointerPos =
++      logicalPointerPos + (scrollMetrics?.current ?? 0);
+     if (
+       newDropElementIndex != oldDropElementIndex &&
+-      dragData.lastDropSwitchScreenPos != undefined
++      dragData.lastDropSwitchContentPos != undefined
+     ) {
+       let hysteresis = Math.min(
+         DROP_TARGET_HYSTERESIS_MAX_PX,
+@@ -2497,7 +2800,10 @@ export class TabDragAndDrop {
+           tabSize * DROP_TARGET_HYSTERESIS_RATIO
+         )
+       );
+-      if (Math.abs(pointerPos - dragData.lastDropSwitchScreenPos) < hysteresis) {
++      if (
++        Math.abs(contentPointerPos - dragData.lastDropSwitchContentPos) <
++        hysteresis
++      ) {
+         return;
+       }
+     }
+@@ -2608,7 +2914,7 @@ export class TabDragAndDrop {
+     dragData.dropBefore = dropBefore;
+     dragData.animDropElementIndex = newDropElementIndex;
+     if (newDropElementIndex != oldDropElementIndex) {
+-      dragData.lastDropSwitchScreenPos = pointerPos;
++      dragData.lastDropSwitchContentPos = contentPointerPos;
+     }
+ 
+     // Shift background tabs to leave a gap where the dragged tab
+diff --git a/browser/components/tabbrowser/content/tab-drag-wheel-hook.mjs b/browser/components/tabbrowser/content/tab-drag-wheel-hook.mjs
+new file mode 100644
+index 000000000000..be453ed814b8
+--- /dev/null
++++ b/browser/components/tabbrowser/content/tab-drag-wheel-hook.mjs
+@@ -0,0 +1,93 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* global ChromeUtils, Ci */
++
++const HOOK_DLL_NAME = "tab-drag-wheel-hook.dll";
++
++let gApi = null;
++let gActive = false;
++
++function getHookDllFile() {
++  for (const key of ["GreD", "CurProcD"]) {
++    try {
++      const file = Services.dirsvc.get(key, Ci.nsIFile).clone();
++      file.append(HOOK_DLL_NAME);
++      if (file.exists()) {
++        return file;
++      }
++    } catch {}
++  }
++  return null;
++}
++
++function getApi() {
++  if (gApi) {
++    return gApi;
++  }
++  const file = getHookDllFile();
++  if (!file) {
++    return null;
++  }
++  const { ctypes } = ChromeUtils.importESModule(
++    "resource://gre/modules/ctypes.sys.mjs"
++  );
++  const library = ctypes.open(file.path);
++  const api = {
++    library,
++    start: library.declare(
++      "StartTabDragWheelHook",
++      ctypes.winapi_abi,
++      ctypes.int
++    ),
++    stop: library.declare(
++      "StopTabDragWheelHook",
++      ctypes.winapi_abi,
++      ctypes.void_t
++    ),
++  };
++  gApi = api;
++  return api;
++}
++
++/**
++ * Installs a low-level mouse hook for the duration of a Windows tab drag so
++ * wheel input can be forwarded even though the native OLE drag loop swallows
++ * WM_MOUSEWHEEL / WM_MOUSEHWHEEL messages. The hook itself is a tiny native
++ * helper DLL because JS callbacks cannot safely run inside a Windows hook.
++ */
++export class WindowsTabDragWheelHook {
++  start() {
++    if (
++      gActive ||
++      Services.appinfo.OS !== "WINNT" ||
++      typeof ChromeUtils === "undefined"
++    ) {
++      return false;
++    }
++    try {
++      const api = getApi();
++      if (!api || !api.start()) {
++        return false;
++      }
++      gActive = true;
++      return true;
++    } catch (error) {
++      try {
++        console.error("WindowsTabDragWheelHook.start:", error);
++      } catch {}
++      return false;
++    }
++  }
++
++  stop() {
++    if (!gActive) {
++      return;
++    }
++    gActive = false;
++    try {
++      gApi?.stop();
++    } catch {}
++  }
++}
+diff --git a/browser/components/tabbrowser/jar.mn b/browser/components/tabbrowser/jar.mn
+index 4a657e7ff061..19a8e22ab6c3 100644
+--- a/browser/components/tabbrowser/jar.mn
++++ b/browser/components/tabbrowser/jar.mn
+@@ -7,6 +7,7 @@ browser.jar:
+    content/browser/tabbrowser/browser-ctrlTab.js          (content/browser-ctrlTab.js)
+    content/browser/tabbrowser/browser-fullZoom.js         (content/browser-fullZoom.js)
+    content/browser/tabbrowser/drag-and-drop.mjs           (content/drag-and-drop.mjs)
++   content/browser/tabbrowser/tab-drag-wheel-hook.mjs    (content/tab-drag-wheel-hook.mjs)
+    content/browser/tabbrowser/opentabs.css                (content/opentabs.css)
+    content/browser/tabbrowser/opentabs.html               (content/opentabs.html)
+    content/browser/tabbrowser/opentabs-splitview.css      (content/opentabs-splitview.css)
+diff --git a/browser/components/tabbrowser/win/tab-drag-wheel-hook.c b/browser/components/tabbrowser/win/tab-drag-wheel-hook.c
+new file mode 100644
+index 000000000000..58d19d1cee01
+--- /dev/null
++++ b/browser/components/tabbrowser/win/tab-drag-wheel-hook.c
+@@ -0,0 +1,81 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/*
++ * Tiny native helper for Windows tab dragging.
++ *
++ * The OLE drag-and-drop loop swallows WM_MOUSEWHEEL / WM_MOUSEHWHEEL, so a
++ * low-level mouse hook is installed for the duration of a tab drag. When a
++ * wheel message arrives, it is forwarded to the Firefox window that owns the
++ * drag and removed from the OLE loop. Built as a standalone DLL by
++ * Browser/scripts/build-native-helper.ps1 and loaded through ctypes from
++ * tab-drag-wheel-hook.mjs.
++ */
++
++#include <windows.h>
++
++static HINSTANCE gInstance = NULL;
++static HHOOK gHook = NULL;
++static HWND gTarget = NULL;
++
++static LRESULT CALLBACK TabDragWheelHookProc(int aCode, WPARAM aWParam,
++                                             LPARAM aLParam) {
++  if (aCode == HC_ACTION && gTarget &&
++      (aWParam == WM_MOUSEWHEEL || aWParam == WM_MOUSEHWHEEL)) {
++    MSLLHOOKSTRUCT* info = (MSLLHOOKSTRUCT*)aLParam;
++    // Only forward while our window is still the foreground window. If focus
++    // moved elsewhere, let the wheel event continue to its normal target.
++    if (info && GetForegroundWindow() == gTarget) {
++      WORD modifiers = 0;
++      if (GetKeyState(VK_CONTROL) & 0x8000) {
++        modifiers |= MK_CONTROL;
++      }
++      if (GetKeyState(VK_SHIFT) & 0x8000) {
++        modifiers |= MK_SHIFT;
++      }
++      WPARAM wParam = MAKEWPARAM(modifiers, HIWORD(info->mouseData));
++      LPARAM lParam = MAKELPARAM(info->pt.x, info->pt.y);
++      // SendMessage calls the window procedure of the same-thread window
++      // directly, so Gecko dispatches a regular DOM wheel event even though
++      // the OLE drag loop is still running.
++      SendMessageW(gTarget, aWParam, wParam, lParam);
++      return 1;
++    }
++  }
++  return CallNextHookEx(NULL, aCode, aWParam, aLParam);
++}
++
++__declspec(dllexport) int WINAPI StartTabDragWheelHook(void) {
++  if (gHook) {
++    return 1;
++  }
++  gTarget = GetForegroundWindow();
++  if (!gTarget) {
++    gTarget = GetActiveWindow();
++  }
++  if (!gTarget) {
++    return 0;
++  }
++  gHook = SetWindowsHookExW(WH_MOUSE_LL, TabDragWheelHookProc, gInstance, 0);
++  if (!gHook) {
++    gTarget = NULL;
++    return 0;
++  }
++  return 1;
++}
++
++__declspec(dllexport) void WINAPI StopTabDragWheelHook(void) {
++  if (gHook) {
++    UnhookWindowsHookEx(gHook);
++    gHook = NULL;
++  }
++  gTarget = NULL;
++}
++
++BOOL WINAPI DllMain(HINSTANCE aInstance, DWORD aReason, LPVOID aReserved) {
++  if (aReason == DLL_PROCESS_ATTACH) {
++    gInstance = aInstance;
++  }
++  return TRUE;
++}

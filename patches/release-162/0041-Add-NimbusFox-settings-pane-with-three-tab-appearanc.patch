@@ -1,0 +1,527 @@
+From 106ddd4e2b65e14769665c0ba69318e0c451f190 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 19 Dec 2026 20:07:20 +0300
+Subject: [PATCH 041/158] Add NimbusFox settings pane with three tab appearance
+ styles
+
+---
+ browser/app/profile/firefox.js                |   2 +
+ browser/base/content/browser.xhtml            |   4 +
+ .../content/personal-tab-style-classic.svg    |  25 ++++
+ .../content/personal-tab-style-nova.svg       |  28 ++++
+ .../content/personal-tab-style-square.svg     |  29 +++++
+ .../personal/content/personal-tabs.css        | 121 ++++++++++++++++++
+ browser/components/personal/jar.mn            |   4 +
+ .../preferences/config/accessibility.mjs      |  28 ----
+ .../preferences/config/nimbus-fox.mjs         |  97 ++++++++++++++
+ browser/components/preferences/jar.mn         |   1 +
+ browser/components/preferences/preferences.js |   6 +
+ .../components/preferences/preferences.xhtml  |   5 +
+ browser/locales/en-US/browser/personal.ftl    |  18 +++
+ 13 files changed, 340 insertions(+), 28 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-tab-style-classic.svg
+ create mode 100644 browser/components/personal/content/personal-tab-style-nova.svg
+ create mode 100644 browser/components/personal/content/personal-tab-style-square.svg
+ create mode 100644 browser/components/personal/content/personal-tabs.css
+ create mode 100644 browser/components/preferences/config/nimbus-fox.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 23c190af6036..5e023131e722 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1222,6 +1222,8 @@ pref("browser.tabs.groups.removedHintShown", false);
+ pref("browser.personal.groups.showCounts", true);
+ pref("browser.personal.groups.railWidth", 0);
+ pref("browser.personal.ui.fontSize", 0);
++// Tab appearance: "nova" (default), "classic" or "square".
++pref("browser.personal.tabs.style", "nova");
+ 
+ // Personal browser: Stage 4 end-to-end encrypted sync (groups, tabs, pinned).
+ pref("browser.personal.sync.enabled", false);
+diff --git a/browser/base/content/browser.xhtml b/browser/base/content/browser.xhtml
+index 31638665fd6a..2a9588e1c997 100644
+--- a/browser/base/content/browser.xhtml
++++ b/browser/base/content/browser.xhtml
+@@ -44,6 +44,10 @@
+     rel="stylesheet"
+     href="chrome://browser/content/personal/personal-groups.css"
+   />
++  <link
++    rel="stylesheet"
++    href="chrome://browser/content/personal/personal-tabs.css"
++  />
+ 
+   <link rel="stylesheet" href="chrome://browser/skin/controlcenter/panel.css" />
+   <link
+diff --git a/browser/components/personal/content/personal-tab-style-classic.svg b/browser/components/personal/content/personal-tab-style-classic.svg
+new file mode 100644
+index 000000000000..057d1d9d6a31
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-style-classic.svg
+@@ -0,0 +1,25 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this file,
++   - You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg width="108" height="84" viewBox="0 0 108 84" fill="none" xmlns="http://www.w3.org/2000/svg">
++  <defs>
++    <clipPath id="classicClip">
++      <rect width="108" height="84" rx="6" fill="#ffffff"/>
++    </clipPath>
++  </defs>
++  <g clip-path="url(#classicClip)">
++    <rect width="108" height="84" fill="#ffffff"/>
++    <rect width="108" height="30" fill="#F1EFF7"/>
++    <circle cx="12" cy="15" r="3" fill="#9D9BAA"/>
++    <rect x="19" y="12" width="13" height="4" rx="2" fill="#777585" fill-opacity="0.65"/>
++    <rect x="37" y="5.5" width="32" height="22" rx="4" fill="#1B1A22" fill-opacity="0.12"/>
++    <rect x="37" y="4" width="32" height="22" rx="4" fill="#ffffff" stroke="#DAD8E4" stroke-width="0.6"/>
++    <circle cx="45" cy="15" r="3" fill="#5B5B66"/>
++    <rect x="52" y="12" width="12" height="4" rx="2" fill="#2B2A33"/>
++    <circle cx="79" cy="15" r="3" fill="#9D9BAA"/>
++    <rect x="86" y="12" width="14" height="4" rx="2" fill="#777585" fill-opacity="0.65"/>
++    <rect x="12" y="44" width="58" height="5" rx="2.5" fill="#D8D6E2"/>
++    <rect x="12" y="55" width="42" height="5" rx="2.5" fill="#E4E2EC"/>
++    <rect x="12" y="66" width="68" height="5" rx="2.5" fill="#E4E2EC"/>
++  </g>
++</svg>
+diff --git a/browser/components/personal/content/personal-tab-style-nova.svg b/browser/components/personal/content/personal-tab-style-nova.svg
+new file mode 100644
+index 000000000000..0161a6e9d539
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-style-nova.svg
+@@ -0,0 +1,28 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this file,
++   - You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg width="108" height="84" viewBox="0 0 108 84" fill="none" xmlns="http://www.w3.org/2000/svg">
++  <defs>
++    <linearGradient id="novaTabBorder" x1="40" y1="4" x2="64" y2="26" gradientUnits="userSpaceOnUse">
++      <stop stop-color="#A48BFF"/>
++      <stop offset="1" stop-color="#FFB37A"/>
++    </linearGradient>
++    <clipPath id="novaClip">
++      <rect width="108" height="84" rx="6" fill="#ffffff"/>
++    </clipPath>
++  </defs>
++  <g clip-path="url(#novaClip)">
++    <rect width="108" height="84" fill="#ffffff"/>
++    <rect width="108" height="30" fill="#F1EFF7"/>
++    <circle cx="12" cy="15" r="3" fill="#9D9BAA"/>
++    <rect x="19" y="12" width="13" height="4" rx="2" fill="#777585" fill-opacity="0.65"/>
++    <rect x="37" y="4" width="32" height="22" rx="11" fill="#ffffff" stroke="url(#novaTabBorder)" stroke-width="1.6"/>
++    <circle cx="45" cy="15" r="3" fill="#6F5BC8"/>
++    <rect x="52" y="12" width="12" height="4" rx="2" fill="#2B2A33"/>
++    <circle cx="79" cy="15" r="3" fill="#9D9BAA"/>
++    <rect x="86" y="12" width="14" height="4" rx="2" fill="#777585" fill-opacity="0.65"/>
++    <rect x="12" y="44" width="58" height="5" rx="2.5" fill="#D8D6E2"/>
++    <rect x="12" y="55" width="42" height="5" rx="2.5" fill="#E4E2EC"/>
++    <rect x="12" y="66" width="68" height="5" rx="2.5" fill="#E4E2EC"/>
++  </g>
++</svg>
+diff --git a/browser/components/personal/content/personal-tab-style-square.svg b/browser/components/personal/content/personal-tab-style-square.svg
+new file mode 100644
+index 000000000000..9334d3c22c31
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-style-square.svg
+@@ -0,0 +1,29 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this file,
++   - You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg width="108" height="84" viewBox="0 0 108 84" fill="none" xmlns="http://www.w3.org/2000/svg">
++  <defs>
++    <clipPath id="squareClip">
++      <rect width="108" height="84" rx="6" fill="#ffffff"/>
++    </clipPath>
++  </defs>
++  <g clip-path="url(#squareClip)">
++    <rect width="108" height="84" fill="#ffffff"/>
++    <rect width="108" height="30" fill="#EFEDF4"/>
++    <circle cx="9" cy="15" r="3" fill="#9D9BAA"/>
++    <rect x="15" y="13" width="9" height="4" rx="2" fill="#777585" fill-opacity="0.65"/>
++    <line x1="28" y1="6" x2="28" y2="24" stroke="#B9B7C6" stroke-width="1"/>
++    <circle cx="34" cy="15" r="3" fill="#9D9BAA"/>
++    <rect x="40" y="13" width="9" height="4" rx="2" fill="#777585" fill-opacity="0.65"/>
++    <line x1="53" y1="6" x2="53" y2="24" stroke="#B9B7C6" stroke-width="1"/>
++    <rect x="53" y="2" width="25" height="26" fill="#ffffff" stroke="#B5B3C2" stroke-width="1"/>
++    <circle cx="60" cy="15" r="3" fill="#5B5B66"/>
++    <rect x="66" y="13" width="9" height="4" rx="2" fill="#2B2A33"/>
++    <line x1="78" y1="6" x2="78" y2="24" stroke="#B9B7C6" stroke-width="1"/>
++    <circle cx="84" cy="15" r="3" fill="#9D9BAA"/>
++    <rect x="90" y="13" width="11" height="4" rx="2" fill="#777585" fill-opacity="0.65"/>
++    <rect x="12" y="44" width="58" height="5" rx="2.5" fill="#D8D6E2"/>
++    <rect x="12" y="55" width="42" height="5" rx="2.5" fill="#E4E2EC"/>
++    <rect x="12" y="66" width="68" height="5" rx="2.5" fill="#E4E2EC"/>
++  </g>
++</svg>
+diff --git a/browser/components/personal/content/personal-tabs.css b/browser/components/personal/content/personal-tabs.css
+new file mode 100644
+index 000000000000..1a0f2c6f1ab1
+--- /dev/null
++++ b/browser/components/personal/content/personal-tabs.css
+@@ -0,0 +1,121 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* Personal browser: NimbusFox tab styles.
++ * "nova" keeps the stock Nova tab appearance. "classic" restores the
++ * pre-Nova tab look, and "square" draws flat retro rectangular tabs. */
++
++@media -moz-pref("browser.personal.tabs.style", "classic"), -moz-pref("browser.personal.tabs.style", "square") {
++  :root {
++    --tab-border-radius: 8px;
++    --tab-min-height: 36px;
++    --tab-margin-block: 4px;
++    --tab-content-button-size: 24px;
++    --tab-content-button-padding: var(--tab-close-button-padding);
++    --tab-box-shadow-selected: var(--box-shadow-level-1);
++  }
++
++  :root[uidensity="compact"] {
++    --tab-min-height: 29px;
++  }
++
++  @media -moz-pref("sidebar.verticalTabs") {
++    :root {
++      --tab-min-height: max(32px, calc(var(--tab-label-line-height) * 1em));
++      --tab-margin-block: var(--tab-margin-block-vertical);
++    }
++  }
++
++  @media not (forced-colors) {
++    :root {
++      --tab-background-color: transparent;
++      --tab-background-color-hover: color-mix(in srgb, currentColor 11%, transparent);
++    }
++
++    @media not (-moz-native-theme) {
++      :root:is([theme-in-app], :not([lwtheme])) {
++        --tab-background-color-selected: light-dark(var(--color-white), rgba(106, 106, 120, 0.7));
++        --tab-text-color-selected: light-dark(rgb(21, 20, 26), var(--color-white));
++      }
++    }
++  }
++
++  #tabbrowser-tabs .tab-background {
++    border: 0;
++  }
++
++  .tabbrowser-tab[usercontextid] {
++    --tab-border-color-selected: var(--toolbarbutton-outline-color-selected);
++    --tab-border-color-selected-leading: var(--toolbarbutton-outline-color-selected);
++    --tab-border-color-selected-trailing: var(--toolbarbutton-outline-color-selected);
++    --tab-border-color-accent: none;
++  }
++
++  :root[lwtheme] .tabbrowser-tab[usercontextid] {
++    --tab-border-color-selected: var(--lwt-tab-line-color, currentColor);
++  }
++
++  @media not ((forced-colors) or (-moz-native-theme)) {
++    :root[theme-in-app] #tabbrowser-tabs .tabbrowser-tab:is([selected]:not([multiselected])) > .tab-stack > .tab-background {
++      background: var(--tab-background-color-selected);
++    }
++
++    :root[theme-in-app] #TabsToolbar #firefox-view-button[open] > .toolbarbutton-icon {
++      border: 0;
++      background: var(--tab-background-color-selected);
++      box-shadow: var(--tab-box-shadow-selected);
++    }
++  }
++
++  @media not (forced-colors) {
++    #tabbrowser-tabs[orient="horizontal"] .tabbrowser-tab[usercontextid] > .tab-stack > .tab-background > .tab-context-line {
++      position: relative;
++      inset: auto;
++      width: auto;
++      height: 2px;
++      border: 0;
++      border-radius: var(--border-radius-xsmall);
++      margin: 0 calc(var(--tab-border-radius) / 2);
++      background-color: var(--identity-icon-color);
++      background-image: none;
++    }
++
++    #tabbrowser-tabs[orient="vertical"] .tabbrowser-tab[usercontextid] > .tab-stack > .tab-background > .tab-context-line {
++      position: relative;
++      inset: auto;
++      width: 2px;
++      height: auto;
++      border: 0;
++      border-radius: var(--border-radius-xsmall);
++      margin: calc(var(--tab-border-radius) / 2) 0;
++      background-color: var(--identity-icon-color);
++      background-image: none;
++    }
++  }
++}
++
++@media -moz-pref("browser.personal.tabs.style", "square") {
++  :root {
++    --tab-border-radius: 0px;
++    --tab-box-shadow-selected: none;
++  }
++
++  #tabbrowser-tabs .tab-close-button {
++    border-radius: 0;
++  }
++
++  @media not (forced-colors) {
++    #tabbrowser-tabs[orient="horizontal"] .tabbrowser-tab:not([selected], [multiselected]) > .tab-stack > .tab-background {
++      box-shadow: inset -1px 0 0 color-mix(in srgb, currentColor 22%, transparent);
++    }
++
++    #tabbrowser-tabs[orient="vertical"] .tabbrowser-tab:not([selected], [multiselected]) > .tab-stack > .tab-background {
++      box-shadow: inset 0 -1px 0 color-mix(in srgb, currentColor 22%, transparent);
++    }
++
++    #tabbrowser-tabs .tabbrowser-tab > .tab-stack > .tab-background:is([selected], [multiselected]) {
++      outline-color: color-mix(in srgb, currentColor 32%, transparent);
++    }
++  }
++}
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index bf3836b9479d..47cd3144b95d 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -8,6 +8,10 @@ browser.jar:
+   content/browser/personal/personal-private-tabs.mjs     (content/personal-private-tabs.mjs)
+   content/browser/personal/personal-groups-ui.mjs        (content/personal-groups-ui.mjs)
+   content/browser/personal/personal-groups.css           (content/personal-groups.css)
++  content/browser/personal/personal-tabs.css             (content/personal-tabs.css)
++  content/browser/personal/personal-tab-style-nova.svg   (content/personal-tab-style-nova.svg)
++  content/browser/personal/personal-tab-style-classic.svg (content/personal-tab-style-classic.svg)
++  content/browser/personal/personal-tab-style-square.svg (content/personal-tab-style-square.svg)
+   content/browser/personal/personal-cloud.svg            (content/personal-cloud.svg)
+   content/browser/personal/personal-cloud-off.svg        (content/personal-cloud-off.svg)
+   content/browser/personal/personal-sync-crypto.mjs      (content/personal-sync-crypto.mjs)
+diff --git a/browser/components/preferences/config/accessibility.mjs b/browser/components/preferences/config/accessibility.mjs
+index 04dc959012af..1b9b856055cf 100644
+--- a/browser/components/preferences/config/accessibility.mjs
++++ b/browser/components/preferences/config/accessibility.mjs
+@@ -13,7 +13,6 @@ Preferences.addAll([
+   { id: "accessibility.blockautorefresh", type: "bool" },
+   { id: "accessibility.tabfocus", type: "int" },
+   { id: "browser.display.document_color_use", type: "int" },
+-  { id: "browser.personal.ui.fontSize", type: "int" },
+   { id: "font.language.group", type: "string" },
+   { id: "browser.zoom.full", type: "bool" },
+   { id: "general.autoScroll", type: "bool" },
+@@ -461,28 +460,6 @@ Preferences.addSetting({
+     ),
+ });
+ 
+-const PERSONAL_UI_FONT_SIZES = [10, 11, 12, 13, 14, 15, 16];
+-
+-Preferences.addSetting({
+-  id: "personalTopBarFontSize",
+-  pref: "browser.personal.ui.fontSize",
+-  getControlConfig(config) {
+-    return {
+-      ...config,
+-      options: [
+-        {
+-          value: 0,
+-          l10nId: "personal-preferences-topbar-font-default",
+-        },
+-        ...PERSONAL_UI_FONT_SIZES.map(size => ({
+-          value: size,
+-          controlAttrs: { label: String(size) },
+-        })),
+-      ],
+-    };
+-  },
+-});
+-
+ Preferences.addSetting({
+   id: "contrastControlSettings",
+   pref: "browser.display.document_color_use",
+@@ -548,11 +525,6 @@ SettingGroupManager.registerGroups({
+         l10nId: "preferences-fonts-size",
+         control: "moz-select",
+       },
+-      {
+-        id: "personalTopBarFontSize",
+-        l10nId: "personal-preferences-topbar-font",
+-        control: "moz-select",
+-      },
+       {
+         id: "advancedFonts",
+         l10nId: "preferences-fonts-advanced-settings",
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+new file mode 100644
+index 000000000000..24f72ed9203d
+--- /dev/null
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -0,0 +1,97 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Registers the NimbusFox settings pane (#nimbusFox): tab appearance and
++// the top bar font size moved from the accessibility pane.
++
++import { Preferences } from "chrome://global/content/preferences/Preferences.mjs";
++import { SettingGroupManager } from "chrome://browser/content/preferences/config/SettingGroupManager.mjs";
++
++const PERSONAL_UI_FONT_SIZES = [10, 11, 12, 13, 14, 15, 16];
++
++Preferences.addAll([
++  { id: "browser.personal.tabs.style", type: "string" },
++  { id: "browser.personal.ui.fontSize", type: "int" },
++]);
++
++Preferences.addSetting({
++  id: "nimbusFoxTabsStyle",
++  pref: "browser.personal.tabs.style",
++});
++
++Preferences.addSetting({
++  id: "personalTopBarFontSize",
++  pref: "browser.personal.ui.fontSize",
++  getControlConfig(config) {
++    return {
++      ...config,
++      options: [
++        {
++          value: 0,
++          l10nId: "personal-preferences-topbar-font-default",
++        },
++        ...PERSONAL_UI_FONT_SIZES.map(size => ({
++          value: size,
++          controlAttrs: { label: String(size) },
++        })),
++      ],
++    };
++  },
++});
++
++SettingGroupManager.registerGroups({
++  nimbusFoxTabs: {
++    l10nId: "personal-nimbusfox-tabs-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxTabsStyle",
++        control: "moz-visual-picker",
++        options: [
++          {
++            id: "nimbusFoxTabsStyleNova",
++            value: "nova",
++            l10nId: "personal-nimbusfox-tabs-style-nova",
++            controlAttrs: {
++              class: "setting-chooser-item",
++              imagesrc:
++                "chrome://browser/content/personal/personal-tab-style-nova.svg",
++            },
++          },
++          {
++            id: "nimbusFoxTabsStyleClassic",
++            value: "classic",
++            l10nId: "personal-nimbusfox-tabs-style-classic",
++            controlAttrs: {
++              class: "setting-chooser-item",
++              imagesrc:
++                "chrome://browser/content/personal/personal-tab-style-classic.svg",
++            },
++          },
++          {
++            id: "nimbusFoxTabsStyleSquare",
++            value: "square",
++            l10nId: "personal-nimbusfox-tabs-style-square",
++            controlAttrs: {
++              class: "setting-chooser-item",
++              imagesrc:
++                "chrome://browser/content/personal/personal-tab-style-square.svg",
++            },
++          },
++        ],
++      },
++    ],
++  },
++  nimbusFoxTopBar: {
++    l10nId: "personal-nimbusfox-topbar-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "personalTopBarFontSize",
++        l10nId: "personal-preferences-topbar-font",
++        control: "moz-select",
++      },
++    ],
++  },
++});
+diff --git a/browser/components/preferences/jar.mn b/browser/components/preferences/jar.mn
+index 7002939d815f..903b8cfee135 100644
+--- a/browser/components/preferences/jar.mn
++++ b/browser/components/preferences/jar.mn
+@@ -28,6 +28,7 @@ browser.jar:
+    content/browser/preferences/config/account-sync.mjs                  (config/account-sync.mjs)
+    content/browser/preferences/config/general.mjs                       (config/general.mjs)
+    content/browser/preferences/config/personal-sync.mjs                 (config/personal-sync.mjs)
++   content/browser/preferences/config/nimbus-fox.mjs                    (config/nimbus-fox.mjs)
+    content/browser/preferences/config/accessibility.mjs                 (config/accessibility.mjs)
+    content/browser/preferences/config/appearance.mjs                    (config/appearance.mjs)
+    content/browser/preferences/config/browser-icon.mjs                  (config/browser-icon.mjs)
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index 32594f0ea3b6..e312479c0423 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -397,6 +397,12 @@ const CONFIG_PANES = Object.freeze({
+     groupIds: ["personalSync"],
+     module: "chrome://browser/content/preferences/config/personal-sync.mjs",
+   },
++  nimbusFox: {
++    l10nId: "personal-nimbusfox-settings-header",
++    iconSrc: "chrome://global/skin/icons/settings.svg",
++    groupIds: ["nimbusFoxTabs", "nimbusFoxTopBar"],
++    module: "chrome://browser/content/preferences/config/nimbus-fox.mjs",
++  },
+   notifications: {
+     parent: "permissionsData",
+     l10nId: "notifications-section-header",
+diff --git a/browser/components/preferences/preferences.xhtml b/browser/components/preferences/preferences.xhtml
+index b11b2836af2d..a11f6443e09a 100644
+--- a/browser/components/preferences/preferences.xhtml
++++ b/browser/components/preferences/preferences.xhtml
+@@ -121,6 +121,11 @@
+         iconsrc="chrome://browser/skin/sync.svg"
+         data-l10n-id="personal-sync-settings-title">
+       </html:moz-page-nav-button>
++      <html:moz-page-nav-button id="category-nimbus-fox"
++        view="paneNimbusFox"
++        iconsrc="chrome://global/skin/icons/settings.svg"
++        data-l10n-id="personal-nimbusfox-settings-title">
++      </html:moz-page-nav-button>
+       <html:moz-page-nav-button id="category-home"
+         view="paneHome"
+         iconsrc="chrome://browser/skin/home.svg"
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 15da9a693282..fc5b069f0236 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -97,6 +97,24 @@ personal-preferences-topbar-font =
+     .description = Tabs and tab groups
+ personal-preferences-topbar-font-default =
+     .label = Default
++personal-nimbusfox-settings-title = { -brand-short-name } settings
++personal-nimbusfox-settings-header =
++    .heading = { -brand-short-name } settings
++personal-nimbusfox-tabs-group =
++    .label = Tabs
++    .description = Shape and appearance of tabs. Changes apply immediately.
++personal-nimbusfox-tabs-style-nova =
++    .label = Modern
++    .description = Current Nova tabs: rounded corners and an accent border
++personal-nimbusfox-tabs-style-classic =
++    .label = Classic
++    .description = Like before Nova: soft corners, light active tab with a shadow
++personal-nimbusfox-tabs-style-square =
++    .label = Square (retro)
++    .description = Sharp corners, flat rectangular tabs with dividers
++personal-nimbusfox-topbar-group =
++    .label = Top bar
++    .description = Font size of tab titles and tab group chips.
+ 
+ ## Personal browser: end-to-end encrypted sync
+ 

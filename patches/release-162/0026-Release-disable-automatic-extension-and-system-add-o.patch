@@ -1,0 +1,37 @@
+From 021f47ff9fa50c4dd59200d2868f64bd4aae3cb7 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 14:21:19 +0300
+Subject: [PATCH 026/158] Release: disable automatic extension and system
+ add-on updates
+
+---
+ browser/app/profile/00-personal.js | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/browser/app/profile/00-personal.js b/browser/app/profile/00-personal.js
+index 9c8b5975acea..c8dd430c6c44 100644
+--- a/browser/app/profile/00-personal.js
++++ b/browser/app/profile/00-personal.js
+@@ -22,6 +22,7 @@ pref("app.normandy.api_url", "");
+ pref("nimbus.rollouts.enabled", false);
+ pref("nimbus.telemetry.targetingContextEnabled", false);
+ pref("browser.search.serpEventTelemetryCategorization.enabled", false);
++pref("browser.search.update", false);
+ pref("browser.discovery.enabled", false);
+ 
+ // New Tab / ASRouter / Firefox Suggest
+@@ -72,6 +73,14 @@ pref("default-browser-agent.enabled", false);
+ #endif
+ pref("app.update.staging.enabled", false);
+ pref("app.update.langpack.enabled", false);
++// Never auto-update extensions or system add-ons: our local language pack uses
++// the official langpack id, and an AMO auto-update would replace it with the
++// signed upstream package (which lacks our personal.ftl strings) and contact
++// Mozilla servers.
++pref("extensions.update.enabled", false);
++pref("extensions.update.autoUpdateDefault", false);
++pref("extensions.systemAddon.update.enabled", false);
++pref("extensions.getAddons.cache.enabled", false);
+ pref("network.connectivity-service.enabled", false);
+ pref("network.captive-portal-service.enabled", false);
+ pref("captivedetect.canonicalURL", "");

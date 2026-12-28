@@ -1,0 +1,578 @@
+From d260b7fc14bc690c29a21b4254ddcc653275c38c Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 23:27:25 +0300
+Subject: [PATCH 016/158] Personal groups: cap rail at half bar, mask arrows,
+ smooth scrolling
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 209 +++++++++++++++---
+ .../personal/content/personal-groups.css      | 143 +++++++++---
+ 2 files changed, 288 insertions(+), 64 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 8b170aa92cfe..211d7646aaa0 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -15,11 +15,11 @@ const GROUP_COLORS = [
+ const MAX_GROUP_NAME_LENGTH = 40;
+ const MAX_CHIP_NAME_LENGTH = 14;
+ const MIN_RAIL_WIDTH = 180;
+-const MAX_RAIL_WIDTH = 480;
+-const RAIL_MAX_VIEWPORT_RATIO = 0.46;
++const RAIL_MAX_TAB_BAR_RATIO = 0.5;
+ const RAIL_KEYBOARD_STEP = 16;
+-const CHIPS_WHEEL_MULTIPLIER = 2.5;
+-const CHIPS_WHEEL_LINE_HEIGHT = 16;
++const CHIPS_WHEEL_LINE_PX = 20;
++const CHIPS_WHEEL_DURATION = 150;
++const CHIPS_ARROW_DURATION = 280;
+ const CHIPS_PAGE_SCROLL_RATIO = 0.75;
+ const DOUBLE_CLICK_MS = 350;
+ 
+@@ -94,6 +94,9 @@ export class PersonalGroupsUI {
+     this._railPress = null;
+     this._lastResizerClick = null;
+     this._resizeObserver = null;
++    this._railMaxWidth = 0;
++    this._chipsScrollFrame = 0;
++    this._chipsScrollTarget = null;
+     this._dropdownAnchor = null;
+     this._dropdownRect = null;
+     this._menuAnchor = null;
+@@ -246,12 +249,16 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this._resizeObserver = new ResizeObserver(() => {
++      this.#updateRailMaxWidth();
+       this.#updateRailResizerAria();
+       this.#renderPinnedRail();
+       this.#queueScrollButtonsUpdate();
+     });
+     if (this.rail) {
+       this._resizeObserver.observe(this.rail);
++      if (this.rail.parentElement) {
++        this._resizeObserver.observe(this.rail.parentElement);
++      }
+     }
+     const target = document.getElementById(
+       "TabsToolbar-customization-target"
+@@ -269,6 +276,7 @@ export class PersonalGroupsUI {
+       pointerup: event => this.#onResizerPointerUp(event),
+       pointercancel: event => this.#onResizerPointerCancel(event),
+       resize: () => {
++        this.#updateRailMaxWidth();
+         this.closePopups();
+         this.scheduleUpdate();
+       },
+@@ -333,6 +341,7 @@ export class PersonalGroupsUI {
+     if (!this.rail) {
+       return;
+     }
++    this.#cancelChipsScroll();
+     const chips = h("div", {
+       class: "personal-groups-chips",
+       role: "tablist",
+@@ -349,6 +358,11 @@ export class PersonalGroupsUI {
+     chips.addEventListener("wheel", event => this.#onChipsWheel(event), {
+       passive: false,
+     });
++    chips.addEventListener(
++      "pointerdown",
++      () => this.#cancelChipsScroll(),
++      { passive: true }
++    );
+     const leftIcon = h("img", {
+       class: "personal-groups-scroll-icon",
+       src: "chrome://global/skin/icons/arrow-left.svg",
+@@ -425,29 +439,112 @@ export class PersonalGroupsUI {
+       [chips, leftButton, rightButton]
+     );
+     this.rail.replaceChildren(strip, menuButton, this.railResizer);
++    this.#updateRailMaxWidth();
+     this.#renderPinnedRail();
+     this.#queueScrollButtonsUpdate();
+     this.#updateRailResizerAria();
+   }
+ 
+-  #scrollChips(direction) {
++  #stopChipsScrollFrame() {
++    if (this._chipsScrollFrame) {
++      window.cancelAnimationFrame(this._chipsScrollFrame);
++      this._chipsScrollFrame = 0;
++    }
++  }
++
++  #cancelChipsScroll() {
++    this.#stopChipsScrollFrame();
++    this._chipsScrollTarget = null;
++  }
++
++  #getChipsMetrics(chips = this.chipsEl) {
++    if (!chips) {
++      return null;
++    }
++    const rtl = getComputedStyle(chips).direction === "rtl";
++    const max = Math.max(0, chips.scrollWidth - chips.clientWidth);
++    const current = Math.max(0, rtl ? -chips.scrollLeft : chips.scrollLeft);
++    return { rtl, max, current };
++  }
++
++  #setChipsScrollPosition(chips, metrics, position) {
++    const clamped = Math.min(Math.max(0, position), metrics.max);
++    chips.scrollLeft = metrics.rtl ? -clamped : clamped;
++  }
++
++  #animateChipsScroll(target, duration) {
+     const chips = this.chipsEl;
+     if (!chips) {
+       return;
+     }
++    this.#stopChipsScrollFrame();
++    const metrics = this.#getChipsMetrics(chips);
++    if (!metrics) {
++      return;
++    }
++    const destination = Math.min(Math.max(0, target), metrics.max);
++    this._chipsScrollTarget = destination;
++    const distance = Math.abs(destination - metrics.current);
++    const reducedMotion = window.matchMedia?.(
++      "(prefers-reduced-motion: reduce)"
++    )?.matches;
++    if (reducedMotion || duration <= 0 || distance < 0.5) {
++      this.#setChipsScrollPosition(chips, metrics, destination);
++      this._chipsScrollTarget = null;
++      this.#updateScrollButtons();
++      return;
++    }
++    const startPosition = metrics.current;
++    const startTime = performance.now();
++    const step = now => {
++      if (!chips.isConnected || chips !== this.chipsEl) {
++        this._chipsScrollFrame = 0;
++        this._chipsScrollTarget = null;
++        return;
++      }
++      const progress = Math.min(1, (now - startTime) / duration);
++      const eased = 1 - Math.pow(1 - progress, 3);
++      this.#setChipsScrollPosition(
++        chips,
++        metrics,
++        startPosition + (destination - startPosition) * eased
++      );
++      if (progress < 1) {
++        this._chipsScrollFrame = window.requestAnimationFrame(step);
++        return;
++      }
++      this._chipsScrollFrame = 0;
++      this._chipsScrollTarget = null;
++      this.#setChipsScrollPosition(chips, metrics, destination);
++      this.#updateScrollButtons();
++    };
++    this._chipsScrollFrame = window.requestAnimationFrame(step);
++  }
++
++  #scrollChips(direction) {
++    const chips = this.chipsEl;
++    const metrics = this.#getChipsMetrics(chips);
++    if (!metrics) {
++      return;
++    }
+     const amount = Math.max(
+       120,
+       Math.round(chips.clientWidth * CHIPS_PAGE_SCROLL_RATIO)
+     );
+-    const rtl = getComputedStyle(chips).direction === "rtl";
+-    const delta = (rtl ? -direction : direction) * amount;
+-    chips.scrollBy({ left: delta, behavior: "auto" });
+-    this.#queueScrollButtonsUpdate();
++    // Start each click from the currently rendered position so repeated
++    // clicks during an animation remain responsive.
++    this.#cancelChipsScroll();
++    this._chipsScrollTarget = null;
++    this.#animateChipsScroll(
++      metrics.current + direction * amount,
++      CHIPS_ARROW_DURATION
++    );
+   }
+ 
+   #onChipsWheel(event) {
+     const chips = this.chipsEl;
+-    if (!chips || chips.scrollWidth <= chips.clientWidth + 1) {
++    const metrics = this.#getChipsMetrics(chips);
++    if (!metrics || metrics.max <= 1) {
+       return;
+     }
+     const delta =
+@@ -460,15 +557,22 @@ export class PersonalGroupsUI {
+     event.preventDefault();
+     let unit = 1;
+     if (event.deltaMode === 1) {
+-      unit = CHIPS_WHEEL_LINE_HEIGHT;
++      unit = CHIPS_WHEEL_LINE_PX;
+     } else if (event.deltaMode === 2) {
+-      unit = Math.max(chips.clientWidth, CHIPS_WHEEL_LINE_HEIGHT);
++      unit = Math.max(chips.clientWidth, CHIPS_WHEEL_LINE_PX);
++    }
++    const base =
++      this._chipsScrollTarget === null
++        ? metrics.current
++        : this._chipsScrollTarget;
++    const destination = Math.min(
++      Math.max(0, base + delta * unit),
++      metrics.max
++    );
++    if (Math.abs(destination - base) < 0.2) {
++      return;
+     }
+-    chips.scrollBy({
+-      left: delta * unit * CHIPS_WHEEL_MULTIPLIER,
+-      behavior: "auto",
+-    });
+-    this.#queueScrollButtonsUpdate();
++    this.#animateChipsScroll(destination, CHIPS_WHEEL_DURATION);
+   }
+ 
+   #queueScrollButtonsUpdate() {
+@@ -489,6 +593,8 @@ export class PersonalGroupsUI {
+       right.hidden = true;
+       left.disabled = true;
+       right.disabled = true;
++      chips.removeAttribute("data-fade-start");
++      chips.removeAttribute("data-fade-end");
+       return;
+     }
+     const rtl = getComputedStyle(chips).direction === "rtl";
+@@ -498,22 +604,68 @@ export class PersonalGroupsUI {
+     );
+     const atStart = position <= 1;
+     const atEnd = position >= maxScroll - 1;
+-    left.hidden = atStart;
+-    right.hidden = atEnd;
+-    left.disabled = atStart;
+-    right.disabled = atEnd;
++    const showLeft = !atStart;
++    const showRight = !atEnd;
++    left.hidden = !showLeft;
++    right.hidden = !showRight;
++    left.disabled = !showLeft;
++    right.disabled = !showRight;
++    chips.toggleAttribute("data-fade-start", showLeft);
++    chips.toggleAttribute("data-fade-end", showRight);
+   }
+ 
+-  #getMaxRailWidth() {
++  #getTabBarAvailableWidth() {
++    const parent = this.rail?.parentElement;
++    if (!parent) {
++      return window.innerWidth;
++    }
++    const rect = parent.getBoundingClientRect();
++    const style = getComputedStyle(parent);
++    const padding =
++      (parseFloat(style.paddingLeft) || 0) +
++      (parseFloat(style.paddingRight) || 0);
++    let siblingsWidth = 0;
++    for (const child of parent.children) {
++      if (
++        child === this.rail ||
++        child.id === "TabsToolbar-customization-target" ||
++        child.hidden
++      ) {
++        continue;
++      }
++      siblingsWidth += child.getBoundingClientRect().width;
++    }
++    return Math.max(0, rect.width - padding - siblingsWidth);
++  }
++
++  #computeMaxRailWidth() {
++    const available = this.#getTabBarAvailableWidth();
++    let margin = 0;
++    if (this.rail) {
++      const style = getComputedStyle(this.rail);
++      margin =
++        (parseFloat(style.marginLeft) || 0) +
++        (parseFloat(style.marginRight) || 0);
++    }
+     return Math.max(
+       MIN_RAIL_WIDTH,
+-      Math.min(
+-        MAX_RAIL_WIDTH,
+-        Math.round(window.innerWidth * RAIL_MAX_VIEWPORT_RATIO)
+-      )
++      Math.floor(available * RAIL_MAX_TAB_BAR_RATIO - margin)
+     );
+   }
+ 
++  #updateRailMaxWidth() {
++    const max = this.#computeMaxRailWidth();
++    if (this.rail && this._railMaxWidth !== max) {
++      this._railMaxWidth = max;
++      this.rail.style.setProperty("--personal-groups-rail-max", `${max}px`);
++    }
++    return max;
++  }
++
++  #getMaxRailWidth() {
++    return this.#updateRailMaxWidth();
++  }
++
+   #clampRailWidth(width) {
+     return Math.round(
+       Math.min(this.#getMaxRailWidth(), Math.max(MIN_RAIL_WIDTH, width))
+@@ -526,7 +678,7 @@ export class PersonalGroupsUI {
+       return;
+     }
+     const width = Math.round(this.rail.getBoundingClientRect().width);
+-    const max = this.#getMaxRailWidth();
++    const max = this.#updateRailMaxWidth();
+     const min = Math.min(MIN_RAIL_WIDTH, width);
+     resizer.setAttribute("aria-valuemin", String(min));
+     resizer.setAttribute("aria-valuemax", String(max));
+@@ -540,10 +692,11 @@ export class PersonalGroupsUI {
+     if (!this.rail) {
+       return;
+     }
++    this.#updateRailMaxWidth();
+     const stored = this.manager.railWidth;
+     const fixed = stored > 0;
+     if (fixed) {
+-      const width = this.#clampRailWidth(stored);
++      const width = Math.max(MIN_RAIL_WIDTH, Math.round(stored));
+       this.rail.setAttribute("data-width-fixed", "true");
+       this.rail.style.setProperty(
+         "--personal-groups-rail-width",
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 5cf381c032f0..689da42d052c 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -51,10 +51,6 @@
+     --panel-box-shadow,
+     var(--popup-box-shadow, 0 8px 28px rgba(0, 0, 0, 0.32))
+   );
+-  --personal-arrow-surface: var(
+-    --toolbox-background-color,
+-    var(--personal-surface)
+-  );
+ }
+ 
+ /* Horizontal chips rail mounted before the tab strip. */
+@@ -67,7 +63,7 @@
+   flex: 0 1 auto;
+   gap: 4px;
+   min-width: 0;
+-  max-width: min(46vw, 480px);
++  max-width: var(--personal-groups-rail-max, 50vw);
+   margin-inline: 4px 6px;
+   color: inherit;
+   font-size: var(--personal-ui-font-size, inherit);
+@@ -79,7 +75,7 @@
+   width: clamp(
+     180px,
+     var(--personal-groups-rail-width, 240px),
+-    min(46vw, 480px)
++    var(--personal-groups-rail-max, 50vw)
+   );
+   max-width: none;
+ }
+@@ -108,6 +104,43 @@
+   scrollbar-width: none;
+ }
+ 
++.personal-groups-chips[data-fade-start],
++.personal-groups-chips[data-fade-end] {
++  --personal-chips-fade-start-gap: 0px;
++  --personal-chips-fade-start-size: 0px;
++  --personal-chips-fade-end-gap: 0px;
++  --personal-chips-fade-end-size: 0px;
++  mask-image: linear-gradient(
++    to right,
++    transparent 0,
++    transparent var(--personal-chips-fade-start-gap),
++    black
++      calc(
++        var(--personal-chips-fade-start-gap) +
++          var(--personal-chips-fade-start-size)
++      ),
++    black
++      calc(
++        100% - var(--personal-chips-fade-end-gap) -
++          var(--personal-chips-fade-end-size)
++      ),
++    transparent calc(100% - var(--personal-chips-fade-end-gap)),
++    transparent 100%
++  );
++  mask-repeat: no-repeat;
++  mask-size: 100% 100%;
++}
++
++.personal-groups-chips[data-fade-start] {
++  --personal-chips-fade-start-gap: 14px;
++  --personal-chips-fade-start-size: 24px;
++}
++
++.personal-groups-chips[data-fade-end] {
++  --personal-chips-fade-end-gap: 14px;
++  --personal-chips-fade-end-size: 24px;
++}
++
+ .personal-group-chip {
+   display: inline-flex;
+   align-items: center;
+@@ -163,38 +196,27 @@
+   align-items: center;
+   justify-content: center;
+   flex: 0 0 auto;
+-  width: 22px;
++  width: 16px;
+   height: 26px;
+   padding: 0;
+   border: 0;
+-  border-radius: 6px;
+-  background-color: transparent;
++  border-radius: 0;
++  background: transparent;
+   color: inherit;
+   font: inherit;
+-  font-size: 16px;
+   line-height: 1;
+   transform: translateY(-50%);
+   cursor: pointer;
+-  opacity: 0.86;
++  opacity: 0.78;
+   appearance: none;
+ }
+ 
+ .personal-groups-scroll-left {
+-  inset-inline-start: 0;
+-  background-image: linear-gradient(
+-    to right,
+-    var(--personal-arrow-surface) 38%,
+-    transparent
+-  );
++  inset-inline-start: 2px;
+ }
+ 
+ .personal-groups-scroll-right {
+-  inset-inline-end: 0;
+-  background-image: linear-gradient(
+-    to left,
+-    var(--personal-arrow-surface) 38%,
+-    transparent
+-  );
++  inset-inline-end: 2px;
+ }
+ 
+ .personal-groups-scroll-icon {
+@@ -206,10 +228,13 @@
+ }
+ 
+ .personal-groups-scroll-button:hover:not(:disabled) {
+-  background-color: var(--personal-hover);
+   opacity: 1;
+ }
+ 
++.personal-groups-scroll-button:active:not(:disabled) {
++  opacity: 0.65;
++}
++
+ .personal-groups-scroll-button:disabled {
+   opacity: 0.28;
+   cursor: default;
+@@ -283,6 +308,42 @@
+   display: none;
+ }
+ 
++#tabbrowser-arrowscrollbox[orient="horizontal"][overflowing]::part(scrollbox) {
++  --personal-tab-fade-start-gap: 0px;
++  --personal-tab-fade-start-size: 0px;
++  --personal-tab-fade-end-gap: 0px;
++  --personal-tab-fade-end-size: 0px;
++  mask-image: linear-gradient(
++    to right,
++    transparent 0,
++    transparent var(--personal-tab-fade-start-gap),
++    black
++      calc(
++        var(--personal-tab-fade-start-gap) +
++          var(--personal-tab-fade-start-size)
++      ),
++    black
++      calc(
++        100% - var(--personal-tab-fade-end-gap) -
++          var(--personal-tab-fade-end-size)
++      ),
++    transparent calc(100% - var(--personal-tab-fade-end-gap)),
++    transparent 100%
++  );
++  mask-repeat: no-repeat;
++  mask-size: 100% 100%;
++}
++
++#tabbrowser-arrowscrollbox[orient="horizontal"][overflowing]:not([scrolledtostart])::part(scrollbox) {
++  --personal-tab-fade-start-gap: 14px;
++  --personal-tab-fade-start-size: 22px;
++}
++
++#tabbrowser-arrowscrollbox[orient="horizontal"][overflowing]:not([scrolledtoend])::part(scrollbox) {
++  --personal-tab-fade-end-gap: 14px;
++  --personal-tab-fade-end-size: 22px;
++}
++
+ #tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-up),
+ #tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-down) {
+   position: absolute;
+@@ -292,31 +353,41 @@
+   align-items: center;
+   justify-content: center;
+   box-sizing: border-box;
+-  width: 24px;
++  width: 18px;
+   height: 100%;
+   padding: 0;
+   margin: 0;
++  border: 0;
++  border-radius: 0;
++  appearance: none;
+   color: inherit;
+   background-color: transparent;
+-  background-repeat: no-repeat;
++  background-image: none;
++  opacity: 0.78;
++  --arrowscrollbox-scrollicon-border-radius: 0;
++  --arrowscrollbox-scrollicon-padding: 0;
++  --arrowscrollbox-scrollicon-background-color: transparent;
++  --arrowscrollbox-scrollicon-hover-background-color: transparent;
++  --arrowscrollbox-scrollicon-active-background-color: transparent;
++  --arrowscrollbox-scrollicon-transition: opacity 100ms ease;
+ }
+ 
+ #tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-up) {
+   inset-inline-start: 0;
+-  background-image: linear-gradient(
+-    to right,
+-    var(--toolbox-background-color, var(--personal-surface, light-dark(#ffffff, #252428))) 30%,
+-    transparent
+-  );
+ }
+ 
+ #tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-down) {
+   inset-inline-end: 0;
+-  background-image: linear-gradient(
+-    to left,
+-    var(--toolbox-background-color, var(--personal-surface, light-dark(#ffffff, #252428))) 30%,
+-    transparent
+-  );
++}
++
++#tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-up):hover,
++#tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-down):hover {
++  opacity: 1;
++}
++
++#tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-up):active,
++#tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-down):active {
++  opacity: 0.65;
+ }
+ 
+ #tabbrowser-arrowscrollbox[orient="horizontal"][scrolledtostart]::part(scrollbutton-up),

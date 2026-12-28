@@ -1,0 +1,648 @@
+From 39aec6236a366479ef89b29f78f183b6413f4809 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 21:59:40 +0300
+Subject: [PATCH 111/158] Add per-group download folder override with sync and
+ fallback
+
+---
+ .../content/personal-group-downloads.mjs      | 140 ++++++++++++++++++
+ .../personal/content/personal-groups-ui.mjs   | 108 ++++++++++++++
+ .../personal/content/personal-groups.css      |  32 ++++
+ .../personal/content/personal-sync-groups.mjs |  16 ++
+ .../personal/content/personal-tab-groups.mjs  |  25 ++++
+ browser/components/personal/jar.mn            |   1 +
+ .../sessionstore/TabGroupState.sys.mjs        |   6 +
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |   3 +
+ browser/locales/en-US/browser/personal.ftl    |   6 +
+ .../downloads/DownloadIntegration.sys.mjs     |  13 +-
+ .../components/downloads/Downloads.sys.mjs    |   6 +-
+ toolkit/content/contentAreaUtils.js           |  11 +-
+ .../mozapps/downloads/HelperAppDlg.sys.mjs    |  24 ++-
+ 13 files changed, 385 insertions(+), 6 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-group-downloads.mjs
+
+diff --git a/browser/components/personal/content/personal-group-downloads.mjs b/browser/components/personal/content/personal-group-downloads.mjs
+new file mode 100644
+index 000000000000..d081d1f2d5d6
+--- /dev/null
++++ b/browser/components/personal/content/personal-group-downloads.mjs
+@@ -0,0 +1,140 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export const ATTR_GROUP_DOWNLOAD_DIR = "personal-download-dir";
++
++export function normalizeGroupDownloadDir(value) {
++  return typeof value === "string" ? value.trim() : "";
++}
++
++export function getGroupDownloadDir(group) {
++  if (!group?.isConnected) {
++    return "";
++  }
++  return normalizeGroupDownloadDir(group.getAttribute(ATTR_GROUP_DOWNLOAD_DIR));
++}
++
++export function setGroupDownloadDirAttr(group, value) {
++  if (!group?.isConnected) {
++    return false;
++  }
++  const dir = normalizeGroupDownloadDir(value);
++  if (dir === getGroupDownloadDir(group)) {
++    return false;
++  }
++  if (dir) {
++    group.setAttribute(ATTR_GROUP_DOWNLOAD_DIR, dir);
++  } else {
++    group.removeAttribute(ATTR_GROUP_DOWNLOAD_DIR);
++  }
++  return true;
++}
++
++export function isUsableDownloadDir(path) {
++  const dirPath = normalizeGroupDownloadDir(path);
++  if (!dirPath) {
++    return false;
++  }
++  try {
++    const dir = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
++    dir.initWithPath(dirPath);
++    return dir.exists() && dir.isDirectory() && dir.isWritable();
++  } catch (error) {
++    return false;
++  }
++}
++
++export function resolveGroupDownloadDir(group) {
++  const dir = getGroupDownloadDir(group);
++  return dir && isUsableDownloadDir(dir) ? dir : "";
++}
++
++export function applyDownloadOverrideToTab(tab, path) {
++  if (!tab?.isConnected) {
++    return;
++  }
++  const browsingContext = tab.linkedBrowser?.browsingContext;
++  if (!browsingContext) {
++    return;
++  }
++  try {
++    const top = browsingContext.top;
++    if (top?.downloadFolderOverride !== undefined) {
++      top.downloadFolderOverride = path || "";
++    }
++  } catch (error) {
++    // The tab may be closing or not have a canonical top context yet.
++  }
++}
++
++export class PersonalGroupDownloads {
++  constructor(manager) {
++    this.manager = manager;
++    this._handlers = null;
++  }
++
++  init() {
++    if (this._handlers) {
++      return;
++    }
++    this._handlers = {
++      TabOpen: event => this.applyTab(event.target),
++      TabSelect: event => this.applyTab(event.target),
++      SSTabRestored: event => this.applyTab(event.target),
++      PersonalTabSuspendedRestored: event => this.applyTab(event.target),
++      TabGrouped: event => this.applyTab(event.detail),
++      TabUngrouped: event => this.applyTab(event.detail),
++      TabBrowserDiscarded: event => this.applyTab(event.target),
++      unload: () => this.destroy(),
++    };
++    for (const [type, listener] of Object.entries(this._handlers)) {
++      window.addEventListener(
++        type,
++        listener,
++        type === "unload" ? { once: true } : false
++      );
++    }
++    this.applyAll();
++  }
++
++  destroy() {
++    if (!this._handlers) {
++      return;
++    }
++    const handlers = this._handlers;
++    this._handlers = null;
++    for (const [type, listener] of Object.entries(handlers)) {
++      if (type !== "unload") {
++        window.removeEventListener(type, listener);
++      }
++    }
++  }
++
++  applyTab(tab) {
++    if (!tab?.isConnected) {
++      return;
++    }
++    const group = tab.group;
++    applyDownloadOverrideToTab(
++      tab,
++      group ? resolveGroupDownloadDir(group) : ""
++    );
++  }
++
++  applyGroup(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const path = resolveGroupDownloadDir(group);
++    for (const tab of group.tabs) {
++      applyDownloadOverrideToTab(tab, path);
++    }
++  }
++
++  applyAll() {
++    for (const group of this.manager.groups) {
++      this.applyGroup(group);
++    }
++  }
++}
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 45e0b3244998..a50c54467cef 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -10,6 +10,10 @@ import {
+   getTabStackId,
+   isStackableTab,
+ } from "chrome://browser/content/personal/personal-tab-stacks.mjs";
++import {
++  isUsableDownloadDir,
++  normalizeGroupDownloadDir,
++} from "chrome://browser/content/personal/personal-group-downloads.mjs";
+ 
+ const XHTML_NS = "http://www.w3.org/1999/xhtml";
+ 
+@@ -6765,6 +6769,45 @@ export class PersonalGroupsUI {
+     });
+   }
+ 
++  #pickDownloadFolder(initialPath = "") {
++    return new Promise(resolve => {
++      const fp = Cc["@mozilla.org/filepicker;1"].createInstance(
++        Ci.nsIFilePicker
++      );
++      let title = "Choose downloads folder for group";
++      try {
++        title = document.l10n.formatValueSync(
++          "personal-groups-downloads-picker-title"
++        );
++      } catch (error) {
++        // Use the fallback title.
++      }
++      fp.init(window.browsingContext, title, Ci.nsIFilePicker.modeGetFolder);
++      fp.appendFilters(Ci.nsIFilePicker.filterAll);
++      const current = normalizeGroupDownloadDir(initialPath);
++      if (current) {
++        try {
++          const dir = Cc["@mozilla.org/file/local;1"].createInstance(
++            Ci.nsIFile
++          );
++          dir.initWithPath(current);
++          if (dir.exists() && dir.isDirectory()) {
++            fp.displayDirectory = dir;
++          }
++        } catch (error) {
++          // Keep the picker's default directory.
++        }
++      }
++      fp.open(result => {
++        if (result === Ci.nsIFilePicker.returnOK && fp.file?.path) {
++          resolve(fp.file.path);
++        } else {
++          resolve("");
++        }
++      });
++    });
++  }
++
+   openSettingsDialog(group) {
+     if (!group?.isConnected) {
+       return;
+@@ -6900,6 +6943,69 @@ export class PersonalGroupsUI {
+       "Do not suspend group"
+     );
+     noSuspendLabel.append(noSuspendInput, noSuspendText);
++    const downloadLabel = l10n(
++      h("div", { class: "personal-dialog-field-label" }),
++      "personal-groups-dialog-downloads",
++      "Downloads folder"
++    );
++    let downloadDir = this.manager.getGroupDownloadDir?.(group) || "";
++    const downloadPath = h("div", { class: "personal-download-dir-path" });
++    const downloadNote = l10n(
++      h("div", { class: "personal-download-dir-note" }),
++      "personal-groups-downloads-unavailable",
++      "Unavailable on this device — using the default folder"
++    );
++    const chooseDownloadButton = l10n(
++      h("button", { type: "button", class: "personal-dialog-button" }),
++      "personal-groups-downloads-choose",
++      "Choose folder…"
++    );
++    const resetDownloadButton = l10n(
++      h("button", { type: "button", class: "personal-dialog-button" }),
++      "personal-groups-downloads-reset",
++      "Reset"
++    );
++    const downloadActions = h("div", { class: "personal-download-dir-actions" }, [
++      chooseDownloadButton,
++      resetDownloadButton,
++    ]);
++    const downloadBlock = h("div", { class: "personal-download-dir-block" }, [
++      downloadLabel,
++      downloadPath,
++      downloadNote,
++      downloadActions,
++    ]);
++    const updateDownloadUi = () => {
++      const dir = normalizeGroupDownloadDir(downloadDir);
++      if (!dir) {
++        l10n(
++          downloadPath,
++          "personal-groups-downloads-default",
++          "Same as browser settings"
++        );
++        downloadPath.classList.add("personal-download-dir-path-default");
++      } else {
++        downloadPath.removeAttribute("data-l10n-id");
++        downloadPath.textContent = dir;
++        downloadPath.classList.remove("personal-download-dir-path-default");
++      }
++      downloadNote.hidden = !dir || isUsableDownloadDir(dir);
++      resetDownloadButton.disabled = !dir;
++    };
++    chooseDownloadButton.addEventListener("click", async event => {
++      event.preventDefault();
++      const picked = await this.#pickDownloadFolder(downloadDir);
++      if (picked) {
++        downloadDir = picked;
++        updateDownloadUi();
++      }
++    });
++    resetDownloadButton.addEventListener("click", event => {
++      event.preventDefault();
++      downloadDir = "";
++      updateDownloadUi();
++    });
++    updateDownloadUi();
+     const footer = h("div", { class: "personal-dialog-footer" });
+     const deleteButton = l10n(
+       h("button", {
+@@ -6938,6 +7044,7 @@ export class PersonalGroupsUI {
+         this.manager.setGroupIcon?.(group, iconPicker.getIcon());
+         this.manager.setPinnedToPanel(group, pinnedInput.checked);
+         this.manager.setGroupNoSuspend?.(group, noSuspendInput.checked);
++        this.manager.setGroupDownloadDir?.(group, downloadDir);
+         this.manager.showCounts = countsInput.checked;
+         if (containerChanged) {
+           await this.manager.setGroupContainer(group, targetContainer);
+@@ -6977,6 +7084,7 @@ export class PersonalGroupsUI {
+       pinnedLabel,
+       countsLabel,
+       noSuspendLabel,
++      downloadBlock,
+       footer
+     );
+     input.focus();
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index e4d58ab42e2d..cde97ff62649 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1667,6 +1667,38 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   cursor: pointer;
+ }
+ 
++.personal-download-dir-block {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  min-width: 0;
++}
++
++.personal-download-dir-path {
++  overflow-wrap: anywhere;
++  font-size: 0.95em;
++}
++
++.personal-download-dir-path-default {
++  color: var(--personal-text-muted);
++}
++
++.personal-download-dir-note {
++  color: light-dark(#b3151b, #ff9aa0);
++  font-size: 0.9em;
++  line-height: 1.35;
++}
++
++.personal-download-dir-note[hidden] {
++  display: none;
++}
++
++.personal-download-dir-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
+ 
+ /* Tab folders (stacks) inside personal groups. */
+ 
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 046c358fa9d6..6ad29461f4b5 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -59,6 +59,12 @@ import {
+   isValidContainerSyncId,
+   resolveLocalContainerId,
+ } from "chrome://browser/content/personal/personal-sync-containers.mjs";
++import {
++  ATTR_GROUP_DOWNLOAD_DIR,
++  getGroupDownloadDir,
++  normalizeGroupDownloadDir,
++  setGroupDownloadDirAttr,
++} from "chrome://browser/content/personal/personal-group-downloads.mjs";
+ import {
+   ATTR_STACKS,
+   getTabStackId,
+@@ -389,6 +395,7 @@ export function collectLocalSnapshot(manager) {
+         ? manager.isPinnedToPanel(group)
+         : group.getAttribute(ATTR_PINNED_TO_PANEL) !== "false",
+       noSuspend: group.hasAttribute(ATTR_GROUP_NO_SUSPEND),
++      downloadDir: getGroupDownloadDir(group),
+       containerId: groupContainerSyncId,
+       // Order is the position among synced groups, independent of local-only
+       // groups that stay on this device.
+@@ -446,6 +453,10 @@ function createCloudGroup(manager, cloudId, groupRecord) {
+   if (groupRecord.noSuspend) {
+     group.setAttribute(ATTR_GROUP_NO_SUSPEND, "true");
+   }
++  const downloadDir = normalizeGroupDownloadDir(groupRecord.downloadDir);
++  if (downloadDir) {
++    group.setAttribute(ATTR_GROUP_DOWNLOAD_DIR, downloadDir);
++  }
+   if (cloudId === "main") {
+     group.setAttribute(ATTR_MAIN_GROUP, "true");
+   }
+@@ -492,6 +503,10 @@ function updateCloudGroup(manager, group, record, cloudId) {
+   } else if (group.hasAttribute(ATTR_GROUP_NO_SUSPEND)) {
+     group.removeAttribute(ATTR_GROUP_NO_SUSPEND);
+   }
++  const downloadDir = normalizeGroupDownloadDir(groupRecord.downloadDir);
++  if (setGroupDownloadDirAttr(group, downloadDir)) {
++    manager.downloads?.applyGroup?.(group);
++  }
+   const wantDefaultLabel = Boolean(groupRecord.defaultLabel);
+   if (wantDefaultLabel) {
+     if (!group.hasAttribute(ATTR_DEFAULT_LABEL)) {
+@@ -1134,6 +1149,7 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+     if (finished) {
+       manager.normalizePinnedTabOrder?.();
+       manager.ensureValidActiveGroupAfterSync();
++      manager.downloads?.applyAll?.();
+       manager.ui?.scheduleUpdate?.();
+     }
+   }
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 753e50f8438e..1e3e8fb304bd 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -1,4 +1,9 @@
+ import { PersonalGroupsUI } from "chrome://browser/content/personal/personal-groups-ui.mjs";
++import {
++  PersonalGroupDownloads,
++  getGroupDownloadDir as readGroupDownloadDir,
++  setGroupDownloadDirAttr,
++} from "chrome://browser/content/personal/personal-group-downloads.mjs";
+ import { PersonalSync } from "chrome://browser/content/personal/personal-sync.mjs";
+ import { PersonalPrivateTabs } from "chrome://browser/content/personal/personal-private-tabs.mjs";
+ import {
+@@ -87,6 +92,7 @@ class PersonalTabGroupsManager {
+     this.activeGroup = null;
+     this.ui = null;
+     this.sync = null;
++    this.downloads = null;
+     this.initialized = false;
+     this.switching = false;
+     this.suppressEvents = 0;
+@@ -200,6 +206,23 @@ class PersonalTabGroupsManager {
+     return this.isDefaultGroup(group) ? "home" : "";
+   }
+ 
++  getGroupDownloadDir(group) {
++    return readGroupDownloadDir(group);
++  }
++
++  setGroupDownloadDir(group, dir) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    if (!setGroupDownloadDirAttr(group, dir)) {
++      return false;
++    }
++    this.downloads?.applyGroup(group);
++    this.sync?.notifyLocalChange();
++    this.ui?.scheduleUpdate();
++    return true;
++  }
++
+   setGroupIcon(group, icon) {
+     if (!group?.isConnected) {
+       return false;
+@@ -2755,6 +2778,8 @@ class PersonalTabGroupsManager {
+     this.#applyUiFontSize();
+     this.#attachPrefObserver();
+     this.#attachListeners();
++    this.downloads = new PersonalGroupDownloads(this);
++    this.downloads.init();
+     this.privateTabs.init();
+     this.#cleanupAllStacks();
+     this.ensureSelectedStackExpanded();
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index d7ce1c7b038b..4090a07f1ba7 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -4,6 +4,7 @@
+ 
+ browser.jar:
+   content/browser/personal/personal-tab-groups.mjs       (content/personal-tab-groups.mjs)
++  content/browser/personal/personal-group-downloads.mjs  (content/personal-group-downloads.mjs)
+   content/browser/personal/personal-tab-stacks.mjs       (content/personal-tab-stacks.mjs)
+   content/browser/personal/personal-tab-suspension.mjs   (content/personal-tab-suspension.mjs)
+   content/browser/personal/personal-tab-suspension-data.mjs (content/personal-tab-suspension-data.mjs)
+diff --git a/browser/components/sessionstore/TabGroupState.sys.mjs b/browser/components/sessionstore/TabGroupState.sys.mjs
+index cd58a89468e0..ca0070a17537 100644
+--- a/browser/components/sessionstore/TabGroupState.sys.mjs
++++ b/browser/components/sessionstore/TabGroupState.sys.mjs
+@@ -24,6 +24,8 @@
+  *   Whether this group is shown as a chip on the horizontal panel.
+  * @property {boolean} [personalNoSuspend]
+  *   Whether automatic suspension is disabled for this group.
++ * @property {string} [personalDownloadDir]
++ *   Per-group downloads directory override, or omitted for the default.
+  * @property {boolean} [personalDefaultLabel]
+  *   Whether the group label is the localized automatic default name.
+  * @property {boolean} [personalMainGroup]
+@@ -148,6 +150,10 @@ class _TabGroupState {
+     if (tabGroup.hasAttribute("personal-no-suspend")) {
+       data.personalNoSuspend = true;
+     }
++    let personalDownloadDir = tabGroup.getAttribute("personal-download-dir");
++    if (personalDownloadDir) {
++      data.personalDownloadDir = personalDownloadDir;
++    }
+     return data;
+   }
+ 
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 4d10939f71fc..23ae3debd57d 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4404,6 +4404,9 @@ export class Tabbrowser {
+     if (stateData.personalNoSuspend) {
+       group.setAttribute("personal-no-suspend", "true");
+     }
++    if (stateData.personalDownloadDir) {
++      group.setAttribute("personal-download-dir", stateData.personalDownloadDir);
++    }
+     return group;
+   }
+ 
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index f4a286dbf461..1f35ceecc9cd 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -31,6 +31,12 @@ personal-groups-dialog-settings-title = Group settings
+ personal-groups-settings-show-counts = Show tab counts on group chips
+ personal-groups-settings-pinned = Pinned to panel
+ personal-groups-settings-no-suspend = Do not suspend group
++personal-groups-dialog-downloads = Downloads folder
++personal-groups-downloads-default = Same as browser settings
++personal-groups-downloads-choose = Choose folder…
++personal-groups-downloads-reset = Reset
++personal-groups-downloads-unavailable = Unavailable on this device — using the default folder
++personal-groups-downloads-picker-title = Choose downloads folder for group
+ personal-groups-dialog-close = Close
+ personal-groups-dialog-delete-title = Delete group?
+ personal-groups-dialog-delete-message = Delete group “{ $name }”? All tabs in this group will be closed.
+diff --git a/toolkit/components/downloads/DownloadIntegration.sys.mjs b/toolkit/components/downloads/DownloadIntegration.sys.mjs
+index 49137a7f8192..b6ae7142fba0 100644
+--- a/toolkit/components/downloads/DownloadIntegration.sys.mjs
++++ b/toolkit/components/downloads/DownloadIntegration.sys.mjs
+@@ -337,7 +337,18 @@ export var DownloadIntegration = {
+    * @returns {Promise<string>}
+    *   Resolves to the downloads directory path.
+    */
+-  async getPreferredDownloadsDirectory() {
++  async getPreferredDownloadsDirectory(aBrowsingContext = null) {
++    if (aBrowsingContext) {
++      try {
++        const folderOverride =
++          aBrowsingContext.top?.downloadFolderOverride || "";
++        if (folderOverride && (await IOUtils.exists(folderOverride))) {
++          return folderOverride;
++        }
++      } catch (ex) {
++        // Fall back to the regular download directory preferences.
++      }
++    }
+     let directoryPath = null;
+     let prefValue = Services.prefs.getIntPref("browser.download.folderList", 1);
+ 
+diff --git a/toolkit/components/downloads/Downloads.sys.mjs b/toolkit/components/downloads/Downloads.sys.mjs
+index 2eb8ead6b2ef..b559308f1248 100644
+--- a/toolkit/components/downloads/Downloads.sys.mjs
++++ b/toolkit/components/downloads/Downloads.sys.mjs
+@@ -268,8 +268,10 @@ export const Downloads = {
+    * @returns {Promise<string>}
+    *   Resolves to the downloads directory path.
+    */
+-  getPreferredDownloadsDirectory() {
+-    return lazy.DownloadIntegration.getPreferredDownloadsDirectory();
++  getPreferredDownloadsDirectory(aBrowsingContext = null) {
++    return lazy.DownloadIntegration.getPreferredDownloadsDirectory(
++      aBrowsingContext
++    );
+   },
+ 
+   /**
+diff --git a/toolkit/content/contentAreaUtils.js b/toolkit/content/contentAreaUtils.js
+index ee30ae5e1a04..5f7018bdc726 100644
+--- a/toolkit/content/contentAreaUtils.js
++++ b/toolkit/content/contentAreaUtils.js
+@@ -765,7 +765,16 @@ function promiseTargetFile(
+ 
+     // Default to the user's default downloads directory configured
+     // through download prefs.
+-    let dirPath = await Downloads.getPreferredDownloadsDirectory();
++    let browsingContext = null;
++    try {
++      browsingContext =
++        window.gBrowser?.selectedBrowser?.browsingContext ||
++        window.browsingContext ||
++        null;
++    } catch (ex) {}
++    let dirPath = await Downloads.getPreferredDownloadsDirectory(
++      browsingContext
++    );
+     let dirExists = await IOUtils.exists(dirPath);
+     let dir = new FileUtils.File(dirPath);
+ 
+diff --git a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs b/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
+index 8abdf4a6924d..69d96806ea02 100644
+--- a/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
++++ b/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs
+@@ -281,6 +281,22 @@ export class nsUnknownContentTypeDialog {
+     );
+   }
+ 
++  getDownloadFolderBrowsingContext() {
++    try {
++      const id = this.mLauncher?.browsingContextId;
++      if (!id) {
++        return null;
++      }
++      try {
++        return BrowsingContext.get(id) || null;
++      } catch (ex) {
++        return this.mDialog?.BrowsingContext?.get(id) || null;
++      }
++    } catch (ex) {
++      return null;
++    }
++  }
++
+   promptForSaveToFileAsync(
+     aLauncher,
+     aContext,
+@@ -337,7 +353,9 @@ export class nsUnknownContentTypeDialog {
+ 
+         if (autodownload) {
+           // Retrieve the user's default download directory
+-          let preferredDir = await Downloads.getPreferredDownloadsDirectory();
++          let preferredDir = await Downloads.getPreferredDownloadsDirectory(
++            this.getDownloadFolderBrowsingContext()
++          );
+           let defaultFolder = new FileUtils.File(preferredDir);
+ 
+           try {
+@@ -394,7 +412,9 @@ export class nsUnknownContentTypeDialog {
+ 
+       result = await runDownloadSavePicker(parent, async signal => {
+         let [preferredDir, lastDir] = await Promise.all([
+-          Downloads.getPreferredDownloadsDirectory(),
++          Downloads.getPreferredDownloadsDirectory(
++            this.getDownloadFolderBrowsingContext()
++          ),
+           gDownloadLastDir.getFileAsync(aLauncher.source),
+         ]);
+         // The parent may have closed while the directory lookup was pending.

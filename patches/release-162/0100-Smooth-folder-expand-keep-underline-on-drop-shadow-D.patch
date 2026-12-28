@@ -1,0 +1,517 @@
+From 7672c2954787e49084f1e5e63353d2ed08fb8877 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 24 Dec 2026 21:03:06 +0300
+Subject: [PATCH 100/158] Smooth folder expand, keep underline on drop,
+ shadow-DOM hold region, opaque dragged header and native overlap threshold
+ for folder drag
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 302 +++++++++++++++---
+ .../personal/content/personal-groups.css      |   9 +
+ 2 files changed, 263 insertions(+), 48 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index f752cb74dd08..7128bffe3c26 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -42,6 +42,9 @@ const CHIP_DRAG_THRESHOLD = 5;
+ const STACK_DRAG_THRESHOLD = 6;
+ const STACK_COLLAPSE_DURATION_MS = 260;
+ const STACK_DRAG_TRANSITION_MS = 220;
++const STACK_DRAG_HYSTERESIS_MIN_PX = 4;
++const STACK_DRAG_HYSTERESIS_MAX_PX = 16;
++const STACK_DRAG_HYSTERESIS_RATIO = 0.08;
+ const STACK_ANIMATION_PROPS = [
+   "width",
+   "minWidth",
+@@ -145,6 +148,7 @@ export class PersonalGroupsUI {
+     this._tabStripHover = false;
+     this._tabStripHoverHandlers = null;
+     this._memberDragUnderline = null;
++    this._tabDragSource = null;
+     this._stackPress = null;
+     this._stackDropIndicator = null;
+     this._suppressStackClick = null;
+@@ -566,6 +570,12 @@ export class PersonalGroupsUI {
+         // Only react to the window losing focus, not to focus moving between
+         // elements inside the window (blur in capture phase catches both).
+         if (event.target === window) {
++          // Internal tab-switch focus moves (for example when collapsing a
++          // folder that contains the selected tab) dispatch a window blur
++          // while this top-level window is still active; keep the hold then.
++          if (Services.focus.activeWindow === window) {
++            return;
++          }
+           this.#releaseStackWidthFreeze({ immediate: true });
+           this.#cancelRailDrag();
+           this.#cancelPinnedDrag();
+@@ -2852,20 +2862,32 @@ export class PersonalGroupsUI {
+   }
+ 
+   #isElementInStackHoldRegion(node) {
+-    const element =
+-      node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement || null;
+-    if (!element) {
++    if (!node?.isConnected) {
+       return false;
+     }
+     const tabs = gBrowser.tabContainer;
+-    if (tabs && (tabs === element || tabs.contains(element))) {
+-      return true;
++    const containers = [
++      tabs,
++      document.getElementById("TabsToolbar"),
++      document.getElementById("nav-bar"),
++    ].filter(Boolean);
++    if (!containers.length) {
++      return false;
+     }
+-    for (const id of ["TabsToolbar", "nav-bar"]) {
+-      const container = document.getElementById(id);
+-      if (container && (container === element || container.contains(element))) {
+-        return true;
++    // Walk the composed tree: relatedTarget can live inside a shadow tree
++    // (for example urlbar-input inside #urlbar), where contains() is false.
++    let current =
++      node.nodeType === Node.ELEMENT_NODE ? node : node.parentNode || node.host;
++    while (current) {
++      for (const container of containers) {
++        if (current === container || container.contains(current)) {
++          return true;
++        }
++      }
++      if (current === document || current === document.documentElement) {
++        break;
+       }
++      current = current.parentNode || current.host || null;
+     }
+     return false;
+   }
+@@ -3139,6 +3161,13 @@ export class PersonalGroupsUI {
+       this.#releaseStackWidthFreeze({ immediate: true, force: true });
+       freeze = null;
+     }
++    if (expanding) {
++      // Expanding from a settled collapsed state: don't hold neighbouring
++      // tabs at their wider collapsed widths. They shrink in flex layout in
++      // step with the folder members growing, so there is no oversized
++      // intermediate layout and no later snap.
++      return;
++    }
+     const mode = "all";
+     const items = this.#getStackFreezeItems(
+       group,
+@@ -3147,23 +3176,15 @@ export class PersonalGroupsUI {
+       mode,
+       vertical
+     );
+-    let memberWidths = null;
+-    if (expanding) {
+-      memberWidths = this.#captureExpandedStackMemberWidths(
+-        group,
+-        stack.id,
+-        vertical
+-      );
+-    }
+     const next = {
+       group,
+       stackId: stack.id,
+       header,
+       vertical,
+       mode,
+-      expanding,
++      expanding: false,
+       items: [],
+-      memberWidths,
++      memberWidths: null,
+       releaseRequested: false,
+       releaseNoAnimate: false,
+       windowWidth: window.outerWidth,
+@@ -3175,14 +3196,8 @@ export class PersonalGroupsUI {
+       this.#freezeWidthItem(next, item);
+       next.items.push(item);
+     }
+-    if (!expanding) {
+-      next.memberWidths =
+-        this.#captureStackMemberWidths(group, stack.id, vertical) || new Map();
+-    } else if (!next.memberWidths?.size) {
+-      next.memberWidths =
+-        this.#captureExpandedStackMemberWidths(group, stack.id, vertical) ||
+-        new Map();
+-    }
++    next.memberWidths =
++      this.#captureStackMemberWidths(group, stack.id, vertical) || new Map();
+     this._stackWidthFreeze = next;
+   }
+ 
+@@ -3292,16 +3307,22 @@ export class PersonalGroupsUI {
+       if (freezeItems.has(item.element)) {
+         this.#restoreInlineStyle(item.element, item.snapshot);
+       }
++      // Measure the final flex layout with transitions disabled; otherwise
++      // the native min/max-width transition starts from the frozen width and
++      // the synchronous measurement still reports the old width.
++      item.element.style.transition = "none";
+     }
+     for (const item of items) {
+       const rect = item.element.getBoundingClientRect();
+       item.after = vertical ? rect.height : rect.width;
+     }
+     const changed = items.some(
+-      item =>
+-        item.after > 0.5 && Math.abs(item.after - item.before) >= 0.5
++      item => item.after > 0.5 && Math.abs(item.after - item.before) >= 0.5
+     );
+     if (!changed) {
++      for (const item of items) {
++        this.#restoreInlineStyleSmooth(item.element, item.snapshot);
++      }
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+@@ -3913,13 +3934,15 @@ export class PersonalGroupsUI {
+         ? freeze.memberWidths
+         : null;
+     const measured = [];
++    for (const tab of tabs) {
++      if (tab?.isConnected && tab.hasAttribute(ATTR_STACK_HIDDEN)) {
++        tab.removeAttribute(ATTR_STACK_HIDDEN);
++      }
++    }
+     for (const tab of tabs) {
+       if (!tab?.isConnected) {
+         continue;
+       }
+-      if (tab.hasAttribute(ATTR_STACK_HIDDEN)) {
+-        tab.removeAttribute(ATTR_STACK_HIDDEN);
+-      }
+       const rect = tab.getBoundingClientRect();
+       let size = vertical ? rect.height : rect.width;
+       const stored = storedWidths?.get?.(tab);
+@@ -4395,9 +4418,9 @@ export class PersonalGroupsUI {
+       return null;
+     }
+     for (const block of blocks) {
+-      block.center = vertical
+-        ? block.rect.top + block.rect.height / 2
+-        : block.rect.left + block.rect.width / 2;
++      block.start = vertical ? block.rect.top : block.rect.left;
++      block.size = vertical ? block.rect.height : block.rect.width;
++      block.center = block.start + block.size / 2;
+     }
+     return { blocks, dragged, fromIndex };
+   }
+@@ -4438,6 +4461,8 @@ export class PersonalGroupsUI {
+       pendingY: event.clientY,
+       stripRect: null,
+       rtl: false,
++      lastDragPointer: null,
++      lastDragSwitchPointer: null,
+     };
+     try {
+       header.setPointerCapture?.(event.pointerId);
+@@ -4539,6 +4564,8 @@ export class PersonalGroupsUI {
+       press.header.classList.add("personal-stack-header-dragging");
+       press.target = press.layout?.fromIndex ?? 0;
+       press.translate = 0;
++      press.lastDragPointer = null;
++      press.lastDragSwitchPointer = null;
+       const scrollbox = gBrowser.tabContainer.arrowScrollbox;
+       const strip =
+         scrollbox?.getBoundingClientRect?.() ||
+@@ -4552,6 +4579,8 @@ export class PersonalGroupsUI {
+       press.rtl =
+         !press.vertical &&
+         getComputedStyle(press.group).direction === "rtl";
++      const startAxis = press.vertical ? press.startY : press.startX;
++      press.lastDragPointer = press.rtl ? -startAxis : startAxis;
+       press.pointerX = event.clientX;
+       press.pointerY = event.clientY;
+       press.pendingX = event.clientX;
+@@ -4577,6 +4606,18 @@ export class PersonalGroupsUI {
+     event.preventDefault();
+   }
+ 
++  #stackDragOverlapThreshold() {
++    let percent = 50;
++    try {
++      percent = Services.prefs.getIntPref(
++        "browser.tabs.dragDrop.moveOverThresholdPercent"
++      );
++    } catch (error) {
++      percent = 50;
++    }
++    return Math.min(1, Math.max(0, percent / 100));
++  }
++
+   #updateStackDragPosition(
+     press,
+     clientX,
+@@ -4613,19 +4654,75 @@ export class PersonalGroupsUI {
+     const translate = desiredStart - baseStart;
+     press.translate = translate;
+     press.header.style.transform = `${translateAxis}(${translate}px)`;
+-    const center = desiredStart + size / 2;
+     const rtl =
+       press.rtl ??
+       (!vertical && getComputedStyle(press.group).direction === "rtl");
+-    let target = 0;
+-    for (const block of layout.blocks) {
+-      const isBefore = rtl ? center > block.center : center < block.center;
+-      if (isBefore) {
+-        break;
++    // Work in logical axis coordinates so LTR, RTL and vertical all advance
++    // through blocks in DOM order.
++    const coord = rtl ? value => -value : value => value;
++    const logicalStart = coord(desiredStart);
++    const logicalEnd = coord(desiredStart + size);
++    const dragStart = Math.min(logicalStart, logicalEnd);
++    const dragEnd = Math.max(logicalStart, logicalEnd);
++    const logicalPointer = coord(pointer);
++    const deltaPointer =
++      Number.isFinite(press.lastDragPointer)
++        ? logicalPointer - press.lastDragPointer
++        : 0;
++    press.lastDragPointer = logicalPointer;
++    let target = Math.max(
++      0,
++      Math.min(layout.blocks.length, press.target ?? layout.fromIndex)
++    );
++    if (deltaPointer !== 0) {
++      const threshold = this.#stackDragOverlapThreshold();
++      const hysteresis = Math.min(
++        STACK_DRAG_HYSTERESIS_MAX_PX,
++        Math.max(STACK_DRAG_HYSTERESIS_MIN_PX, size * STACK_DRAG_HYSTERESIS_RATIO)
++      );
++      const canSwitch =
++        !Number.isFinite(press.lastDragSwitchPointer) ||
++        Math.abs(logicalPointer - press.lastDragSwitchPointer) >= hysteresis;
++      if (canSwitch) {
++        const blockRange = block => {
++          const a = coord(block.start);
++          const b = coord(block.start + block.size);
++          return a <= b ? [a, b] : [b, a];
++        };
++        const passedForward = block => {
++          const [bStart] = blockRange(block);
++          const thresholdPoint =
++            bStart + threshold * Math.min(size, block.size);
++          return dragEnd > thresholdPoint;
++        };
++        const backwardPassed = block => {
++          const [, bEnd] = blockRange(block);
++          const thresholdPoint =
++            bEnd - threshold * Math.min(size, block.size);
++          return dragStart >= thresholdPoint;
++        };
++        const previousTarget = target;
++        if (deltaPointer > 0) {
++          while (
++            target < layout.blocks.length &&
++            passedForward(layout.blocks[target])
++          ) {
++            target++;
++          }
++        } else {
++          while (
++            target > 0 &&
++            !backwardPassed(layout.blocks[target - 1])
++          ) {
++            target--;
++          }
++        }
++        if (target !== previousTarget) {
++          press.lastDragSwitchPointer = logicalPointer;
++        }
+       }
+-      target++;
+     }
+-    press.target = Math.max(0, Math.min(layout.blocks.length, target));
++    press.target = target;
+     press.header.dataset.stackDropTarget = String(press.target);
+     if (!updateBlocks) {
+       return;
+@@ -5005,7 +5102,15 @@ export class PersonalGroupsUI {
+     for (const element of elements) {
+       element.setAttribute("personal-stack-underline-hidden", "true");
+     }
+-    this._memberDragUnderline = { overlay, elements };
++    this._memberDragUnderline = {
++      overlay,
++      elements,
++      group,
++      stackId,
++      settling: false,
++      settleRaf: 0,
++      settleTimer: 0,
++    };
+   }
+ 
+   #hideMemberDragUnderline() {
+@@ -5014,12 +5119,79 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this._memberDragUnderline = null;
++    if (current.settleRaf) {
++      window.cancelAnimationFrame(current.settleRaf);
++      current.settleRaf = 0;
++    }
++    if (current.settleTimer) {
++      window.clearTimeout(current.settleTimer);
++      current.settleTimer = 0;
++    }
+     current.overlay.remove();
+     for (const element of current.elements) {
+       element.removeAttribute("personal-stack-underline-hidden");
+     }
+   }
+ 
++  #areUnderlineTabsSettling(current) {
++    for (const child of current.group?.children || []) {
++      const isTab = child.localName === "tab";
++      const isSplit = child.localName === "tab-split-view-wrapper";
++      if (!isTab && !isSplit) {
++        continue;
++      }
++      if (child.hasAttribute?.("tabdrop-samewindow")) {
++        return true;
++      }
++      const transform = getComputedStyle(child).transform;
++      if (
++        transform &&
++        transform !== "none" &&
++        transform !== "matrix(1, 0, 0, 1, 0, 0)"
++      ) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  #scheduleMemberDragUnderlineSettle() {
++    const current = this._memberDragUnderline;
++    if (!current || current.settling) {
++      return;
++    }
++    current.settling = true;
++    const started = performance.now();
++    let frames = 0;
++    let stableFrames = 0;
++    const finish = () => {
++      if (this._memberDragUnderline !== current) {
++        return;
++      }
++      frames++;
++      const elapsed = performance.now() - started;
++      const settling =
++        current.group?.isConnected &&
++        this.#areUnderlineTabsSettling(current);
++      if (settling) {
++        stableFrames = 0;
++      } else {
++        stableFrames++;
++      }
++      if ((frames >= 2 && stableFrames >= 2) || elapsed >= 800) {
++        this.#hideMemberDragUnderline();
++        return;
++      }
++      current.settleRaf = window.requestAnimationFrame(finish);
++    };
++    current.settleRaf = window.requestAnimationFrame(finish);
++    current.settleTimer = window.setTimeout(() => {
++      if (this._memberDragUnderline === current) {
++        this.#hideMemberDragUnderline();
++      }
++    }, 900);
++  }
++
+   #attachTabDragCollapse() {
+     const tabs = gBrowser.tabContainer;
+     if (!tabs || this._tabDragHandlers) {
+@@ -5027,8 +5199,8 @@ export class PersonalGroupsUI {
+     }
+     this._tabDragHandlers = {
+       dragstart: event => this.#onTabDragStart(event),
+-      dragend: () => this.#endTabDragCollapse(),
+-      drop: () => this.#endTabDragCollapse(),
++      dragend: event => this.#endTabDragCollapse(event),
++      drop: event => this.#endTabDragCollapse(event),
+     };
+     tabs.addEventListener("dragstart", this._tabDragHandlers.dragstart, true);
+     tabs.addEventListener("dragend", this._tabDragHandlers.dragend);
+@@ -5052,10 +5224,16 @@ export class PersonalGroupsUI {
+     if (!tab || tab.pinned || tab.hasAttribute("personal-pinned")) {
+       return;
+     }
++    this.#hideMemberDragUnderline();
+     this.#finishAllStackAnimations();
+     this.#releaseStackWidthFreeze({ immediate: true });
+     const sourceGroup = tab.group;
+     const sourceStackId = getTabStackId(tab);
++    this._tabDragSource = {
++      tab,
++      group: sourceGroup,
++      stackId: sourceStackId,
++    };
+     const groupsToCollapse = sourceGroup?.isConnected
+       ? [sourceGroup]
+       : [this.manager.activeGroup].filter(group => group?.isConnected);
+@@ -5169,8 +5347,36 @@ export class PersonalGroupsUI {
+     }
+   }
+ 
+-  #endTabDragCollapse() {
+-    this.#hideMemberDragUnderline();
++  #endTabDragCollapse(event) {
++    const type = event?.type;
++    const underline = this._memberDragUnderline;
++    if (underline) {
++      const source = this._tabDragSource;
++      const sourceInUnderlineFolder = Boolean(
++        source?.tab?.isConnected &&
++          source.tab.group === source.group &&
++          source.tab.group === underline.group &&
++          getTabStackId(source.tab) === underline.stackId &&
++          underline.stackId === source.stackId
++      );
++      if ((type === "drop" || !type) && sourceInUnderlineFolder) {
++        // Keep the static overlay until the drop transform animation settles,
++        // then swap it back to the per-tab underlines in the same frame.
++        this.#scheduleMemberDragUnderlineSettle();
++      } else if (
++        underline.settling &&
++        (type === "dragend" ? sourceInUnderlineFolder : !type)
++      ) {
++        // The drop handler already scheduled the overlay settle; later
++        // programmatic endTabDragCollapse calls while moving the tab must
++        // not remove the overlay early.
++      } else {
++        this.#hideMemberDragUnderline();
++      }
++    }
++    if (type === "dragend" || (!type && !this._memberDragUnderline?.settling)) {
++      this._tabDragSource = null;
++    }
+     if (!this._tabDragCollapsedStacks?.size) {
+       return;
+     }
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 38aa87ce3a01..e4d58ab42e2d 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1718,6 +1718,15 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   opacity: 1;
+ }
+ 
++tab-group > .personal-stack-header.personal-stack-header-dragging {
++  opacity: 1 !important;
++  background: color-mix(
++    in srgb,
++    var(--personal-stack-color) 40%,
++    var(--toolbar-background-color, #2b2a33)
++  ) !important;
++}
++
+ #tabbrowser-tabs[orient="horizontal"] tab-group[personal-stack-dragging] > .tabbrowser-tab,
+ #tabbrowser-tabs[orient="vertical"] tab-group[personal-stack-dragging] > .tabbrowser-tab,
+ #tabbrowser-tabs[orient="horizontal"] tab-group[personal-stack-dragging] > .tab-split-view-wrapper,

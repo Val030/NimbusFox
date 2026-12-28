@@ -1,0 +1,168 @@
+From 8b6b4168f44f119655f5d99ad400afc93b841aad Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 14:24:55 +0300
+Subject: [PATCH 001/158] Stage 1: add personal default prefs and privacy
+ policies
+
+---
+ browser/app/distribution/moz.build     |  4 ++
+ browser/app/distribution/policies.json | 11 ++++
+ browser/app/profile/00-personal.js     | 79 ++++++++++++++++++++++++++
+ browser/installer/package-manifest.in  |  5 +-
+ browser/moz.build                      |  1 +
+ 5 files changed, 96 insertions(+), 4 deletions(-)
+ create mode 100644 browser/app/distribution/policies.json
+ create mode 100644 browser/app/profile/00-personal.js
+
+diff --git a/browser/app/distribution/moz.build b/browser/app/distribution/moz.build
+index b174449a0989..772dbd9c8ce4 100644
+--- a/browser/app/distribution/moz.build
++++ b/browser/app/distribution/moz.build
+@@ -4,6 +4,10 @@
+ 
+ DIST_SUBDIR = ""
+ 
++FINAL_TARGET_FILES.distribution += [
++    "policies.json",
++]
++
+ if CONFIG["BUILT_BY_MOZILLA"]:
+     FINAL_TARGET_FILES.distribution += [
+         "distribution.ini",
+diff --git a/browser/app/distribution/policies.json b/browser/app/distribution/policies.json
+new file mode 100644
+index 000000000000..7154076f6b90
+--- /dev/null
++++ b/browser/app/distribution/policies.json
+@@ -0,0 +1,11 @@
++{
++  "policies": {
++    "DisableTelemetry": true,
++    "DisableFirefoxStudies": true,
++    "DisableRemoteImprovements": true,
++    "DisableAccounts": true,
++    "DisableAppUpdate": true,
++    "DisableDefaultBrowserAgent": true,
++    "DisableFeedbackCommands": true
++  }
++}
+diff --git a/browser/app/profile/00-personal.js b/browser/app/profile/00-personal.js
+new file mode 100644
+index 000000000000..66e1fa248772
+--- /dev/null
++++ b/browser/app/profile/00-personal.js
+@@ -0,0 +1,79 @@
++// Personal Browser - Stage 1 privacy defaults.
++// Loaded last because default pref files are read in reverse alphabetical order.
++
++// Telemetry / data reporting / studies / Nimbus
++pref("toolkit.telemetry.unified", false);
++pref("toolkit.telemetry.enabled", false);
++pref("toolkit.telemetry.server", "data:,");
++pref("toolkit.telemetry.server_owner", "");
++pref("toolkit.telemetry.archive.enabled", false);
++pref("toolkit.telemetry.newProfilePing.enabled", false);
++pref("toolkit.telemetry.firstShutdownPing.enabled", false);
++pref("toolkit.telemetry.shutdownPingSender.enabled", false);
++pref("toolkit.telemetry.bhrPing.enabled", false);
++pref("toolkit.telemetry.site_categories", "{}");
++pref("datareporting.healthreport.uploadEnabled", false);
++pref("datareporting.policy.dataSubmissionEnabled", false);
++pref("datareporting.usage.uploadEnabled", false);
++pref("telemetry.fog.enable_store_submitted_pings", false);
++pref("app.shield.optoutstudies.enabled", false);
++pref("app.normandy.enabled", false);
++pref("app.normandy.api_url", "");
++pref("nimbus.rollouts.enabled", false);
++pref("nimbus.telemetry.targetingContextEnabled", false);
++pref("browser.search.serpEventTelemetryCategorization.enabled", false);
++pref("browser.discovery.enabled", false);
++
++// New Tab / ASRouter / Firefox Suggest
++pref("browser.newtabpage.ping.enabled", false);
++pref("browser.newtabpage.activity-stream.telemetry", false);
++pref("browser.newtabpage.activity-stream.telemetry.privatePing.enabled", false);
++pref("browser.newtabpage.activity-stream.asrouter.providers.cfr", "null");
++pref("browser.newtabpage.activity-stream.asrouter.providers.message-groups", "null");
++pref("browser.newtabpage.activity-stream.asrouter.providers.messaging-experiments", "null");
++pref("browser.newtabpage.activity-stream.asrouter.providers.onboarding", "null");
++pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons", false);
++pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features", false);
++pref("browser.newtabpage.activity-stream.asrouter.useRemoteL10n", false);
++pref("browser.newtabpage.activity-stream.feeds.system.topstories", false);
++pref("browser.newtabpage.activity-stream.feeds.section.topstories", false);
++pref("browser.newtabpage.activity-stream.showSponsored", false);
++pref("browser.newtabpage.activity-stream.showSponsoredTopSites", false);
++pref("browser.newtabpage.activity-stream.showSponsoredCheckboxes", false);
++pref("browser.newtabpage.activity-stream.system.showSponsored", false);
++pref("browser.urlbar.quicksuggest.enabled", false);
++pref("browser.urlbar.quicksuggest.online.enabled", false);
++pref("browser.urlbar.suggest.quicksuggest.sponsored", false);
++pref("browser.urlbar.suggest.quicksuggest.nonsponsored", false);
++pref("browser.urlbar.quicksuggest.mlEnabled", false);
++
++// Crash reports
++pref("browser.tabs.crashReporting.sendReport", false);
++pref("breakpad.reportURL", "");
++pref("browser.crashReports.unsubmittedCheck.enabled", false);
++pref("browser.crashReports.unsubmittedCheck.autoSubmit2", false);
++
++// Mozilla account / Sync / promos
++pref("identity.fxaccounts.enabled", false);
++pref("identity.fxaccounts.telemetry.clientAssociationPing.enabled", false);
++pref("identity.fxaccounts.telemetry.clientInfoPing.enabled", false);
++pref("identity.fxaccounts.toolbar.pxiToolbarEnabled", false);
++pref("browser.aboutwelcome.enabled", false);
++pref("signon.firefoxRelay.feature", "disabled");
++pref("browser.referrals.enabled", false);
++pref("browser.referrals.pingSubmitted", true);
++
++// Application updates and background Mozilla services
++#ifdef XP_WIN
++pref("app.update.auto", false);
++pref("app.update.service.enabled", false);
++pref("app.update.background.enabled", false);
++pref("default-browser-agent.enabled", false);
++#endif
++pref("app.update.staging.enabled", false);
++pref("app.update.langpack.enabled", false);
++pref("network.connectivity-service.enabled", false);
++pref("network.captive-portal-service.enabled", false);
++pref("captivedetect.canonicalURL", "");
++pref("browser.region.network.url", "");
++pref("browser.region.update.enabled", false);
+diff --git a/browser/installer/package-manifest.in b/browser/installer/package-manifest.in
+index 04bd23515eb4..b8e187621946 100644
+--- a/browser/installer/package-manifest.in
++++ b/browser/installer/package-manifest.in
+@@ -267,6 +267,7 @@
+ ; [Default Preferences]
+ ; All the pref files must be part of base to prevent migration bugs
+ @RESPATH@/browser/@PREF_DIR@/firefox.js
++@RESPATH@/browser/@PREF_DIR@/00-personal.js
+ @RESPATH@/browser/@PREF_DIR@/firefox-branding.js
+ @RESPATH@/greprefs.js
+ @RESPATH@/defaults/autoconfig/prefcalls.js
+@@ -410,10 +411,6 @@ bin/libfreebl_64int_3.so
+ @BINPATH@/crashhelper@BIN_SUFFIX@
+ #endif
+ 
+-; [ Ping Sender ]
+-;
+-@BINPATH@/pingsender@BIN_SUFFIX@
+-
+ ; [ Native Messaging Host Proxy ]
+ ;
+ #if defined(XP_WIN) || defined(XP_MACOSX)
+diff --git a/browser/moz.build b/browser/moz.build
+index ea741e378555..887cad8845a6 100644
+--- a/browser/moz.build
++++ b/browser/moz.build
+@@ -51,6 +51,7 @@ if CONFIG["MOZ_ARTIFACT_BUILDS"]:
+ # These files are specified in this moz.build to pick up DIST_SUBDIR as set in
+ # this directory, which is un-set in browser/app.
+ JS_PREFERENCE_PP_FILES += [
++    "app/profile/00-personal.js",
+     "app/profile/firefox.js",
+ ]
+ FINAL_TARGET_FILES.defaults += ["app/permissions"]

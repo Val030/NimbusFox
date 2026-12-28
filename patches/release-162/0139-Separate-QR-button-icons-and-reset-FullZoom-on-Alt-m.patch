@@ -1,0 +1,204 @@
+From 0bb07a7e9c999419aa0f5f34ddf5c5d117782c78 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 21:47:25 +0300
+Subject: [PATCH 139/158] Separate QR button icons and reset FullZoom on
+ Alt+middle click
+
+---
+ .../components/DesktopActorRegistry.sys.mjs   |  4 ++
+ .../personal/PersonalQrOverlay.sys.mjs        | 14 ++---
+ .../personal/actors/PersonalZoomChild.sys.mjs | 62 +++++++++++--------
+ .../actors/PersonalZoomParent.sys.mjs         | 26 ++++++++
+ browser/components/personal/moz.build         |  1 +
+ 5 files changed, 74 insertions(+), 33 deletions(-)
+ create mode 100644 browser/components/personal/actors/PersonalZoomParent.sys.mjs
+
+diff --git a/browser/components/DesktopActorRegistry.sys.mjs b/browser/components/DesktopActorRegistry.sys.mjs
+index 28488058a13a..c19e352e84df 100644
+--- a/browser/components/DesktopActorRegistry.sys.mjs
++++ b/browser/components/DesktopActorRegistry.sys.mjs
+@@ -533,6 +533,10 @@ let JSWINDOWACTORS = {
+   },
+ 
+   PersonalZoom: {
++    parent: {
++      esModuleURI:
++        "moz-src:///browser/components/personal/actors/PersonalZoomParent.sys.mjs",
++    },
+     child: {
+       esModuleURI:
+         "moz-src:///browser/components/personal/actors/PersonalZoomChild.sys.mjs",
+diff --git a/browser/components/personal/PersonalQrOverlay.sys.mjs b/browser/components/personal/PersonalQrOverlay.sys.mjs
+index 92df5e7f0104..4dbc3173f098 100644
+--- a/browser/components/personal/PersonalQrOverlay.sys.mjs
++++ b/browser/components/personal/PersonalQrOverlay.sys.mjs
+@@ -87,24 +87,24 @@ const OVERLAY_CSS = `
+   .qr-icon {
+     position: absolute;
+     display: block;
+-    width: calc(var(--qr-action-size, 32px) * 0.42);
+-    height: calc(var(--qr-action-size, 32px) * 0.42);
++    width: calc((var(--qr-action-size, 32px) - 3px) * 0.36);
++    height: calc((var(--qr-action-size, 32px) - 3px) * 0.36);
+     fill: none;
+     stroke: currentColor;
+-    stroke-width: 2.4;
++    stroke-width: 2.2;
+     stroke-linecap: round;
+     stroke-linejoin: round;
+     pointer-events: none;
+     transition: opacity 80ms ease;
+   }
+   .qr-icon-open {
+-    left: calc(var(--qr-action-size, 32px) * 0.12);
+-    top: calc(var(--qr-action-size, 32px) * 0.12);
++    left: calc((var(--qr-action-size, 32px) - 3px) * 0.08);
++    top: calc((var(--qr-action-size, 32px) - 3px) * 0.08);
+   }
+   .qr-icon-copy,
+   .qr-icon-check {
+-    right: calc(var(--qr-action-size, 32px) * 0.12);
+-    bottom: calc(var(--qr-action-size, 32px) * 0.12);
++    right: calc((var(--qr-action-size, 32px) - 3px) * 0.08);
++    bottom: calc((var(--qr-action-size, 32px) - 3px) * 0.08);
+   }
+   .qr-icon-check {
+     opacity: 0;
+diff --git a/browser/components/personal/actors/PersonalZoomChild.sys.mjs b/browser/components/personal/actors/PersonalZoomChild.sys.mjs
+index f4f16b8dd2f5..895f45120fb1 100644
+--- a/browser/components/personal/actors/PersonalZoomChild.sys.mjs
++++ b/browser/components/personal/actors/PersonalZoomChild.sys.mjs
+@@ -27,6 +27,7 @@ function clamp(value, min, max) {
+ export class PersonalZoomChild extends JSWindowActorChild {
+   #zoom = null;
+   #suppressMiddleUntil = 0;
++  #resetSeq = 0;
+   #animFrame = ts => this.#animate(ts);
+ 
+   handleEvent(event) {
+@@ -47,6 +48,7 @@ export class PersonalZoomChild extends JSWindowActorChild {
+   }
+ 
+   didDestroy() {
++    this.#resetSeq++;
+     this.#cancelZoom();
+     this.#suppressMiddleUntil = 0;
+   }
+@@ -173,32 +175,7 @@ export class PersonalZoomChild extends JSWindowActorChild {
+       event.preventDefault();
+       event.stopPropagation();
+       this.#suppressMiddleUntil = Date.now() + MIDDLE_SUPPRESS_MS;
+-      const anchor = this.#anchorFromClient(
+-        event.clientX,
+-        event.clientY,
+-        visual
+-      );
+-      if (this.#zoom) {
+-        this.#zoom.target = MIN_SCALE;
+-        this.#zoom.anchor = anchor;
+-        if (!this.#zoom.raf) {
+-          this.#zoom.lastTs = 0;
+-          this.#zoom.raf = visual.win.requestAnimationFrame(this.#animFrame);
+-        }
+-      } else if (Math.abs(visual.scale - MIN_SCALE) > 1e-4) {
+-        this.#zoom = {
+-          current: clamp(visual.scale, MIN_SCALE, MAX_SCALE),
+-          target: MIN_SCALE,
+-          raf: 0,
+-          anchor,
+-          lastTs: 0,
+-        };
+-        this.#zoom.raf = visual.win.requestAnimationFrame(this.#animFrame);
+-      } else {
+-        try {
+-          visual.utils.setResolutionAndScaleTo(MIN_SCALE);
+-        } catch {}
+-      }
++      this.#resetZoom(event.clientX, event.clientY);
+       return;
+     }
+     if (Date.now() <= this.#suppressMiddleUntil) {
+@@ -207,6 +184,39 @@ export class PersonalZoomChild extends JSWindowActorChild {
+     }
+   }
+ 
++  async #resetZoom(clientX, clientY) {
++    const seq = ++this.#resetSeq;
++    this.#cancelZoom();
++    if (!this.#currentVisual()) {
++      return;
++    }
++    try {
++      await this.sendQuery("PersonalZoom:ResetFullZoom", {});
++    } catch {}
++    if (seq !== this.#resetSeq) {
++      return;
++    }
++    const visual = this.#currentVisual();
++    if (!visual) {
++      return;
++    }
++    const anchor = this.#anchorFromClient(clientX, clientY, visual);
++    if (Math.abs(visual.scale - MIN_SCALE) > 1e-4) {
++      this.#zoom = {
++        current: clamp(visual.scale, MIN_SCALE, MAX_SCALE),
++        target: MIN_SCALE,
++        raf: 0,
++        anchor,
++        lastTs: 0,
++      };
++      this.#zoom.raf = visual.win.requestAnimationFrame(this.#animFrame);
++    } else {
++      try {
++        visual.utils.setResolutionAndScaleTo(MIN_SCALE);
++      } catch {}
++    }
++  }
++
+   #startZoom(visual, target, anchor) {
+     const win = visual.win;
+     if (this.#zoom) {
+diff --git a/browser/components/personal/actors/PersonalZoomParent.sys.mjs b/browser/components/personal/actors/PersonalZoomParent.sys.mjs
+new file mode 100644
+index 000000000000..b817d83a7442
+--- /dev/null
++++ b/browser/components/personal/actors/PersonalZoomParent.sys.mjs
+@@ -0,0 +1,26 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export class PersonalZoomParent extends JSWindowActorParent {
++  async receiveMessage(message) {
++    if (message.name !== "PersonalZoom:ResetFullZoom") {
++      return false;
++    }
++    const browser = this.browsingContext?.top?.embedderElement;
++    const win =
++      browser?.ownerGlobal ||
++      browser?.ownerDocument?.defaultView ||
++      browser?.documentGlobal ||
++      null;
++    if (!browser || !win?.FullZoom?.reset) {
++      return false;
++    }
++    try {
++      await win.FullZoom.reset(browser);
++      return true;
++    } catch {
++      return false;
++    }
++  }
++}
+diff --git a/browser/components/personal/moz.build b/browser/components/personal/moz.build
+index 1e459dda0e7c..6ffddbe1f330 100644
+--- a/browser/components/personal/moz.build
++++ b/browser/components/personal/moz.build
+@@ -17,6 +17,7 @@ MOZ_SRC_FILES += [
+     "actors/PersonalYandexAuthChild.sys.mjs",
+     "actors/PersonalYandexAuthParent.sys.mjs",
+     "actors/PersonalZoomChild.sys.mjs",
++    "actors/PersonalZoomParent.sys.mjs",
+     "PersonalLocalExtensions.sys.mjs",
+     "PersonalQrOverlay.sys.mjs",
+ ]

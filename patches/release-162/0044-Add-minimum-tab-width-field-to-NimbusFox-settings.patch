@@ -1,0 +1,70 @@
+From d5c3191b0f2b3db546ca31b38aaec312fb3c6d5c Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 19 Dec 2026 22:12:03 +0300
+Subject: [PATCH 044/158] Add minimum tab width field to NimbusFox settings
+
+---
+ .../preferences/config/nimbus-fox.mjs         | 21 +++++++++++++++++++
+ browser/locales/en-US/browser/personal.ftl    |  3 +++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 854beb2b261e..97eba65b42ab 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -12,6 +12,7 @@ const PERSONAL_UI_FONT_SIZES = [10, 11, 12, 13, 14, 15, 16];
+ 
+ Preferences.addAll([
+   { id: "browser.personal.tabs.style", type: "string" },
++  { id: "browser.tabs.tabMinWidth", type: "int" },
+   { id: "browser.personal.ui.fontSize", type: "int" },
+ ]);
+ 
+@@ -20,6 +21,21 @@ Preferences.addSetting({
+   pref: "browser.personal.tabs.style",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabMinWidth",
++  pref: "browser.tabs.tabMinWidth",
++  get(value) {
++    return String(value ?? 76);
++  },
++  set(value) {
++    const width = Number.parseInt(value, 10);
++    if (!Number.isFinite(width)) {
++      return 76;
++    }
++    return Math.min(200, Math.max(50, width));
++  },
++});
++
+ Preferences.addSetting({
+   id: "personalTopBarFontSize",
+   pref: "browser.personal.ui.fontSize",
+@@ -77,6 +93,11 @@ SettingGroupManager.registerGroups({
+           },
+         ],
+       },
++      {
++        id: "nimbusFoxTabMinWidth",
++        l10nId: "personal-nimbusfox-tabs-min-width",
++        control: "moz-input-number",
++      },
+     ],
+   },
+   nimbusFoxTopBar: {
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 9aefd33c4e36..834e3373d0ab 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -110,6 +110,9 @@ personal-nimbusfox-tabs-style-classic =
+ personal-nimbusfox-tabs-style-square =
+     .label = Square (retro)
+     .description = Sharp corners, flat rectangular tabs with dividers
++personal-nimbusfox-tabs-min-width =
++    .label = Minimum tab width
++    .description = How narrow tabs can shrink when many are open (50–200 px)
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips.

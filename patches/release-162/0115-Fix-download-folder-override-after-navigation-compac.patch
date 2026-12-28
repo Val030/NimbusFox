@@ -1,0 +1,137 @@
+From d8cdb06341af147630641a0dec65e206a0a79364 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 23:44:29 +0300
+Subject: [PATCH 115/158] Fix download folder override after navigation,
+ compact toolbar height and chevron sync
+
+---
+ .../content/personal-group-downloads.mjs         | 16 ++++++++++++++++
+ .../personal/content/personal-groups.css         |  6 ++++++
+ .../personal/content/personal-tab-groups.mjs     |  5 +++--
+ .../places/content/browserPlacesViews.js         | 16 ++++++++++++++++
+ 4 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-group-downloads.mjs b/browser/components/personal/content/personal-group-downloads.mjs
+index d081d1f2d5d6..2fca95f7c2bb 100644
+--- a/browser/components/personal/content/personal-group-downloads.mjs
++++ b/browser/components/personal/content/personal-group-downloads.mjs
+@@ -72,6 +72,7 @@ export class PersonalGroupDownloads {
+   constructor(manager) {
+     this.manager = manager;
+     this._handlers = null;
++    this._progressListener = null;
+   }
+ 
+   init() {
+@@ -95,6 +96,17 @@ export class PersonalGroupDownloads {
+         type === "unload" ? { once: true } : false
+       );
+     }
++    // Every top-level navigation gets a fresh BrowsingContext, so the
++    // download folder override must be reapplied after the context swaps.
++    this._progressListener = {
++      onLocationChange: browser => {
++        const tab = window.gBrowser?.getTabForBrowser?.(browser);
++        if (tab) {
++          this.applyTab(tab);
++        }
++      },
++    };
++    window.gBrowser?.addTabsProgressListener?.(this._progressListener);
+     this.applyAll();
+   }
+ 
+@@ -109,6 +121,10 @@ export class PersonalGroupDownloads {
+         window.removeEventListener(type, listener);
+       }
+     }
++    if (this._progressListener) {
++      window.gBrowser?.removeTabsProgressListener?.(this._progressListener);
++      this._progressListener = null;
++    }
+   }
+ 
+   applyTab(tab) {
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 333b9986853f..e53c5f15345e 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1715,6 +1715,12 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   display: none;
+ }
+ 
++/* Match the bookmark toolbar overflow chevron to bookmark item height, so
++ * showing or hiding it never changes #PersonalToolbar height. */
++#PersonalToolbar #PlacesChevron > .toolbarbutton-icon {
++  padding-block: var(--bookmark-block-padding);
++}
++
+ 
+ /* Tab folders (stacks) inside personal groups. */
+ 
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index f69509d0501c..fa8874a06ce1 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -220,10 +220,11 @@ class PersonalTabGroupsManager {
+     if (!group?.isConnected) {
+       return false;
+     }
+-    if (!setGroupDownloadDirAttr(group, dir)) {
++    const changed = setGroupDownloadDirAttr(group, dir);
++    this.downloads?.applyGroup(group);
++    if (!changed) {
+       return false;
+     }
+-    this.downloads?.applyGroup(group);
+     this.sync?.notifyLocalChange();
+     this.ui?.scheduleUpdate();
+     return true;
+diff --git a/browser/components/places/content/browserPlacesViews.js b/browser/components/places/content/browserPlacesViews.js
+index a5b736251603..02b6e917067d 100644
+--- a/browser/components/places/content/browserPlacesViews.js
++++ b/browser/components/places/content/browserPlacesViews.js
+@@ -1078,6 +1078,19 @@ class PlacesToolbar extends PlacesViewBase {
+     return this._rebuilding?.promise;
+   }
+ 
++  _syncChevronOverflowState() {
++    if (!this._rootElt || !this._chevron) {
++      return;
++    }
++    const overflowing =
++      this._rootElt.scrollWidth > this._rootElt.clientWidth + 0.5;
++    if (overflowing && !this._chevronPopup.hasAttribute("type")) {
++      this._chevronPopup.setAttribute("place", this.place);
++      this._chevronPopup.setAttribute("type", "places");
++    }
++    this._chevron.collapsed = !overflowing;
++  }
++
+   get _isAlive() {
+     return this._resultNode && this._rootElt;
+   }
+@@ -1106,6 +1119,7 @@ class PlacesToolbar extends PlacesViewBase {
+       this._forgetDOMNodes(this._rootElt.firstChild);
+       this._rootElt.firstChild.remove();
+     }
++    this._syncChevronOverflowState();
+ 
+     let cc = this._resultNode.childCount;
+     if (cc > 0) {
+@@ -1160,6 +1174,7 @@ class PlacesToolbar extends PlacesViewBase {
+       this._rootElt.appendChild(fragment);
+       this.updateNodesVisibility();
+     }
++    this._syncChevronOverflowState();
+ 
+     if (this._chevronPopup.hasAttribute("type")) {
+       // Chevron has already been initialized, but since we are forcing
+@@ -1452,6 +1467,7 @@ class PlacesToolbar extends PlacesViewBase {
+     if (!this._chevron.collapsed && this._chevron.open) {
+       this._updateChevronPopupNodesVisibility();
+     }
++    this._syncChevronOverflowState();
+ 
+     let event = new CustomEvent("BookmarksToolbarVisibilityUpdated", {
+       bubbles: true,

@@ -1,0 +1,888 @@
+From a4a75dfa5c5aa305f52e0689ac7a01188f71cc26 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 28 Dec 2026 17:56:50 +0300
+Subject: [PATCH 154/158] Harden Personal Sync requests and passphrases, add
+ provider abstraction
+
+---
+ browser/app/profile/firefox.js                |   2 +
+ .../personal/content/personal-sync-crypto.mjs |  27 ++-
+ .../content/personal-sync-providers.mjs       | 119 ++++++++++++
+ .../content/personal-sync-settings.mjs        |   4 +
+ .../personal/content/personal-sync-store.mjs  |   8 +-
+ .../personal/content/personal-sync-yandex.mjs | 101 ++++++++--
+ .../personal/content/personal-sync.mjs        | 173 +++++++++---------
+ browser/components/personal/jar.mn            |   1 +
+ browser/locales/en-US/browser/personal.ftl    |   3 +-
+ 9 files changed, 327 insertions(+), 111 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-sync-providers.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 636a9155c3de..91383d8f4949 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1287,8 +1287,10 @@ pref("general.autoscroll.prevent_to_start.altKey", true);
+ 
+ // Personal browser: Stage 4 end-to-end encrypted sync (groups, tabs, pinned).
+ pref("browser.personal.sync.enabled", false);
++pref("browser.personal.sync.provider", "yandex");
+ pref("browser.personal.sync.rememberKey", true);
+ pref("browser.personal.sync.kdf.iterations", 600000);
++pref("browser.personal.sync.requestTimeoutMs", 60000);
+ // NimbusFox public Yandex OAuth app (PKCE, app folder scope only; no secret).
+ pref(
+   "browser.personal.sync.yandex.clientId",
+diff --git a/browser/components/personal/content/personal-sync-crypto.mjs b/browser/components/personal/content/personal-sync-crypto.mjs
+index 564636e9ac11..eebc0e438f98 100644
+--- a/browser/components/personal/content/personal-sync-crypto.mjs
++++ b/browser/components/personal/content/personal-sync-crypto.mjs
+@@ -11,6 +11,8 @@ const encoder = new TextEncoder();
+ const decoder = new TextDecoder();
+ 
+ export const DEFAULT_KDF_ITERATIONS = 600000;
++export const MIN_PASSPHRASE_LENGTH = 8;
++export const MAX_KDF_ITERATIONS = 10000000;
+ const AES_KEY_BYTES = 32;
+ const SALT_BYTES = 16;
+ const IV_BYTES = 12;
+@@ -109,12 +111,21 @@ function formatRecoveryCode(bytes) {
+ 
+ function normalizedIterations(iterations) {
+   const value = Math.floor(Number(iterations));
+-  if (!Number.isFinite(value) || value < 1) {
++  if (!Number.isFinite(value) || value < 1 || value > MAX_KDF_ITERATIONS) {
+     throw new Error("invalid-kdf-iterations");
+   }
+   return value;
+ }
+ 
++function validateNewPassphrase(passphrase) {
++  if (!passphrase) {
++    throw new Error("passphrase-required");
++  }
++  if (String(passphrase).length < MIN_PASSPHRASE_LENGTH) {
++    throw new Error("passphrase-too-short");
++  }
++}
++
+ async function deriveKek(secret, saltBytes, iterations) {
+   const material = await crypto.subtle.importKey(
+     "raw",
+@@ -176,9 +187,7 @@ export async function createVault(
+   passphrase,
+   { iterations = DEFAULT_KDF_ITERATIONS } = {}
+ ) {
+-  if (!passphrase) {
+-    throw new Error("passphrase-required");
+-  }
++  validateNewPassphrase(passphrase);
+   const kdfIterations = normalizedIterations(iterations);
+   const masterKeyBytes = randomBytes(AES_KEY_BYTES);
+   const salt = randomBytes(SALT_BYTES);
+@@ -258,7 +267,11 @@ export async function unwrapVaultWithPassphrase(vault, passphrase) {
+  */
+ export async function unwrapVaultWithRecovery(vault, recoveryCode) {
+   try {
+-    if (!vault?.recovery?.salt || !vault?.recovery?.wrappedKey) {
++    if (
++      vault?.recovery?.name !== "PBKDF2-SHA-256" ||
++      !vault?.recovery?.salt ||
++      !vault?.recovery?.wrappedKey
++    ) {
+       throw new Error("no-recovery-key");
+     }
+     const normalized = String(recoveryCode || "")
+@@ -303,9 +316,7 @@ export async function rewrapVaultPassphrase(
+   newPassphrase,
+   { iterations = vault?.kdf?.iterations || DEFAULT_KDF_ITERATIONS } = {}
+ ) {
+-  if (!newPassphrase) {
+-    throw new Error("passphrase-required");
+-  }
++  validateNewPassphrase(newPassphrase);
+   const kdfIterations = normalizedIterations(iterations);
+   const salt = randomBytes(SALT_BYTES);
+   const kek = await deriveKek(
+diff --git a/browser/components/personal/content/personal-sync-providers.mjs b/browser/components/personal/content/personal-sync-providers.mjs
+new file mode 100644
+index 000000000000..a78cb5ad34c0
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-providers.mjs
+@@ -0,0 +1,119 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Registry of cloud storage providers for Personal Sync. The sync controller,
++// vault and category adapters talk to providers only through this descriptor.
++
++import {
++  YandexDiskProvider,
++  exchangeYandexCode,
++} from "chrome://browser/content/personal/personal-sync-yandex.mjs";
++import { YandexOAuthFlow } from "chrome://browser/content/personal/personal-sync-yandex-auth.mjs";
++
++export const DEFAULT_SYNC_PROVIDER = "yandex";
++
++export const SYNC_PROVIDERS = Object.freeze([
++  {
++    id: "yandex",
++    labelL10nId: "personal-sync-provider-yandex",
++  },
++]);
++
++function providerError(code, cause = null) {
++  const error = new Error(code);
++  error.code = code;
++  if (cause) {
++    error.cause = cause;
++  }
++  return error;
++}
++
++const PROVIDER_DEFINITIONS = new Map([
++  [
++    "yandex",
++    {
++      id: "yandex",
++      labelL10nId: "personal-sync-provider-yandex",
++
++      async isConnected({ prefs, store }) {
++        const token = await store.getYandexToken();
++        return Boolean(token?.accessToken && prefs.yandexClientId);
++      },
++
++      async createInstance({ prefs, store }) {
++        if (!prefs.yandexClientId) {
++          throw providerError("yandex-client-id-required");
++        }
++        const token = await store.getYandexToken();
++        if (!token?.accessToken) {
++          throw providerError("provider-not-connected");
++        }
++        return new YandexDiskProvider({
++          token,
++          apiBase: prefs.yandexApiBase,
++          tokenUrl: prefs.yandexTokenUrl,
++          retryBaseDelayMs: prefs.yandexRetryBaseDelayMs,
++          maxRetries: prefs.yandexMaxRetries,
++          requestTimeoutMs: prefs.requestTimeoutMs,
++          onTokenUpdated: async newToken => {
++            try {
++              await store.setYandexToken(newToken);
++            } catch (error) {
++              console.error("PersonalSync: cannot save refreshed token", error);
++            }
++          },
++        });
++      },
++
++      prepareAuthStart({ prefs, clientId, redirectUri }) {
++        const id = String(clientId ?? prefs.yandexClientId ?? "").trim();
++        if (!id) {
++          throw providerError("yandex-client-id-required");
++        }
++        return {
++          clientId: id,
++          authorizeUrl: prefs.yandexAuthorizeUrl,
++          redirectUri: redirectUri || prefs.yandexRedirectUri,
++        };
++      },
++
++      createAuthFlow(handlers) {
++        return new YandexOAuthFlow(handlers);
++      },
++
++      async exchangeCode({ code, pending, prefs }) {
++        return exchangeYandexCode({
++          code,
++          clientId: pending.clientId,
++          verifier: pending.verifier,
++          tokenUrl: prefs.yandexTokenUrl,
++          timeoutMs: prefs.requestTimeoutMs,
++        });
++      },
++
++      async saveToken({ store, token }) {
++        await store.setYandexToken(token);
++      },
++
++      async clearCredentials({ store }) {
++        await store.clearYandexToken();
++      },
++
++      isIgnoredResetError(code) {
++        return code === "yandex-auth-required" || code === "yandex-forbidden";
++      },
++    },
++  ],
++]);
++
++export function getSyncProvider(prefs) {
++  const kind =
++    String(prefs?.provider || DEFAULT_SYNC_PROVIDER).trim() ||
++    DEFAULT_SYNC_PROVIDER;
++  const definition = PROVIDER_DEFINITIONS.get(kind);
++  if (!definition) {
++    throw providerError("provider-unsupported");
++  }
++  return definition;
++}
+diff --git a/browser/components/personal/content/personal-sync-settings.mjs b/browser/components/personal/content/personal-sync-settings.mjs
+index 6f3c8fcff3a0..e8d44fcd43dc 100644
+--- a/browser/components/personal/content/personal-sync-settings.mjs
++++ b/browser/components/personal/content/personal-sync-settings.mjs
+@@ -27,6 +27,7 @@ const ERROR_MAP = {
+   "no-recovery-key": "personal-sync-error-invalid-recovery-code",
+   "passphrase-required": "personal-sync-error-passphrase-required",
+   "passphrase-mismatch": "personal-sync-error-passphrase-mismatch",
++  "passphrase-too-short": "personal-sync-error-passphrase-too-short",
+   "vault-already-exists": "personal-sync-error-vault-already-exists",
+   "vault-mismatch": "personal-sync-error-vault-mismatch",
+   "provider-not-connected": "personal-sync-error-provider-not-connected",
+@@ -54,6 +55,7 @@ const ERROR_MAP = {
+   "not-ready": "personal-sync-error-not-ready",
+   "remote-check-failed": "personal-sync-error-general",
+   "provider-connection-failed": "personal-sync-error-general",
++  "provider-unsupported": "personal-sync-error-general",
+ };
+ 
+ const ERROR_FALLBACKS = {
+@@ -61,6 +63,8 @@ const ERROR_FALLBACKS = {
+   "personal-sync-error-invalid-recovery-code": "Invalid recovery code.",
+   "personal-sync-error-passphrase-required": "Enter a passphrase.",
+   "personal-sync-error-passphrase-mismatch": "Passphrases do not match.",
++  "personal-sync-error-passphrase-too-short":
++    "Passphrase is too short. Use at least 8 characters.",
+   "personal-sync-error-vault-already-exists":
+     "The cloud already has a vault. Unlock it or delete the cloud data first.",
+   "personal-sync-error-vault-mismatch":
+diff --git a/browser/components/personal/content/personal-sync-store.mjs b/browser/components/personal/content/personal-sync-store.mjs
+index e7d307c9b3c0..37b7d04ff407 100644
+--- a/browser/components/personal/content/personal-sync-store.mjs
++++ b/browser/components/personal/content/personal-sync-store.mjs
+@@ -25,8 +25,10 @@ const SECRET_REALMS = {
+ 
+ export const SYNC_PREFS = {
+   enabled: "browser.personal.sync.enabled",
++  provider: "browser.personal.sync.provider",
+   rememberKey: "browser.personal.sync.rememberKey",
+   iterations: "browser.personal.sync.kdf.iterations",
++  requestTimeoutMs: "browser.personal.sync.requestTimeoutMs",
+   yandexClientId: "browser.personal.sync.yandex.clientId",
+   yandexAuthorizeUrl: "browser.personal.sync.yandex.oauthAuthorizeUrl",
+   yandexTokenUrl: "browser.personal.sync.yandex.oauthTokenUrl",
+@@ -137,9 +139,13 @@ export function getKdfIterations() {
+ export function getSyncPrefs() {
+   return {
+     enabled: prefBool(SYNC_PREFS.enabled, false),
+-    provider: "yandex",
++    provider: prefString(SYNC_PREFS.provider, "yandex") || "yandex",
+     rememberKey: prefBool(SYNC_PREFS.rememberKey, true),
+     iterations: getKdfIterations(),
++    requestTimeoutMs: Math.max(
++      1000,
++      prefInt(SYNC_PREFS.requestTimeoutMs, 60000)
++    ),
+     yandexClientId:
+       prefString(SYNC_PREFS.yandexClientId, DEFAULT_YANDEX_CLIENT_ID) ||
+       DEFAULT_YANDEX_CLIENT_ID,
+diff --git a/browser/components/personal/content/personal-sync-yandex.mjs b/browser/components/personal/content/personal-sync-yandex.mjs
+index 01f8b627e89e..a6c6c21f26c5 100644
+--- a/browser/components/personal/content/personal-sync-yandex.mjs
++++ b/browser/components/personal/content/personal-sync-yandex.mjs
+@@ -12,9 +12,10 @@ import {
+   sha256Base64Url,
+ } from "chrome://browser/content/personal/personal-sync-crypto.mjs";
+ 
+-const { setTimeout: timerSetTimeout } = ChromeUtils.importESModule(
+-  "resource://gre/modules/Timer.sys.mjs"
+-);
++const {
++  clearTimeout: timerClearTimeout,
++  setTimeout: timerSetTimeout,
++} = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
+ 
+ export const DEFAULT_YANDEX_CLIENT_ID = "8934195046f447caa2cbeb6a781e18d4";
+ export const DEFAULT_YANDEX_AUTHORIZE_URL = "https://oauth.yandex.ru/authorize";
+@@ -26,6 +27,34 @@ export const YANDEX_VERIFICATION_REDIRECT_URI =
+   "https://oauth.yandex.ru/verification_code";
+ export const YANDEX_SYNC_ROOT = "personal-browser/sync/v1";
+ 
++const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
++const DEFAULT_TOKEN_REQUEST_TIMEOUT_MS = 30000;
++
++function createTimeoutController(timeoutMs) {
++  const timeout = Number(timeoutMs);
++  if (!(timeout > 0) || typeof AbortController === "undefined") {
++    return { signal: undefined, cancel: () => {} };
++  }
++  const controller = new AbortController();
++  const timer = timerSetTimeout(() => {
++    try {
++      controller.abort();
++    } catch (error) {
++      // Ignore abort failures.
++    }
++  }, timeout);
++  return {
++    signal: controller.signal,
++    cancel: () => {
++      try {
++        timerClearTimeout(timer);
++      } catch (error) {
++        // Ignore timer cleanup failures.
++      }
++    },
++  };
++}
++
+ export async function generatePkcePair() {
+   const verifier = bytesToBase64Url(generateRandomBytes(64));
+   const challenge = await sha256Base64Url(verifier);
+@@ -127,8 +156,13 @@ function attachRetryAfter(error, response) {
+   return error;
+ }
+ 
+-async function postTokenRequest(tokenUrl, params) {
++async function postTokenRequest(
++  tokenUrl,
++  params,
++  timeoutMs = DEFAULT_TOKEN_REQUEST_TIMEOUT_MS
++) {
+   let response;
++  const timeout = createTimeoutController(timeoutMs);
+   try {
+     response = await fetch(tokenUrl, {
+       method: "POST",
+@@ -138,9 +172,12 @@ async function postTokenRequest(tokenUrl, params) {
+       body: new URLSearchParams(params).toString(),
+       credentials: "omit",
+       cache: "no-store",
++      signal: timeout.signal,
+     });
+   } catch (error) {
+     throw yandexError("yandex-network", 0, error);
++  } finally {
++    timeout.cancel();
+   }
+   let payload = null;
+   const text = await response.text();
+@@ -182,17 +219,22 @@ export async function exchangeYandexCode({
+   clientId = DEFAULT_YANDEX_CLIENT_ID,
+   verifier,
+   tokenUrl = DEFAULT_YANDEX_TOKEN_URL,
++  timeoutMs = DEFAULT_TOKEN_REQUEST_TIMEOUT_MS,
+ }) {
+   const trimmed = String(code || "").trim();
+   if (!trimmed) {
+     throw yandexError("yandex-code-required");
+   }
+-  const token = await postTokenRequest(tokenUrl, {
+-    grant_type: "authorization_code",
+-    code: trimmed,
+-    client_id: clientId,
+-    code_verifier: verifier,
+-  });
++  const token = await postTokenRequest(
++    tokenUrl,
++    {
++      grant_type: "authorization_code",
++      code: trimmed,
++      client_id: clientId,
++      code_verifier: verifier,
++    },
++    timeoutMs
++  );
+   return {
+     ...token,
+     clientId,
+@@ -210,6 +252,7 @@ export class YandexDiskProvider {
+     onTokenUpdated = null,
+     retryBaseDelayMs = 1000,
+     maxRetries = 4,
++    requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+   }) {
+     if (!token?.accessToken) {
+       throw yandexError("yandex-auth-required");
+@@ -232,6 +275,11 @@ export class YandexDiskProvider {
+     const retries = Number(maxRetries);
+     this.maxRetries =
+       Number.isFinite(retries) && retries >= 0 ? Math.floor(retries) : 4;
++    const requestTimeout = Number(requestTimeoutMs);
++    this.requestTimeoutMs =
++      Number.isFinite(requestTimeout) && requestTimeout > 0
++        ? requestTimeout
++        : DEFAULT_REQUEST_TIMEOUT_MS;
+   }
+ 
+   async #withRetry(operation) {
+@@ -294,11 +342,15 @@ export class YandexDiskProvider {
+       return this._refreshPromise;
+     }
+     this._refreshPromise = (async () => {
+-      const refreshed = await postTokenRequest(this.tokenUrl, {
+-        grant_type: "refresh_token",
+-        refresh_token: refreshToken,
+-        client_id: this.token.clientId || "",
+-      });
++      const refreshed = await postTokenRequest(
++        this.tokenUrl,
++        {
++          grant_type: "refresh_token",
++          refresh_token: refreshToken,
++          client_id: this.token.clientId || "",
++        },
++        this.requestTimeoutMs
++      );
+       this.token = {
+         ...this.token,
+         ...refreshed,
+@@ -323,6 +375,9 @@ export class YandexDiskProvider {
+   async #authorizedFetch(url, options = {}, allowRetry = true) {
+     let accessToken = await this.#getAccessToken();
+     let response;
++    const timeout = options.signal
++      ? null
++      : createTimeoutController(this.requestTimeoutMs);
+     try {
+       response = await this._fetch(url, {
+         ...options,
+@@ -333,9 +388,12 @@ export class YandexDiskProvider {
+         credentials: "omit",
+         cache: "no-store",
+         redirect: "follow",
++        signal: options.signal || timeout.signal,
+       });
+     } catch (error) {
+       throw yandexError("yandex-network", 0, error);
++    } finally {
++      timeout?.cancel();
+     }
+     if (response.status === 401 && allowRetry && this.token.refreshToken) {
+       try {
+@@ -349,15 +407,21 @@ export class YandexDiskProvider {
+   }
+ 
+   async #plainFetch(url, options = {}) {
++    const timeout = options.signal
++      ? null
++      : createTimeoutController(this.requestTimeoutMs);
+     try {
+       return await this._fetch(url, {
+         ...options,
+         credentials: "omit",
+         cache: "no-store",
+         redirect: "follow",
++        signal: options.signal || timeout.signal,
+       });
+     } catch (error) {
+       throw yandexError("yandex-network", 0, error);
++    } finally {
++      timeout?.cancel();
+     }
+   }
+ 
+@@ -435,7 +499,12 @@ export class YandexDiskProvider {
+     }
+     let operationUrl = match[1];
+     try {
+-      operationUrl = new URL(operationUrl, this.apiBase).href;
++      const operation = new URL(operationUrl, this.apiBase);
++      // Never send the OAuth token to a URL outside the configured API origin.
++      if (operation.origin !== new URL(this.apiBase).origin) {
++        return;
++      }
++      operationUrl = operation.href;
+     } catch (error) {
+       return;
+     }
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 66980eb6c478..178625849ed6 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ import {
++  MIN_PASSPHRASE_LENGTH,
+   createVault,
+   decryptJson,
+   deriveGroupsKey,
+@@ -68,11 +69,7 @@ import {
+   isSyncablePrefName,
+ } from "chrome://browser/content/personal/personal-sync-prefs.mjs";
+ import { createAddonsAdapter } from "chrome://browser/content/personal/personal-sync-addons.mjs";
+-import {
+-  YandexDiskProvider,
+-  exchangeYandexCode,
+-} from "chrome://browser/content/personal/personal-sync-yandex.mjs";
+-import { YandexOAuthFlow } from "chrome://browser/content/personal/personal-sync-yandex-auth.mjs";
++import { getSyncProvider } from "chrome://browser/content/personal/personal-sync-providers.mjs";
+ 
+ const { PlacesUtils } = ChromeUtils.importESModule(
+   "resource://gre/modules/PlacesUtils.sys.mjs"
+@@ -244,7 +241,7 @@ export class PersonalSync {
+     this._providerConnected = false;
+     this._lastError = null;
+     this._oauthPending = null;
+-    this._yandexFlow = null;
++    this._authFlow = null;
+     this._pendingNotice = null;
+     this._ownerWindow = window;
+     this._listeners = new Set();
+@@ -286,11 +283,6 @@ export class PersonalSync {
+   }
+ 
+   #startActive() {
+-    this._yandexFlow = new YandexOAuthFlow({
+-      onCode: code => this.#handleYandexFlowCode(code),
+-      onError: error => this.#handleYandexFlowError(error),
+-      onCancel: () => this.#handleYandexFlowCancelled(),
+-    });
+     registerSyncController(this);
+     this._initPromise = this.#initialize();
+     this.ready = this._initPromise;
+@@ -652,9 +644,9 @@ export class PersonalSync {
+     this.active = false;
+     this.#stopWatchingOwnership();
+     this.#clearTimers();
+-    this.#cancelYandexFlow();
+-    this._yandexFlow?.destroy();
+-    this._yandexFlow = null;
++    this.#cancelAuthFlow();
++    this._authFlow?.destroy();
++    this._authFlow = null;
+     this.#detachWindowListeners();
+     this.#detachDataObservers();
+     this._listeners.clear();
+@@ -1055,12 +1047,24 @@ export class PersonalSync {
+     return this.getStatus();
+   }
+ 
++  #getProviderDefinition(prefs = getSyncPrefs()) {
++    return getSyncProvider(prefs);
++  }
++
++  #isIgnoredResetError(code) {
++    try {
++      return this.#getProviderDefinition().isIgnoredResetError(code);
++    } catch (error) {
++      return false;
++    }
++  }
++
+   async #refreshProviderInfo() {
+     let connected = false;
+     try {
+       const prefs = getSyncPrefs();
+-      const token = await this.store.getYandexToken();
+-      connected = Boolean(token?.accessToken && prefs.yandexClientId);
++      const provider = this.#getProviderDefinition(prefs);
++      connected = await provider.isConnected({ prefs, store: this.store });
+     } catch (error) {
+       connected = false;
+     }
+@@ -1069,27 +1073,8 @@ export class PersonalSync {
+ 
+   async #createProvider() {
+     const prefs = getSyncPrefs();
+-    if (!prefs.yandexClientId) {
+-      throw makeError("yandex-client-id-required");
+-    }
+-    const token = await this.store.getYandexToken();
+-    if (!token?.accessToken) {
+-      throw makeError("provider-not-connected");
+-    }
+-    return new YandexDiskProvider({
+-      token,
+-      apiBase: prefs.yandexApiBase,
+-      tokenUrl: prefs.yandexTokenUrl,
+-      retryBaseDelayMs: prefs.yandexRetryBaseDelayMs,
+-      maxRetries: prefs.yandexMaxRetries,
+-      onTokenUpdated: async newToken => {
+-        try {
+-          await this.store.setYandexToken(newToken);
+-        } catch (error) {
+-          console.error("PersonalSync: cannot save refreshed token", error);
+-        }
+-      },
+-    });
++    const provider = this.#getProviderDefinition(prefs);
++    return provider.createInstance({ prefs, store: this.store });
+   }
+ 
+   async testProviderConnection() {
+@@ -1105,26 +1090,27 @@ export class PersonalSync {
+     }
+   }
+ 
+-  #ensureYandexFlow() {
+-    if (!this._yandexFlow) {
+-      this._yandexFlow = new YandexOAuthFlow({
+-        onCode: code => this.#handleYandexFlowCode(code),
+-        onError: error => this.#handleYandexFlowError(error),
+-        onCancel: () => this.#handleYandexFlowCancelled(),
++  #ensureAuthFlow() {
++    if (!this._authFlow) {
++      const provider = this.#getProviderDefinition();
++      this._authFlow = provider.createAuthFlow({
++        onCode: code => this.#handleAuthFlowCode(code),
++        onError: error => this.#handleAuthFlowError(error),
++        onCancel: () => this.#handleAuthFlowCancelled(),
+       });
+     }
+-    return this._yandexFlow;
++    return this._authFlow;
+   }
+ 
+-  #cancelYandexFlow({ notify = false } = {}) {
++  #cancelAuthFlow({ notify = false } = {}) {
+     this._oauthPending = null;
+-    if (this._yandexFlow) {
+-      this._yandexFlow.cancel({ notify });
++    if (this._authFlow) {
++      this._authFlow.cancel({ notify });
+     }
+   }
+ 
+-  #handleYandexFlowCode(code) {
+-    this.completeYandexAuth(code).catch(error => {
++  #handleAuthFlowCode(code) {
++    this.completeProviderAuth(code).catch(error => {
+       const normalized = normalizeError(error, "yandex-token-failed");
+       if (!this._lastError) {
+         this._lastError = {
+@@ -1137,7 +1123,7 @@ export class PersonalSync {
+     });
+   }
+ 
+-  #handleYandexFlowError(error) {
++  #handleAuthFlowError(error) {
+     this._oauthPending = null;
+     const normalized = normalizeError(error, "yandex-oauth-denied");
+     this._lastError = {
+@@ -1148,33 +1134,27 @@ export class PersonalSync {
+     this.#emit();
+   }
+ 
+-  #handleYandexFlowCancelled() {
++  #handleAuthFlowCancelled() {
+     if (this._oauthPending) {
+       this._oauthPending = null;
+       this.#emit();
+     }
+   }
+ 
+-  async beginYandexAuth({ clientId, redirectUri } = {}) {
++  async beginProviderAuth({ clientId, redirectUri } = {}) {
+     const prefs = getSyncPrefs();
+-    const id = String(clientId ?? prefs.yandexClientId ?? "").trim();
+-    if (!id) {
+-      throw makeError("yandex-client-id-required");
+-    }
+-    this.#cancelYandexFlow({ notify: false });
+-    const flow = this.#ensureYandexFlow();
++    const provider = this.#getProviderDefinition(prefs);
++    const start = provider.prepareAuthStart({ prefs, clientId, redirectUri });
++    this.#cancelAuthFlow({ notify: false });
++    const flow = this.#ensureAuthFlow();
+     let started;
+     try {
+-      started = await flow.start({
+-        clientId: id,
+-        authorizeUrl: prefs.yandexAuthorizeUrl,
+-        redirectUri: redirectUri || prefs.yandexRedirectUri,
+-      });
++      started = await flow.start(start);
+     } catch (error) {
+       throw normalizeError(error, "yandex-popup-failed");
+     }
+     this._oauthPending = {
+-      clientId: id,
++      clientId: start.clientId,
+       verifier: started.verifier || flow.pending?.verifier || null,
+       state: started.state,
+       redirectUri: started.redirectUri,
+@@ -1191,25 +1171,29 @@ export class PersonalSync {
+     };
+   }
+ 
++  async beginYandexAuth(options = {}) {
++    return this.beginProviderAuth(options);
++  }
++
+   async openYandexAuthWindow(options = {}) {
+-    return this.beginYandexAuth(options);
++    return this.beginProviderAuth(options);
+   }
+ 
+-  async completeYandexAuth(code) {
++  async completeProviderAuth(code) {
+     const pending = this._oauthPending;
+     if (!pending) {
+       throw makeError("oauth-not-started");
+     }
+-    const flow = this.#ensureYandexFlow();
++    const flow = this.#ensureAuthFlow();
+     const verifier = pending.verifier || flow.pending?.verifier || null;
+     const prefs = getSyncPrefs();
++    const provider = this.#getProviderDefinition(prefs);
+     let token;
+     try {
+-      token = await exchangeYandexCode({
++      token = await provider.exchangeCode({
+         code,
+-        clientId: pending.clientId,
+-        verifier,
+-        tokenUrl: prefs.yandexTokenUrl,
++        pending: { ...pending, verifier },
++        prefs,
+       });
+     } catch (error) {
+       if (pending.mode === "loopback") {
+@@ -1219,7 +1203,7 @@ export class PersonalSync {
+       this.#emit();
+       throw normalizeError(error, "yandex-token-failed");
+     }
+-    await this.store.setYandexToken(token);
++    await provider.saveToken({ store: this.store, token });
+     this._oauthPending = null;
+     this._providerConnected = true;
+     this._lastError = null;
+@@ -1228,22 +1212,36 @@ export class PersonalSync {
+     return true;
+   }
+ 
+-  async cancelYandexAuth() {
++  async completeYandexAuth(code) {
++    return this.completeProviderAuth(code);
++  }
++
++  async cancelProviderAuth() {
+     const hadPending = Boolean(this._oauthPending);
+-    this.#cancelYandexFlow({ notify: false });
++    this.#cancelAuthFlow({ notify: false });
+     if (hadPending) {
+       this.#emit();
+     }
+   }
+ 
+-  async disconnectYandex() {
+-    this.#cancelYandexFlow({ notify: false });
+-    await this.store.clearYandexToken();
++  async cancelYandexAuth() {
++    return this.cancelProviderAuth();
++  }
++
++  async disconnectProvider() {
++    this.#cancelAuthFlow({ notify: false });
++    const prefs = getSyncPrefs();
++    const provider = this.#getProviderDefinition(prefs);
++    await provider.clearCredentials({ store: this.store });
+     this._oauthPending = null;
+     await this.#refreshProviderInfo();
+     this.#emit();
+   }
+ 
++  async disconnectYandex() {
++    return this.disconnectProvider();
++  }
++
+   async checkRemoteVault() {
+     if (!this.active) {
+       return { exists: false };
+@@ -1398,6 +1396,9 @@ export class PersonalSync {
+     if (!passphrase) {
+       throw makeError("passphrase-required");
+     }
++    if (String(passphrase).length < MIN_PASSPHRASE_LENGTH) {
++      throw makeError("passphrase-too-short");
++    }
+     let provider;
+     try {
+       provider = await this.#createProvider();
+@@ -1557,6 +1558,9 @@ export class PersonalSync {
+     if (!newPassphrase) {
+       throw makeError("passphrase-required");
+     }
++    if (String(newPassphrase).length < MIN_PASSPHRASE_LENGTH) {
++      throw makeError("passphrase-too-short");
++    }
+     let provider;
+     try {
+       provider = await this.#createProvider();
+@@ -1746,7 +1750,7 @@ export class PersonalSync {
+       } catch (error) {
+         throw normalizeError(error, "cloud-reset-failed");
+       }
+-      this.#cancelYandexFlow({ notify: false });
++      this.#cancelAuthFlow({ notify: false });
+       this._oauthPending = null;
+       this._lastError = null;
+       await this.#clearLocalSyncState({ removeCloudAttrs: true });
+@@ -1782,15 +1786,12 @@ export class PersonalSync {
+           cloudDeleted = true;
+         } catch (error) {
+           const normalized = normalizeError(error, "cloud-reset-failed");
+-          if (
+-            normalized.code !== "yandex-auth-required" &&
+-            normalized.code !== "yandex-forbidden"
+-          ) {
++          if (!this.#isIgnoredResetError(normalized.code)) {
+             throw normalized;
+           }
+         }
+       }
+-      this.#cancelYandexFlow({ notify: false });
++      this.#cancelAuthFlow({ notify: false });
+       this._oauthPending = null;
+       this._lastError = null;
+       await this.#clearLocalSyncState({
+@@ -1798,9 +1799,11 @@ export class PersonalSync {
+         newDeviceId: true,
+       });
+       try {
+-        await this.store.clearYandexToken();
++        const prefs = getSyncPrefs();
++        const provider = this.#getProviderDefinition(prefs);
++        await provider.clearCredentials({ store: this.store });
+       } catch (error) {
+-        console.error("PersonalSync: cannot clear Yandex token", error);
++        console.error("PersonalSync: cannot clear provider credentials", error);
+       }
+       this._providerConnected = false;
+       await this.#refreshProviderInfo();
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index ec981cd7da4c..529a3e8c1c76 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -39,6 +39,7 @@ browser.jar:
+   content/browser/personal/personal-sync-store.mjs       (content/personal-sync-store.mjs)
+   content/browser/personal/personal-sync-yandex.mjs      (content/personal-sync-yandex.mjs)
+   content/browser/personal/personal-sync-yandex-auth.mjs (content/personal-sync-yandex-auth.mjs)
++  content/browser/personal/personal-sync-providers.mjs   (content/personal-sync-providers.mjs)
+   content/browser/personal/personal-sync-engine.mjs      (content/personal-sync-engine.mjs)
+   content/browser/personal/personal-sync-groups.mjs      (content/personal-sync-groups.mjs)
+   content/browser/personal/personal-sync-containers.mjs  (content/personal-sync-containers.mjs)
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 3cd3281d10a4..fb480d29e9e8 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -515,7 +515,7 @@ personal-sync-recovery-toggle = Recover with recovery code
+ personal-sync-recovery-hint = Use the recovery code shown when the vault was created.
+ personal-sync-recovery-code-label = Recovery code
+ personal-sync-recovery-submit = Recover access
+-personal-sync-create-hint = Cloud files are end-to-end encrypted. Yandex.Disk sees only ciphertext. If you lose both the passphrase and recovery code and have no unlocked device, the data cannot be recovered.
++personal-sync-create-hint = Cloud files are end-to-end encrypted. Yandex.Disk sees only ciphertext. Use a passphrase of at least 8 characters. If you lose both the passphrase and recovery code and have no unlocked device, the data cannot be recovered.
+ personal-sync-create-submit = Create vault
+ personal-sync-success-vault-created = Vault created. Sync started.
+ personal-sync-remember-key = Remember key on this device
+@@ -552,6 +552,7 @@ personal-sync-error-invalid-passphrase = Wrong passphrase.
+ personal-sync-error-invalid-recovery-code = Invalid recovery code.
+ personal-sync-error-passphrase-required = Enter a passphrase.
+ personal-sync-error-passphrase-mismatch = Passphrases do not match.
++personal-sync-error-passphrase-too-short = Passphrase is too short. Use at least 8 characters.
+ personal-sync-error-vault-already-exists = The cloud already has a vault. Unlock it or delete the cloud data first.
+ personal-sync-error-vault-mismatch = The cloud vault is different from this device’s vault.
+ personal-sync-error-provider-not-connected = Connect Yandex.Disk first.

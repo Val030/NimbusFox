@@ -1,0 +1,110 @@
+From 391724e834efd7d9091bb80294b5f7c08555ef73 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 22:40:45 +0300
+Subject: [PATCH 141/158] Close findbar on Escape when focus is in page content
+
+---
+ .../components/DesktopActorRegistry.sys.mjs   | 16 +++++++++++
+ .../actors/PersonalFindBarChild.sys.mjs       | 16 +++++++++++
+ .../actors/PersonalFindBarParent.sys.mjs      | 28 +++++++++++++++++++
+ browser/components/personal/moz.build         |  2 ++
+ 4 files changed, 62 insertions(+)
+ create mode 100644 browser/components/personal/actors/PersonalFindBarChild.sys.mjs
+ create mode 100644 browser/components/personal/actors/PersonalFindBarParent.sys.mjs
+
+diff --git a/browser/components/DesktopActorRegistry.sys.mjs b/browser/components/DesktopActorRegistry.sys.mjs
+index c19e352e84df..b0a65b1e127d 100644
+--- a/browser/components/DesktopActorRegistry.sys.mjs
++++ b/browser/components/DesktopActorRegistry.sys.mjs
+@@ -514,6 +514,22 @@ let JSWINDOWACTORS = {
+     remoteTypes: ["privilegedabout"],
+   },
+ 
++  PersonalFindBar: {
++    parent: {
++      esModuleURI:
++        "moz-src:///browser/components/personal/actors/PersonalFindBarParent.sys.mjs",
++    },
++    child: {
++      esModuleURI:
++        "moz-src:///browser/components/personal/actors/PersonalFindBarChild.sys.mjs",
++      events: {
++        keydown: { capture: true, mozSystemGroup: true },
++      },
++    },
++    allFrames: true,
++    safeForUntrustedWebProcess: true,
++  },
++
+   PersonalMouseGestures: {
+     parent: {
+       esModuleURI:
+diff --git a/browser/components/personal/actors/PersonalFindBarChild.sys.mjs b/browser/components/personal/actors/PersonalFindBarChild.sys.mjs
+new file mode 100644
+index 000000000000..3eff3290a20e
+--- /dev/null
++++ b/browser/components/personal/actors/PersonalFindBarChild.sys.mjs
+@@ -0,0 +1,16 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export class PersonalFindBarChild extends JSWindowActorChild {
++  handleEvent(event) {
++    if (
++      event.type !== "keydown" ||
++      !event.isTrusted ||
++      (event.key !== "Escape" && event.keyCode !== 27)
++    ) {
++      return;
++    }
++    this.sendAsyncMessage("PersonalFindBar:Escape", {});
++  }
++}
+diff --git a/browser/components/personal/actors/PersonalFindBarParent.sys.mjs b/browser/components/personal/actors/PersonalFindBarParent.sys.mjs
+new file mode 100644
+index 000000000000..19ee5c0f3609
+--- /dev/null
++++ b/browser/components/personal/actors/PersonalFindBarParent.sys.mjs
+@@ -0,0 +1,28 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export class PersonalFindBarParent extends JSWindowActorParent {
++  receiveMessage(message) {
++    if (message.name !== "PersonalFindBar:Escape") {
++      return false;
++    }
++    const browser =
++      this.browsingContext?.top?.embedderElement ||
++      this.manager?.browsingContext?.top?.embedderElement;
++    const win =
++      browser?.ownerGlobal ||
++      browser?.ownerDocument?.defaultView ||
++      browser?.documentGlobal ||
++      null;
++    if (!win?.gFindBarInitialized) {
++      return false;
++    }
++    const findBar = win.gFindBar;
++    if (!findBar || findBar.hidden) {
++      return false;
++    }
++    findBar.close();
++    return true;
++  }
++}
+diff --git a/browser/components/personal/moz.build b/browser/components/personal/moz.build
+index 6ffddbe1f330..31bb59b29478 100644
+--- a/browser/components/personal/moz.build
++++ b/browser/components/personal/moz.build
+@@ -8,6 +8,8 @@ with Files("**"):
+ JAR_MANIFESTS += ["jar.mn"]
+ 
+ MOZ_SRC_FILES += [
++    "actors/PersonalFindBarChild.sys.mjs",
++    "actors/PersonalFindBarParent.sys.mjs",
+     "actors/PersonalMouseGesturesChild.sys.mjs",
+     "actors/PersonalMouseGesturesParent.sys.mjs",
+     "actors/PersonalQrChild.sys.mjs",

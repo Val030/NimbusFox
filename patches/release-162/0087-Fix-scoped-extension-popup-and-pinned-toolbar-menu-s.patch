@@ -1,0 +1,107 @@
+From ba5eae4f703aa098c0ece9ef4c460e1d7d1d4e76 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 23 Dec 2026 00:29:44 +0300
+Subject: [PATCH 087/158] Fix scoped extension popup and pinned toolbar menu
+ state
+
+---
+ browser/base/content/browser-addons.js        |  9 +++----
+ .../customizableui/ToolbarContextMenu.sys.mjs | 24 ++++++++++++-------
+ .../extensions/parent/ext-browser.js          | 13 ++++++++++
+ 3 files changed, 33 insertions(+), 13 deletions(-)
+
+diff --git a/browser/base/content/browser-addons.js b/browser/base/content/browser-addons.js
+index d380089ca59a..da3a980b21bb 100644
+--- a/browser/base/content/browser-addons.js
++++ b/browser/base/content/browser-addons.js
+@@ -2884,12 +2884,13 @@ var gUnifiedExtensions = {
+     });
+ 
+     if (forBrowserAction) {
+-      let area = CustomizableUI.getPlacementOfWidget(widgetId).area;
+-      let inToolbar = area != CustomizableUI.AREA_ADDONS;
++      const placement = CustomizableUI.getPlacementOfWidget(widgetId);
++      let inToolbar =
++        !!placement && placement.area != CustomizableUI.AREA_ADDONS;
+       pinButton.toggleAttribute("checked", inToolbar);
+ 
+-      const placement = CustomizableUI.getPlacementOfWidget(widgetId);
+-      const notInPanel = placement?.area !== CustomizableUI.AREA_ADDONS;
++      const notInPanel =
++        !placement || placement.area !== CustomizableUI.AREA_ADDONS;
+       // We rely on the DOM nodes because CUI widgets will always exist but
+       // not necessarily with DOM nodes created depending on the window. For
+       // example, in PB mode, not all extensions will be listed in the panel
+diff --git a/browser/components/customizableui/ToolbarContextMenu.sys.mjs b/browser/components/customizableui/ToolbarContextMenu.sys.mjs
+index c5362379630a..1cbf7df537a0 100644
+--- a/browser/components/customizableui/ToolbarContextMenu.sys.mjs
++++ b/browser/components/customizableui/ToolbarContextMenu.sys.mjs
+@@ -485,6 +485,21 @@ export var ToolbarContextMenu = {
+     let pinToToolbar = popup.querySelector(".customize-context-pinToToolbar");
+     let separator = reportExtension.nextElementSibling;
+     let id = this._getExtensionId(popup);
++
++    // Compute the pin state synchronously while the popup is being shown, so
++    // the checkmark is painted on the first open (awaiting AddonManager below
++    // can otherwise update the menu after it has already been displayed).
++    if (pinToToolbar) {
++      let widgetId = id ? this._getWidgetId(popup) : "";
++      let placement = widgetId
++        ? lazy.CustomizableUI.getPlacementOfWidget(widgetId)
++        : null;
++      pinToToolbar.toggleAttribute(
++        "checked",
++        !!placement && placement.area != lazy.CustomizableUI.AREA_ADDONS
++      );
++    }
++
+     let addon = id && (await lazy.AddonManager.getAddonByID(id));
+ 
+     for (let element of [removeExtension, manageExtension, separator]) {
+@@ -501,15 +516,6 @@ export var ToolbarContextMenu = {
+       popup.querySelector(".customize-context-moveToPanel").hidden = true;
+       popup.querySelector(".customize-context-removeFromToolbar").hidden = true;
+ 
+-      if (pinToToolbar) {
+-        let widgetId = this._getWidgetId(popup);
+-        if (widgetId) {
+-          let area = lazy.CustomizableUI.getPlacementOfWidget(widgetId).area;
+-          let inToolbar = area != lazy.CustomizableUI.AREA_ADDONS;
+-          pinToToolbar.toggleAttribute("checked", inToolbar);
+-        }
+-      }
+-
+       removeExtension.disabled = !(
+         addon.permissions & lazy.AddonManager.PERM_CAN_UNINSTALL
+       );
+diff --git a/browser/components/extensions/parent/ext-browser.js b/browser/components/extensions/parent/ext-browser.js
+index 80df9de4aae6..3a2a9a1137cf 100644
+--- a/browser/components/extensions/parent/ext-browser.js
++++ b/browser/components/extensions/parent/ext-browser.js
+@@ -1291,13 +1291,26 @@ class TabManager extends TabManagerBase {
+   }
+ 
+   addActiveTabPermission(nativeTab = tabTracker.activeTab) {
++    if (!nativeTab || !this.canAccessTab(nativeTab)) {
++      return;
++    }
+     return super.addActiveTabPermission(nativeTab);
+   }
+ 
+   revokeActiveTabPermission(nativeTab = tabTracker.activeTab) {
++    if (!nativeTab || !this.canAccessTab(nativeTab)) {
++      return;
++    }
+     return super.revokeActiveTabPermission(nativeTab);
+   }
+ 
++  activateScripts(nativeTab) {
++    if (!nativeTab || !this.canAccessTab(nativeTab)) {
++      return;
++    }
++    return super.activateScripts(nativeTab);
++  }
++
+   canAccessTab(nativeTab) {
+     // Check private browsing access at browser window level.
+     if (!this.extension.canAccessWindow(nativeTab.documentGlobal)) {

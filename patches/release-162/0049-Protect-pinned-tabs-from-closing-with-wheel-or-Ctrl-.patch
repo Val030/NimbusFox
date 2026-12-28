@@ -1,0 +1,186 @@
+From d9ae42d3be23bbc1ecd07c0bfc76934a7ea8f3de Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 01:44:21 +0300
+Subject: [PATCH 049/158] Protect pinned tabs from closing with wheel or Ctrl+W
+
+Block mouse-wheel (middle-click) and Ctrl+W closing for native pinned tabs and personal-group pinned tabs when browser.personal.tabs.protectPinned is enabled (default on). Unpinning still works and context-menu/programmatic closing is unchanged. Add a NimbusFox toggle in Tab behavior and localized strings.
+---
+ browser/app/profile/firefox.js                  |  2 ++
+ browser/base/content/browser-commands.js        | 10 +++++++++-
+ .../personal/content/personal-groups-ui.mjs     |  6 ++++++
+ .../preferences/config/nimbus-fox.mjs           | 11 +++++++++++
+ .../components/tabbrowser/Tabbrowser.sys.mjs    | 17 ++++++++++++++---
+ browser/components/tabbrowser/content/tabs.mjs  |  7 +++++++
+ browser/locales/en-US/browser/personal.ftl      |  3 +++
+ 7 files changed, 52 insertions(+), 4 deletions(-)
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index a5e9f3267a3a..7838dc8d30c0 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1224,6 +1224,8 @@ pref("browser.personal.groups.railWidth", 0);
+ pref("browser.personal.ui.fontSize", 14);
+ // Tab appearance: "nova", "classic" (default) or "square".
+ pref("browser.personal.tabs.style", "classic");
++// Protect pinned tabs (native and personal-group pinned) from wheel/Ctrl+W.
++pref("browser.personal.tabs.protectPinned", true);
+ 
+ // Personal browser: Stage 4 end-to-end encrypted sync (groups, tabs, pinned).
+ pref("browser.personal.sync.enabled", false);
+diff --git a/browser/base/content/browser-commands.js b/browser/base/content/browser-commands.js
+index ea5aebcd3de9..f006496de17f 100644
+--- a/browser/base/content/browser-commands.js
++++ b/browser/base/content/browser-commands.js
+@@ -364,7 +364,8 @@ var BrowserCommands = {
+     // pinned tabs excluded if closed using keyboard
+     if (gBrowser.multiSelectedTabsCount) {
+       let excludePinnedTabs =
+-        event && (event.ctrlKey || event.metaKey || event.altKey);
++        Services.prefs.getBoolPref("browser.personal.tabs.protectPinned", false) ||
++        (event && (event.ctrlKey || event.metaKey || event.altKey));
+       gBrowser.removeMultiSelectedTabs({
+         metricsContext: gBrowser.TabMetrics.userTriggeredContext(
+           gBrowser.TabMetrics.METRIC_SOURCE.KEYBOARD
+@@ -374,6 +375,13 @@ var BrowserCommands = {
+       return;
+     }
+ 
++    if (
++      Services.prefs.getBoolPref("browser.personal.tabs.protectPinned", false) &&
++      gBrowser.isPinnedTab(gBrowser.selectedTab)
++    ) {
++      return;
++    }
++
+     // Keyboard shortcuts that would close a tab that is pinned select the first
+     // visible unpinned tab instead.
+     if (
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 8eb20f59e09f..d3ae90af797d 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -1330,6 +1330,12 @@ export class PersonalGroupsUI {
+     if (!tab?.isConnected || tab.closing || !tab.group?.isConnected) {
+       return;
+     }
++    if (
++      Services.prefs.getBoolPref("browser.personal.tabs.protectPinned", false) &&
++      gBrowser.isPinnedTab(tab)
++    ) {
++      return;
++    }
+     this.#cancelPinnedDrag();
+     gBrowser.removeTab(tab, {
+       animate: true,
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 0ff9218a01e6..b0f9357ea37b 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -20,6 +20,7 @@ const TAB_MIN_WIDTH_MAX = 225;
+ 
+ Preferences.addAll([
+   { id: "browser.personal.tabs.style", type: "string" },
++  { id: "browser.personal.tabs.protectPinned", type: "bool" },
+   { id: TAB_MIN_WIDTH_PREF, type: "int" },
+   { id: "browser.tabs.insertAfterCurrent", type: "bool" },
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+@@ -47,6 +48,11 @@ Preferences.addSetting({
+   pref: "browser.tabs.selectMRUOnClose",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabProtectPinned",
++  pref: "browser.personal.tabs.protectPinned",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabMinWidth",
+   pref: TAB_MIN_WIDTH_PREF,
+@@ -198,6 +204,11 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-tabs-select-last-active",
+         control: "moz-toggle",
+       },
++      {
++        id: "nimbusFoxTabProtectPinned",
++        l10nId: "personal-nimbusfox-tabs-protect-pinned",
++        control: "moz-toggle",
++      },
+     ],
+   },
+   nimbusFoxTopBar: {
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index f80156103f78..663d60a3fd1e 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -5768,6 +5768,15 @@ export class Tabbrowser {
+     return Boolean(tab?.hasAttribute?.("personal-pinned"));
+   }
+ 
++  /**
++   * Whether the tab is pinned in either the native way or in a personal group.
++   *
++   * @param {MozTabbrowserTab} tab
++   */
++  isPinnedTab(tab) {
++    return Boolean(tab?.pinned || this.#isPersonalPinnedTab(tab));
++  }
++
+   /**
+    * Returns the tabs that belong to the same personal group as `aTab`.
+    * Native operations otherwise use all tabs in the window and would affect
+@@ -6151,12 +6160,14 @@ export class Tabbrowser {
+     }
+ 
+     if (excludePinnedTabs) {
+-      selectedTabs = this.selectedTabs.filter(tab => !tab.pinned);
++      selectedTabs = this.selectedTabs.filter(tab => !this.isPinnedTab(tab));
+       this.removeTabs(selectedTabs, { metricsContext });
+       this.clearMultiSelectedTabs();
+-      if (this.selectedTab.pinned) {
++      if (this.isPinnedTab(this.selectedTab)) {
+         // Select first unpinned tab if the selected tab is pinned.
+-        let firstVisibleUnpinnedTab = this.visibleTabs.find(tab => !tab.pinned);
++        let firstVisibleUnpinnedTab = this.visibleTabs.find(
++          tab => !this.isPinnedTab(tab)
++        );
+         if (firstVisibleUnpinnedTab) {
+           this.selectedTab = firstVisibleUnpinnedTab;
+         }
+diff --git a/browser/components/tabbrowser/content/tabs.mjs b/browser/components/tabbrowser/content/tabs.mjs
+index 694ce5547f7f..3d4965385b9c 100644
+--- a/browser/components/tabbrowser/content/tabs.mjs
++++ b/browser/components/tabbrowser/content/tabs.mjs
+@@ -614,12 +614,19 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+     } else if (event.eventPhase == Event.BUBBLING_PHASE && event.button == 1) {
+       let tab = event.target?.closest("tab");
+       if (tab) {
++        const protectPinned = Services.prefs.getBoolPref(
++          "browser.personal.tabs.protectPinned",
++          false
++        );
+         if (tab.multiselected) {
+           gBrowser.removeMultiSelectedTabs({
+             metricsContext: gBrowser.TabMetrics.userTriggeredContext(
+               gBrowser.TabMetrics.METRIC_SOURCE.MIDDLE_CLICK
+             ),
++            excludePinnedTabs: protectPinned,
+           });
++        } else if (protectPinned && gBrowser.isPinnedTab(tab)) {
++          return;
+         } else {
+           gBrowser.removeTab(tab, {
+             animate: true,
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 4525fd2f31b7..35154b840e8f 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -132,6 +132,9 @@ personal-nimbusfox-tabs-bookmarks-next-to-active =
+ personal-nimbusfox-tabs-select-last-active =
+     .label = Switch to the last active tab on close
+     .description = Return to the tab you were on before the closed one instead of the adjacent tab.
++personal-nimbusfox-tabs-protect-pinned =
++    .label = Protect pinned tabs from closing
++    .description = Do not close pinned tabs (regular and in groups) with the mouse wheel or Ctrl+W. Unpin them to close.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips.

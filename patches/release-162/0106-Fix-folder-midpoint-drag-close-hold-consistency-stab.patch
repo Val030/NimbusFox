@@ -1,0 +1,645 @@
+From 088ee5a1c91a571e99b7fc5e87cbbdb9ef8a7f1c Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 17:24:14 +0300
+Subject: [PATCH 106/158] Fix folder midpoint drag, close hold consistency,
+ stable expand widths and collapse selection
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 203 +++++-------------
+ .../personal/content/personal-tab-groups.mjs  | 193 +++++++++++------
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |  26 +++
+ 3 files changed, 198 insertions(+), 224 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index f8a3b898f55c..59fc193a6057 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -3016,68 +3016,6 @@ export class PersonalGroupsUI {
+     return false;
+   }
+ 
+-  #captureStackMemberWidths(group, stackId, vertical) {
+-    const widths = new Map();
+-    for (const tab of group?.tabs || []) {
+-      if (
+-        tab.parentNode !== group ||
+-        getTabStackId(tab) !== stackId ||
+-        tab.hasAttribute(ATTR_STACK_HIDDEN) ||
+-        tab.hidden ||
+-        tab.closing
+-      ) {
+-        continue;
+-      }
+-      const rect = tab.getBoundingClientRect();
+-      const size = vertical ? rect.height : rect.width;
+-      if (size > 0.5) {
+-        widths.set(tab, size);
+-      }
+-    }
+-    return widths;
+-  }
+-
+-  #captureExpandedStackMemberWidths(group, stackId, vertical) {
+-    const widths = new Map();
+-    const memberTabs = [...(group?.tabs || [])].filter(
+-      tab =>
+-        tab.parentNode === group &&
+-        getTabStackId(tab) === stackId &&
+-        !tab.closing &&
+-        !tab.hidden &&
+-        !tab.pinned &&
+-        !tab.hasAttribute("personal-pinned")
+-    );
+-    if (!memberTabs.length) {
+-      return widths;
+-    }
+-    const unhidden = [];
+-    const scrollbox = gBrowser.tabContainer.arrowScrollbox?.scrollbox;
+-    const savedScrollLeft = scrollbox?.scrollLeft ?? 0;
+-    const savedScrollTop = scrollbox?.scrollTop ?? 0;
+-    for (const tab of memberTabs) {
+-      if (tab.hasAttribute(ATTR_STACK_HIDDEN)) {
+-        unhidden.push(tab);
+-        tab.removeAttribute(ATTR_STACK_HIDDEN);
+-      }
+-    }
+-    for (const tab of memberTabs) {
+-      const rect = tab.getBoundingClientRect();
+-      const size = vertical ? rect.height : rect.width;
+-      if (size > 0.5) {
+-        widths.set(tab, size);
+-      }
+-    }
+-    for (const tab of unhidden) {
+-      tab.setAttribute(ATTR_STACK_HIDDEN, "true");
+-    }
+-    if (scrollbox) {
+-      scrollbox.scrollLeft = savedScrollLeft;
+-      scrollbox.scrollTop = savedScrollTop;
+-    }
+-    return widths;
+-  }
+-
+   #freezeItemForElement(element, freeze = this._stackWidthFreeze) {
+     if (!element || !freeze?.items?.length) {
+       return null;
+@@ -3204,34 +3142,31 @@ export class PersonalGroupsUI {
+     return items;
+   }
+ 
+-  #getVisibleUnpinnedTabs(group) {
+-    const tabs = [];
+-    for (const child of group?.children || []) {
+-      if (child.localName !== "tab") {
+-        continue;
+-      }
++  #getHeldTabSize(freeze) {
++    const sizes = [];
++    for (const item of freeze?.items || []) {
++      const element = item.element;
+       if (
+-        child.closing ||
+-        child.hidden ||
+-        child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
+-        child.pinned ||
+-        child.hasAttribute("personal-pinned")
++        element?.localName === "tab" &&
++        element.isConnected &&
++        !element.closing &&
++        Number.isFinite(item.size) &&
++        item.size > 0.5
+       ) {
+-        continue;
++        sizes.push(item.size);
+       }
+-      tabs.push(child);
+     }
+-    return tabs;
++    if (!sizes.length) {
++      return null;
++    }
++    sizes.sort((a, b) => a - b);
++    return sizes[Math.floor(sizes.length / 2)];
+   }
+ 
+-  #isRightmostVisibleTab(group, closingTab) {
+-    let seen = false;
++  #getVisibleUnpinnedTabs(group) {
++    const tabs = [];
+     for (const child of group?.children || []) {
+-      if (child === closingTab) {
+-        seen = true;
+-        continue;
+-      }
+-      if (!seen || child.localName !== "tab") {
++      if (child.localName !== "tab") {
+         continue;
+       }
+       if (
+@@ -3243,9 +3178,9 @@ export class PersonalGroupsUI {
+       ) {
+         continue;
+       }
+-      return false;
++      tabs.push(child);
+     }
+-    return seen;
++    return tabs;
+   }
+ 
+   #hasExpandableTabs(group, vertical) {
+@@ -3305,7 +3240,6 @@ export class PersonalGroupsUI {
+       mode: "all",
+       expanding: false,
+       items: [],
+-      memberWidths: null,
+       releaseRequested: false,
+       releaseNoAnimate: false,
+       windowWidth: window.outerWidth,
+@@ -3474,6 +3408,7 @@ export class PersonalGroupsUI {
+     }
+     this.#attachFreezeScrollGuard();
+     this.#finishTabSettleAnimations();
++    this.#finishAllStackAnimations();
+     const vertical = this.#isVerticalMode();
+     const expanding = Boolean(stack.collapsed);
+     let freeze = this._stackWidthFreeze;
+@@ -3518,11 +3453,6 @@ export class PersonalGroupsUI {
+         }
+         freeze.mode = "all";
+       }
+-      freeze.memberWidths = this.#captureStackMemberWidths(
+-        group,
+-        stack.id,
+-        vertical
+-      );
+       this.#startStackWidthFreezeHold();
+       return;
+     }
+@@ -3547,7 +3477,6 @@ export class PersonalGroupsUI {
+       mode,
+       expanding: false,
+       items: [],
+-      memberWidths: null,
+       releaseRequested: false,
+       releaseNoAnimate: false,
+       windowWidth: window.outerWidth,
+@@ -3559,8 +3488,6 @@ export class PersonalGroupsUI {
+       this.#freezeWidthItem(next, item);
+       next.items.push(item);
+     }
+-    next.memberWidths =
+-      this.#captureStackMemberWidths(group, stack.id, vertical) || new Map();
+     this._stackWidthFreeze = next;
+     this.#startStackWidthFreezeHold();
+   }
+@@ -3826,25 +3753,6 @@ export class PersonalGroupsUI {
+       }
+     }
+     const freeze = this._stackWidthFreeze;
+-    if (
+-      record.direction === "expand" &&
+-      freeze &&
+-      key === `${freeze.group.id}:${freeze.stackId}`
+-    ) {
+-      const widths = new Map();
+-      for (const item of record.items) {
+-        if (
+-          item.tab?.isConnected &&
+-          Number.isFinite(item.size) &&
+-          item.size > 0.5
+-        ) {
+-          widths.set(item.tab, item.size);
+-        }
+-      }
+-      if (widths.size) {
+-        freeze.memberWidths = widths;
+-      }
+-    }
+     gBrowser.tabContainer._invalidateCachedTabs?.();
+     this.#restoreFrozenScroll(freeze);
+     this.#maybeReleaseDeferredStackWidthFreeze();
+@@ -3862,7 +3770,11 @@ export class PersonalGroupsUI {
+       return;
+     }
+     queueMicrotask(() => {
+-      if (this._stackWidthFreeze === pending && !this._stackAnimations?.size) {
++      if (
++        this._stackWidthFreeze === pending &&
++        pending.releaseRequested &&
++        !this._stackAnimations?.size
++      ) {
+         this.#releaseStackWidthFreeze({
+           animate: !pending.releaseNoAnimate,
+         });
+@@ -3905,6 +3817,7 @@ export class PersonalGroupsUI {
+     }
+     this.#attachFreezeScrollGuard();
+     this.#finishTabSettleAnimations();
++    this.#finishAllStackAnimations();
+     const vertical = this.#isVerticalMode();
+     const hiddenTab =
+       tab?.hidden || tab?.hasAttribute?.(ATTR_STACK_HIDDEN);
+@@ -3930,13 +3843,10 @@ export class PersonalGroupsUI {
+     }
+     const remainingCount = this.#getVisibleUnpinnedTabs(group).length;
+     const inZone = this.#isPointerInHoldZone();
+-    const endTab = this.#isRightmostVisibleTab(group, tab);
+-    const overflowing = Boolean(gBrowser.tabContainer.overflowing);
+     const expandable = existingForGroup
+       ? true
+       : this.#hasExpandableTabs(group, vertical);
+-    const exitAfterRemoval =
+-      remainingCount <= 1 || (endTab && !overflowing) || !expandable;
++    const exitAfterRemoval = remainingCount <= 1 || !expandable;
+     if (!inZone || remainingCount === 0) {
+       if (existingForGroup) {
+         this.#scheduleHoldReleaseAfterTabClose(existingForGroup, {
+@@ -4276,9 +4186,11 @@ export class PersonalGroupsUI {
+     this.#finishStackAnimation(key, { applyHidden: false });
+     const vertical = this.#isVerticalMode();
+     const freeze = this._stackWidthFreeze;
+-    const storedWidths =
+-      freeze && key === `${freeze.group.id}:${freeze.stackId}`
+-        ? freeze.memberWidths
++    const heldSize =
++      direction === "expand" &&
++      freeze &&
++      key === `${freeze.group.id}:${freeze.stackId}`
++        ? this.#getHeldTabSize(freeze)
+         : null;
+     const measured = [];
+     for (const tab of tabs) {
+@@ -4291,11 +4203,9 @@ export class PersonalGroupsUI {
+         continue;
+       }
+       const rect = tab.getBoundingClientRect();
+-      let size = vertical ? rect.height : rect.width;
+-      const stored = storedWidths?.get?.(tab);
+-      if (direction === "expand" && Number.isFinite(stored) && stored > 0.5) {
+-        size = stored;
+-      }
++      const measuredSize = vertical ? rect.height : rect.width;
++      const size =
++        heldSize && heldSize > 0.5 ? heldSize : measuredSize;
+       if (size > 0.5) {
+         measured.push({ tab, size });
+       }
+@@ -4651,6 +4561,14 @@ export class PersonalGroupsUI {
+     if (hiddenChanged) {
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+     }
++    if (animationsToStart.length) {
++      const startingKeys = new Set(animationsToStart.map(item => item.key));
++      for (const key of [...(this._stackAnimations?.keys() || [])]) {
++        if (!startingKeys.has(key)) {
++          this.#finishStackAnimation(key);
++        }
++      }
++    }
+     for (const item of animationsToStart) {
+       this.#startStackAnimation(item);
+     }
+@@ -5099,18 +5017,6 @@ export class PersonalGroupsUI {
+     event.preventDefault();
+   }
+ 
+-  #stackDragOverlapThreshold() {
+-    let percent = 50;
+-    try {
+-      percent = Services.prefs.getIntPref(
+-        "browser.tabs.dragDrop.moveOverThresholdPercent"
+-      );
+-    } catch (error) {
+-      percent = 50;
+-    }
+-    return Math.min(1, Math.max(0, percent / 100));
+-  }
+-
+   #updateStackDragPosition(
+     press,
+     clientX,
+@@ -5168,7 +5074,6 @@ export class PersonalGroupsUI {
+       Math.min(layout.blocks.length, press.target ?? layout.fromIndex)
+     );
+     if (deltaPointer !== 0 || finalize) {
+-      const threshold = this.#stackDragOverlapThreshold();
+       const outerSize = layout.dragged.outerSize;
+       const blockRange = (index, atTarget) => {
+         const block = layout.blocks[index];
+@@ -5197,24 +5102,16 @@ export class PersonalGroupsUI {
+         return [a + shift, b + shift];
+       };
+       const blockPassed = (index, atTarget, forward) => {
+-        const block = layout.blocks[index];
+         const [bStart, bEnd] = blockRange(index, atTarget);
+         const blockSize = bEnd - bStart;
+-        if (block.kind === "tab" || block.kind === "split") {
+-          // Tabs switch when the dragged edge reaches the middle of the target
+-          // tab (50% overlap for equal widths, never before its midpoint for
+-          // wide tabs).
+-          const center = bStart + blockSize / 2;
+-          return forward ? dragEnd >= center : dragStart <= center;
+-        }
+-        // Expanded/collapsed folder blocks keep native greatestOverlap on the
+-        // smaller of header/block, since the block itself can be much wider.
+-        const overlap =
+-          Math.min(dragEnd, bEnd) - Math.max(dragStart, bStart);
+-        if (overlap <= 0) {
++        if (blockSize <= 0.5) {
+           return false;
+         }
+-        return overlap > Math.min(size, blockSize) * threshold;
++        // Tabs, split views and folders (collapsed or expanded) switch when
++        // the dragged block's leading edge reaches the midpoint of the whole
++        // target block.
++        const center = bStart + blockSize / 2;
++        return forward ? dragEnd >= center : dragStart <= center;
+       };
+       let direction = 0;
+       if (deltaPointer !== 0) {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index d6d11087f852..042b8e8aec44 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -899,55 +899,65 @@ class PersonalTabGroupsManager {
+     return this.#expandStackForTab(gBrowser.selectedTab);
+   }
+ 
+-  #nextVisibleTabAfterStack(group, stackId, members) {
++  #visibleTabOutsideStack(group, stackId, members, direction) {
+     const groupTabs = [...group.tabs];
+     const memberSet = new Set(members);
+-    let lastIndex = -1;
++    const memberIndexes = [];
+     for (let index = 0; index < groupTabs.length; index++) {
+       if (memberSet.has(groupTabs[index])) {
+-        lastIndex = index;
++        memberIndexes.push(index);
+       }
+     }
+-    if (lastIndex === -1) {
++    if (!memberIndexes.length) {
+       return null;
+     }
+-    const stacks = new Map(readGroupStacks(group).map(item => [item.id, item]));
+-    let index = lastIndex + 1;
+-    while (index < groupTabs.length) {
++    const boundary =
++      direction > 0
++        ? Math.max(...memberIndexes)
++        : Math.min(...memberIndexes);
++    const stacks = new Map(
++      readGroupStacks(group).map(item => [item.id, item])
++    );
++    const isCandidate = tab =>
++      tab?.isConnected &&
++      !tab.closing &&
++      !tab.hidden &&
++      !tab.hasAttribute(ATTR_STACK_HIDDEN) &&
++      !tab.pinned &&
++      !tab.hasAttribute(PERSONAL_PINNED);
++    let index = boundary + direction;
++    while (index >= 0 && index < groupTabs.length) {
+       const tab = groupTabs[index];
+       const tabStackId = getTabStackId(tab);
+-      const other = tabStackId ? stacks.get(tabStackId) : null;
+-      if (tabStackId && other && tabStackId !== stackId) {
+-        const otherMembers = getTabsForStack(group, tabStackId).filter(member =>
+-          groupTabs.includes(member)
+-        );
+-        if (!other.collapsed) {
+-          const candidate =
+-            otherMembers.find(
+-              member =>
+-                member?.isConnected && !member.closing && !member.hidden
+-            ) || null;
+-          if (candidate) {
+-            return candidate;
++      if (tabStackId && tabStackId !== stackId) {
++        const other = stacks.get(tabStackId);
++        if (other) {
++          const otherMembers = getTabsForStack(group, tabStackId).filter(
++            member => groupTabs.includes(member)
++          );
++          if (!other.collapsed) {
++            const ordered =
++              direction > 0 ? otherMembers : [...otherMembers].reverse();
++            const candidate = ordered.find(isCandidate) || null;
++            if (candidate) {
++              return candidate;
++            }
++          }
++          const indexes = otherMembers
++            .map(member => groupTabs.indexOf(member))
++            .filter(item => item >= 0);
++          if (indexes.length) {
++            const edge =
++              direction > 0 ? Math.max(...indexes) : Math.min(...indexes);
++            index = edge + direction;
++            continue;
+           }
+         }
+-        const lastOtherIndex = Math.max(
+-          index,
+-          ...otherMembers.map(member => groupTabs.indexOf(member))
+-        );
+-        index = lastOtherIndex + 1;
+-        continue;
+       }
+-      if (
+-        tab?.isConnected &&
+-        !tab.closing &&
+-        !tab.hidden &&
+-        !tab.pinned &&
+-        !tab.hasAttribute(PERSONAL_PINNED)
+-      ) {
++      if (isCandidate(tab)) {
+         return tab;
+       }
+-      index++;
++      index += direction;
+     }
+     return null;
+   }
+@@ -971,31 +981,39 @@ class PersonalTabGroupsManager {
+         if (group !== this.activeGroup) {
+           return false;
+         }
+-        const target = this.#nextVisibleTabAfterStack(
+-          group,
+-          stack.id,
+-          members
+-        );
+-        if (target) {
+-          gBrowser.selectedTab = target;
+-        } else {
+-          const fresh = this.#createTabInGroup(group);
+-          if (fresh?.isConnected) {
+-            if (getTabStackId(fresh)) {
+-              setTabStackId(fresh, "");
+-            }
+-            try {
+-              if (fresh.parentNode === group) {
+-                group.appendChild(fresh);
+-                gBrowser.tabContainer._invalidateCachedTabs?.();
+-              }
+-            } catch (error) {
+-              // Keep native placement if the fallback cannot be moved.
++        let target =
++          this.#visibleTabOutsideStack(group, stack.id, members, 1) ||
++          this.#visibleTabOutsideStack(group, stack.id, members, -1);
++        if (!target) {
++          const memberSet = new Set(members);
++          target =
++            [...group.tabs].find(
++              tab =>
++                !memberSet.has(tab) &&
++                tab?.isConnected &&
++                !tab.closing &&
++                !tab.hidden &&
++                !tab.pinned &&
++                !tab.hasAttribute(PERSONAL_PINNED)
++            ) || null;
++          if (!target) {
++            // Collapsing would leave no visible selected tab; keep the folder
++            // open instead of spawning an extra tab.
++            this.ui?.flushLayoutForTabChange?.();
++            return false;
++          }
++          if (target.hasAttribute(ATTR_STACK_HIDDEN)) {
++            const targetStackId = getTabStackId(target);
++            if (targetStackId && targetStackId !== stack.id) {
++              this.updateStack(group, targetStackId, { collapsed: false });
++              this.ui?.render();
+             }
+-            gBrowser.selectedTab = fresh;
+-            this.lastTabByGroup.set(group.id, fresh);
+           }
+         }
++        if (gBrowser.selectedTab !== target) {
++          gBrowser.selectedTab = target;
++        }
++        this.lastTabByGroup.set(group.id, target);
+       }
+     }
+     this.updateStack(group, stack.id, { collapsed: next });
+@@ -3187,33 +3205,66 @@ class PersonalTabGroupsManager {
+       }
+       const closing = this._closingActiveGroup;
+       this._closingActiveGroup = null;
+-      const active = this.activeGroup;
++      let active = this.activeGroup;
++      if (closing?.isConnected && closing !== active) {
++        // Native close selection can fall back to a tab in another collapsed
++        // personal group; keep the group whose tab was closed active.
++        this.activeGroup = closing;
++        this.#updateGroupPresentation();
++        active = closing;
++      }
+       if (!active?.isConnected) {
+         return;
+       }
+-      if (!active.tabs.length) {
++      const usableTabs = [...active.tabs].filter(
++        tab => tab?.isConnected && !tab.closing && !tab.hidden
++      );
++      if (!usableTabs.length) {
+         // Closing all tabs of the active group keeps the group active and
+         // replaces the tabs with a fresh one in the same group.
+         this.#keepGroupActiveWithTab(active);
+         return;
+       }
+-      if (closing !== active) {
++      if (closing && closing !== active) {
+         return;
+       }
+       const selected = gBrowser.selectedTab;
+-      if (selected?.group !== active) {
+-        const remembered = this.lastTabByGroup.get(active.id);
+-        const target =
+-          remembered?.isConnected && remembered.group === active
+-            ? remembered
+-            : active.tabs[0];
+-        if (target) {
+-          if (selected !== target) {
+-            gBrowser.selectedTab = target;
+-          }
+-          this.lastTabByGroup.set(active.id, target);
+-        }
++      const selectedValid =
++        selected?.isConnected &&
++        !selected.closing &&
++        selected.group === active &&
++        selected.visible;
++      if (selectedValid) {
++        this.lastTabByGroup.set(active.id, selected);
++        return;
++      }
++      const remembered = this.lastTabByGroup.get(active.id);
++      const rememberedValid =
++        remembered?.isConnected &&
++        !remembered.closing &&
++        remembered.group === active &&
++        !remembered.hidden;
++      const visibleTabs = usableTabs.filter(
++        tab => !tab.hasAttribute(ATTR_STACK_HIDDEN)
++      );
++      const target =
++        rememberedValid && !remembered.hasAttribute(ATTR_STACK_HIDDEN)
++          ? remembered
++          : visibleTabs[0] ||
++            (rememberedValid ? remembered : usableTabs[0]) ||
++            null;
++      if (!target) {
++        return;
+       }
++      if (target.hasAttribute(ATTR_STACK_HIDDEN)) {
++        this.#expandStackForTab(target);
++        this.ui?.render();
++      }
++      if (gBrowser.selectedTab !== target) {
++        gBrowser.selectedTab = target;
++      }
++      this.lastTabByGroup.set(active.id, target);
++      this.ui?.scheduleUpdate();
+     });
+   }
+ 
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index d1ac5a7451e6..4d10939f71fc 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -7554,6 +7554,32 @@ export class Tabbrowser {
+       return tab;
+     }
+ 
++    // Personal tab groups hide folder members with personal-stack-hidden,
++    // which makes them invisible to visibleTabs. When the selected tab is
++    // closed and only such hidden members remain in its group, select one of
++    // them so selection never falls back to another group or a closing tab.
++    const personalHiddenTabs = this.tabs.filter(
++      tab =>
++        tab !== aTab &&
++        tab.isOpen &&
++        tab.group === aTab.group &&
++        tab.hasAttribute("personal-stack-hidden") &&
++        !excludeTabs.has(tab)
++    );
++    let personalTab = this.tabContainer.findNextTab(aTab, {
++      direction: 1,
++      filter: tab => personalHiddenTabs.includes(tab),
++    });
++    if (!personalTab) {
++      personalTab = this.tabContainer.findNextTab(aTab, {
++        direction: -1,
++        filter: tab => personalHiddenTabs.includes(tab),
++      });
++    }
++    if (personalTab) {
++      return personalTab;
++    }
++
+     // If no qualifying visible tab was found, see if there is a tab in
+     // a collapsed tab group that could be selected.
+     let eligibleTabs = new Set(this.tabsInCollapsedTabGroups).difference(

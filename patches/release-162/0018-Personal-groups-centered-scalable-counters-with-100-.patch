@@ -1,0 +1,205 @@
+From 235bdc19375956d6880bf941594a927806569388 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 00:09:53 +0300
+Subject: [PATCH 018/158] Personal groups: centered scalable counters with 100+
+ infinity, compact pinned tabs, stable rail
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 43 +++++++++-----
+ .../personal/content/personal-groups.css      | 59 +++++++++++++++----
+ 2 files changed, 75 insertions(+), 27 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index de425ebfd8fa..c2898f1756da 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -348,6 +348,9 @@ export class PersonalGroupsUI {
+     if (!this.rail) {
+       return;
+     }
++    const previousScrollLeft = this.chipsEl?.isConnected
++      ? this.chipsEl.scrollLeft
++      : 0;
+     this.#cancelChipsScroll();
+     const chips = h("div", {
+       class: "personal-groups-chips",
+@@ -446,6 +449,9 @@ export class PersonalGroupsUI {
+       [chips, leftButton, rightButton]
+     );
+     this.rail.replaceChildren(strip, menuButton, this.railResizer);
++    if (previousScrollLeft) {
++      chips.scrollLeft = previousScrollLeft;
++    }
+     this.#updateRailMaxWidth();
+     this.#applyRailCap();
+     this.#renderPinnedRail();
+@@ -1007,18 +1013,21 @@ export class PersonalGroupsUI {
+     const active = this.manager.isGroupActive(group);
+     const isDefault = this.manager.isDefaultGroup(group);
+     const isUnnamed = !isDefault && !name;
+-    const chip = h(
+-      "button",
+-      {
+-        type: "button",
+-        class: `personal-group-chip${active ? " personal-group-chip-active" : ""}${isDefault ? " personal-group-chip-default" : ""}${isUnnamed ? " personal-group-chip-unnamed" : ""}`,
+-        "data-group-id": group.id,
+-        role: "tab",
+-        "aria-selected": String(active),
+-        title: name ? `${name} (${count})` : String(count),
+-      },
+-      []
+-    );
++    const countLabel = count > 99 ? "∞" : String(count);
++    const chipTitle = name ? `${name} (${count})` : String(count);
++    const chipAttrs = {
++      type: "button",
++      class: `personal-group-chip${active ? " personal-group-chip-active" : ""}${isDefault ? " personal-group-chip-default" : ""}${isUnnamed ? " personal-group-chip-unnamed" : ""}`,
++      "data-group-id": group.id,
++      role: "tab",
++      "aria-selected": String(active),
++      title: chipTitle,
++    };
++    if (count > 99) {
++      // The visible badge shows "∞"; keep the real tab count for assistive tech.
++      chipAttrs["aria-label"] = chipTitle;
++    }
++    const chip = h("button", chipAttrs, []);
+     chip.style.setProperty("--personal-group-color", groupColorValue(group.color));
+     if (isDefault) {
+       chip.append(
+@@ -1046,10 +1055,12 @@ export class PersonalGroupsUI {
+     }
+     if (this.manager.showCounts) {
+       chip.append(
+-        h("span", {
+-          class: "personal-group-chip-count",
+-          text: String(count),
+-        })
++        h("span", { class: "personal-group-chip-count" }, [
++          h("span", {
++            class: "personal-group-chip-count-value",
++            text: countLabel,
++          }),
++        ])
+       );
+     }
+     if (this.manager.isCloudGroup(group)) {
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 3352b7a15d71..5723348ed2dc 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -172,8 +172,7 @@
+ 
+ .personal-group-chip:focus-visible,
+ .personal-groups-menu-button:focus-visible,
+-.personal-groups-scroll-button:focus-visible,
+-.personal-pinned-tab:focus-visible {
++.personal-groups-scroll-button:focus-visible {
+   outline: 2px solid var(--focus-outline-color, #0061e0);
+   outline-offset: 1px;
+ }
+@@ -391,7 +390,6 @@
+   border-color: var(--personal-group-color);
+   background: color-mix(in srgb, var(--personal-group-color) 24%, transparent);
+   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--personal-group-color) 32%, transparent);
+-  font-weight: var(--font-weight-semibold, 600);
+ }
+ 
+ .personal-group-chip-dragover {
+@@ -422,10 +420,10 @@
+   justify-content: center;
+   flex: 0 0 auto;
+   box-sizing: border-box;
+-  min-width: 18px;
+-  height: 18px;
+-  padding: 0 5px;
+-  border-radius: 9px;
++  min-width: max(18px, calc(2ch + 6px));
++  height: max(18px, 1.35em);
++  padding: 0 3px;
++  border-radius: 999px;
+   background: color-mix(in srgb, currentColor 14%, transparent);
+   font-size: 1em;
+   font-weight: var(--font-weight-bold, 700);
+@@ -434,6 +432,20 @@
+   opacity: 0.86;
+ }
+ 
++.personal-group-chip-count-value {
++  display: block;
++  line-height: 1;
++  transform: translateY(-0.05em);
++}
++
++@supports (text-box-trim: trim-both) {
++  .personal-group-chip-count-value {
++    text-box-trim: trim-both;
++    text-box-edge: cap alphabetic;
++    transform: none;
++  }
++}
++
+ .personal-group-chip-cloud {
+   flex: 0 0 auto;
+   width: 13px;
+@@ -491,6 +503,7 @@
+ }
+ 
+ .personal-pinned-tab {
++  position: relative;
+   display: inline-flex;
+   align-items: center;
+   justify-content: center;
+@@ -498,24 +511,48 @@
+   width: var(--tab-collapsed-width);
+   height: var(--tab-min-height);
+   padding: 0;
+-  border: 1px solid transparent;
+-  border-radius: var(--tab-border-radius, 8px);
++  border: 0;
+   background: transparent;
+   color: inherit;
+   cursor: pointer;
+   appearance: none;
+ }
+ 
+-.personal-pinned-tab:hover {
++.personal-pinned-tab::before {
++  content: "";
++  position: absolute;
++  inset: 0;
++  margin: auto;
++  box-sizing: border-box;
++  width: var(--tab-collapsed-background-width, var(--tab-min-height));
++  height: var(--tab-collapsed-background-width, var(--tab-min-height));
++  border: 1px solid transparent;
++  border-radius: var(--tab-border-radius, 8px);
++  background: transparent;
++  pointer-events: none;
++}
++
++.personal-pinned-tab:hover::before {
+   background: var(--personal-hover);
+ }
+ 
+-.personal-pinned-tab-selected {
++.personal-pinned-tab-selected::before {
+   border-color: var(--personal-border);
+   background: var(--personal-active);
+ }
+ 
++.personal-pinned-tab:focus-visible {
++  outline: none;
++}
++
++.personal-pinned-tab:focus-visible::before {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: 1px;
++}
++
+ .personal-pinned-tab-icon {
++  position: relative;
++  z-index: 1;
+   width: 16px;
+   height: 16px;
+   object-fit: contain;

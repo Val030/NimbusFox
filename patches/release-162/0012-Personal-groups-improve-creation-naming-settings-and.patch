@@ -1,0 +1,676 @@
+From 9f8ec5547ed40e8e41f9a9ec886ba744813444ec Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 20:17:05 +0300
+Subject: [PATCH 012/158] Personal groups: improve creation, naming, settings,
+ and theme tokens
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 217 ++++++++++++------
+ .../personal/content/personal-groups.css      |  82 ++++++-
+ .../personal/content/personal-tab-groups.mjs  | 120 ++++++----
+ .../tabbrowser/content/tab-context-menu.js    |   8 +
+ browser/locales/en-US/browser/personal.ftl    |   3 +-
+ 5 files changed, 310 insertions(+), 120 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 186b3fc4213b..064d7c7fd707 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -236,26 +236,41 @@ export class PersonalGroupsUI {
+     const name = this.manager.getGroupLabel(group);
+     const count = this.manager.getTabCount(group);
+     const active = this.manager.isGroupActive(group);
++    const isDefault = this.manager.isDefaultGroup(group);
++    const isUnnamed = !isDefault && !name;
+     const chip = h(
+       "button",
+       {
+         type: "button",
+-        class: `personal-group-chip${active ? " personal-group-chip-active" : ""}`,
++        class: `personal-group-chip${active ? " personal-group-chip-active" : ""}${isDefault ? " personal-group-chip-default" : ""}${isUnnamed ? " personal-group-chip-unnamed" : ""}`,
+         "data-group-id": group.id,
+         role: "tab",
+         "aria-selected": String(active),
+-        title: `${name} (${count})`,
++        title: name ? `${name} (${count})` : String(count),
+       },
+       []
+     );
+     chip.style.setProperty("--personal-group-color", groupColorValue(group.color));
+-    chip.append(
+-      h("span", {
+-        class: "personal-group-chip-color",
+-        "aria-hidden": "true",
+-      }),
+-      h("span", { class: "personal-group-chip-name", text: name })
+-    );
++    if (isDefault) {
++      chip.append(
++        h("img", {
++          class: "personal-group-chip-home",
++          src: "chrome://browser/skin/home.svg",
++          alt: "",
++          "aria-hidden": "true",
++        })
++      );
++    } else {
++      chip.append(
++        h("span", {
++          class: "personal-group-chip-color",
++          "aria-hidden": "true",
++        })
++      );
++      if (name) {
++        chip.append(h("span", { class: "personal-group-chip-name", text: name }));
++      }
++    }
+     if (this.manager.showCounts) {
+       chip.append(
+         h("span", {
+@@ -412,11 +427,7 @@ export class PersonalGroupsUI {
+       "+ New tab group",
+       async () => {
+         this.closePopups();
+-        const label = await this.#l10nValue(
+-          "personal-groups-new-name",
+-          "New group"
+-        );
+-        this.manager.createNewGroup(label);
++        await this.manager.createNewGroup();
+       }
+     );
+     popup.append(newButton);
+@@ -772,12 +783,43 @@ export class PersonalGroupsUI {
+     this.dialogBackdrop = null;
+   }
+ 
+-  async #l10nValue(id, fallback) {
+-    try {
+-      return (await document.l10n.formatValue(id)) || fallback;
+-    } catch (error) {
+-      return fallback;
++  #createColorSwatches(initialColor) {
++    let selectedColor = initialColor || "blue";
++    const swatches = h("div", { class: "personal-swatches" });
++    const swatchButtons = [];
++    const updateSwatches = () => {
++      for (const btn of swatchButtons) {
++        btn.setAttribute(
++          "aria-pressed",
++          String(btn.dataset.color === selectedColor)
++        );
++      }
++    };
++    for (const color of GROUP_COLORS) {
++      const swatch = l10nAttrs(
++        h("button", {
++          type: "button",
++          class: "personal-swatch",
++          "data-color": color,
++          title: color,
++          "aria-label": color,
++          "aria-pressed": String(color === selectedColor),
++        }),
++        `personal-groups-color-${color}`
++      );
++      swatch.style.setProperty("--personal-swatch-color", groupColorValue(color));
++      swatch.addEventListener("click", event => {
++        event.preventDefault();
++        selectedColor = color;
++        updateSwatches();
++      });
++      swatchButtons.push(swatch);
++      swatches.append(swatch);
+     }
++    return {
++      swatches,
++      getColor: () => selectedColor,
++    };
+   }
+ 
+   #createDialog(titleId, titleFallback) {
+@@ -826,38 +868,7 @@ export class PersonalGroupsUI {
+       "personal-groups-dialog-color",
+       "Color"
+     );
+-    let selectedColor = group.color || "blue";
+-    const swatches = h("div", { class: "personal-swatches" });
+-    const swatchButtons = [];
+-    const updateSwatches = () => {
+-      for (const btn of swatchButtons) {
+-        btn.setAttribute(
+-          "aria-pressed",
+-          String(btn.dataset.color === selectedColor)
+-        );
+-      }
+-    };
+-    for (const color of GROUP_COLORS) {
+-      const swatch = l10nAttrs(
+-        h("button", {
+-          type: "button",
+-          class: "personal-swatch",
+-          "data-color": color,
+-          title: color,
+-          "aria-label": color,
+-          "aria-pressed": String(color === selectedColor),
+-        }),
+-        `personal-groups-color-${color}`
+-      );
+-      swatch.style.setProperty("--personal-swatch-color", groupColorValue(color));
+-      swatch.addEventListener("click", event => {
+-        event.preventDefault();
+-        selectedColor = color;
+-        updateSwatches();
+-      });
+-      swatchButtons.push(swatch);
+-      swatches.append(swatch);
+-    }
++    const colors = this.#createColorSwatches(group.color || "blue");
+     const footer = h("div", { class: "personal-dialog-footer" });
+     const cancel = l10n(
+       h("button", { type: "button", class: "personal-dialog-button" }),
+@@ -876,7 +887,7 @@ export class PersonalGroupsUI {
+     const submit = () => {
+       const name = input.value.trim();
+       this.closeDialogs();
+-      this.manager.renameGroup(group, name, selectedColor);
++      this.manager.renameGroup(group, name, colors.getColor());
+     };
+     save.addEventListener("click", event => {
+       event.preventDefault();
+@@ -889,42 +900,114 @@ export class PersonalGroupsUI {
+       }
+     });
+     footer.append(cancel, save);
+-    dialog.append(label, input, colorLabel, swatches, footer);
++    dialog.append(label, input, colorLabel, colors.swatches, footer);
+     input.focus();
+     input.select();
+   }
+ 
+   openSettingsDialog(group) {
++    if (!group?.isConnected) {
++      return;
++    }
+     const dialog = this.#createDialog(
+       "personal-groups-dialog-settings-title",
+       "Group settings"
+     );
+-    const label = h("label", { class: "personal-settings-row" });
+-    const checkbox = h("input", {
++    const label = l10n(
++      h("label", { class: "personal-dialog-field-label" }),
++      "personal-groups-dialog-name",
++      "Name"
++    );
++    const input = h("input", {
++      type: "text",
++      class: "personal-dialog-input",
++      value: this.manager.getGroupLabel(group),
++      maxlength: "120",
++    });
++    const colorLabel = l10n(
++      h("div", { class: "personal-dialog-field-label" }),
++      "personal-groups-dialog-color",
++      "Color"
++    );
++    const colors = this.#createColorSwatches(group.color || "blue");
++    const pinnedLabel = h("label", { class: "personal-settings-row" });
++    const pinnedInput = h("input", {
+       type: "checkbox",
+-      checked: this.manager.showCounts,
++      checked: this.manager.isPinnedToPanel(group),
+     });
+-    checkbox.addEventListener("change", () => {
+-      this.manager.showCounts = checkbox.checked;
++    const pinnedText = l10n(
++      h("span"),
++      "personal-groups-settings-pinned",
++      "Pinned to panel"
++    );
++    pinnedLabel.append(pinnedInput, pinnedText);
++    const countsLabel = h("label", { class: "personal-settings-row" });
++    const countsInput = h("input", {
++      type: "checkbox",
++      checked: this.manager.showCounts,
+     });
+-    const text = l10n(
++    const countsText = l10n(
+       h("span"),
+       "personal-groups-settings-show-counts",
+       "Show tab counts on group chips"
+     );
+-    label.append(checkbox, text);
++    countsLabel.append(countsInput, countsText);
+     const footer = h("div", { class: "personal-dialog-footer" });
+-    const close = l10n(
++    const deleteButton = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-dialog-button personal-dialog-button-danger",
++      }),
++      "personal-groups-menu-delete",
++      "Delete group"
++    );
++    deleteButton.addEventListener("click", async event => {
++      event.preventDefault();
++      this.closeDialogs();
++      await this.manager.deleteGroup(group);
++    });
++    const cancel = l10n(
++      h("button", { type: "button", class: "personal-dialog-button" }),
++      "personal-groups-dialog-cancel",
++      "Cancel"
++    );
++    cancel.addEventListener("click", () => this.closeDialogs());
++    const save = l10n(
+       h("button", {
+         type: "button",
+         class: "personal-dialog-button personal-dialog-button-primary",
+       }),
+-      "personal-groups-dialog-close",
+-      "Close"
++      "personal-groups-dialog-save",
++      "Save"
+     );
+-    close.addEventListener("click", () => this.closeDialogs());
+-    footer.append(close);
+-    dialog.append(label, footer);
+-    checkbox.focus();
++    const submit = () => {
++      const name = input.value.trim();
++      this.closeDialogs();
++      this.manager.renameGroup(group, name, colors.getColor());
++      this.manager.setPinnedToPanel(group, pinnedInput.checked);
++      this.manager.showCounts = countsInput.checked;
++    };
++    save.addEventListener("click", event => {
++      event.preventDefault();
++      submit();
++    });
++    input.addEventListener("keydown", event => {
++      if (event.key === "Enter") {
++        event.preventDefault();
++        submit();
++      }
++    });
++    footer.append(deleteButton, cancel, save);
++    dialog.append(
++      label,
++      input,
++      colorLabel,
++      colors.swatches,
++      pinnedLabel,
++      countsLabel,
++      footer
++    );
++    input.focus();
++    input.select();
+   }
+ }
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index d2107b6f8e67..82f2494353bf 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -7,14 +7,49 @@
+ #personal-groups-rail,
+ .personal-groups-popup,
+ .personal-groups-dialog-backdrop {
+-  --personal-surface: light-dark(#ffffff, #2b2a33);
+-  --personal-surface-soft: light-dark(#f4f4f7, #383746);
+-  --personal-text: light-dark(#15141a, #fbfbfe);
+-  --personal-text-muted: light-dark(#5b5b66, #b7b7c2);
+-  --personal-border: light-dark(rgba(21, 20, 26, 0.16), rgba(251, 251, 254, 0.18));
+-  --personal-hover: light-dark(rgba(21, 20, 26, 0.08), rgba(251, 251, 254, 0.12));
+-  --personal-active: light-dark(rgba(21, 20, 26, 0.12), rgba(251, 251, 254, 0.16));
+-  --personal-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
++  --personal-surface: var(
++    --panel-background-color,
++    var(--popup-background-color, light-dark(#ffffff, #2b2a33))
++  );
++  --personal-text: var(
++    --panel-text-color,
++    var(--popup-text-color, light-dark(#15141a, #fbfbfe))
++  );
++  --personal-surface-soft: color-mix(
++    in srgb,
++    var(--personal-surface) 86%,
++    var(--personal-text) 14%
++  );
++  --personal-text-muted: color-mix(
++    in srgb,
++    var(--personal-text) 65%,
++    transparent
++  );
++  --personal-border: var(
++    --panel-border-color,
++    var(
++      --border-color-deemphasized,
++      light-dark(rgba(21, 20, 26, 0.16), rgba(251, 251, 254, 0.18))
++    )
++  );
++  --personal-hover: var(
++    --toolbarbutton-background-color-hover,
++    var(
++      --button-background-color-hover,
++      color-mix(in srgb, currentColor 8%, transparent)
++    )
++  );
++  --personal-active: var(
++    --toolbarbutton-background-color-active,
++    var(
++      --button-background-color-active,
++      color-mix(in srgb, currentColor 14%, transparent)
++    )
++  );
++  --personal-shadow: var(
++    --panel-box-shadow,
++    var(--popup-box-shadow, 0 8px 28px rgba(0, 0, 0, 0.32))
++  );
+ }
+ 
+ /* Horizontal chips rail mounted before the tab strip. */
+@@ -119,6 +154,14 @@
+   fill: currentColor;
+ }
+ 
++.personal-group-chip-home {
++  flex: 0 0 auto;
++  width: 13px;
++  height: 13px;
++  -moz-context-properties: fill;
++  fill: var(--personal-group-color, currentColor);
++}
++
+ .personal-groups-menu-button {
+   display: inline-flex;
+   align-items: center;
+@@ -423,7 +466,7 @@ tab-group[personal-inactive] {
+   box-sizing: border-box;
+   width: 100%;
+   padding: 7px 9px;
+-  border: 1px solid var(--personal-border);
++  border: 1px solid var(--input-border-color, var(--personal-border));
+   border-radius: 6px;
+   background: var(--personal-surface-soft);
+   color: inherit;
+@@ -494,15 +537,30 @@ tab-group[personal-inactive] {
+   outline-offset: 1px;
+ }
+ 
++.personal-dialog-button-danger {
++  margin-inline-end: auto;
++  color: light-dark(#b3151b, #ff9aa0);
++}
++
++.personal-dialog-button-danger:hover {
++  background: color-mix(in srgb, currentColor 12%, transparent);
++}
++
+ .personal-dialog-button-primary {
+   border-color: transparent;
+-  background: light-dark(#0061e0, #80c2ff);
+-  color: light-dark(#ffffff, #15141a);
++  background: var(
++    --button-background-color-primary,
++    light-dark(#0061e0, #80c2ff)
++  );
++  color: var(--button-text-color-primary, light-dark(#ffffff, #15141a));
+   font-weight: var(--font-weight-semibold, 600);
+ }
+ 
+ .personal-dialog-button-primary:hover {
+-  background: light-dark(#0250bb, #a8d7ff);
++  background: var(
++    --button-background-color-primary-hover,
++    light-dark(#0250bb, #a8d7ff)
++  );
+ }
+ 
+ .personal-settings-row {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 43ffbfb4e28e..6020199e6c02 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -25,7 +25,6 @@ class PersonalTabGroupsManager {
+     this.suppressEvents = 0;
+     this.lastTabByGroup = new Map();
+     this.defaultGroupLabel = DEFAULT_GROUP_LABEL;
+-    this.newGroupLabel = "New group";
+     this._handlers = null;
+     this._localeObserver = null;
+     this._localeRefreshTimer = 0;
+@@ -60,20 +59,22 @@ class PersonalTabGroupsManager {
+     return Boolean(group?.hasAttribute(PERSONAL_CLOUD));
+   }
+ 
++  isDefaultGroup(group) {
++    return Boolean(group?.hasAttribute(PERSONAL_DEFAULT_LABEL));
++  }
++
+   getGroupLabel(group) {
+     if (group?.hasAttribute(PERSONAL_DEFAULT_LABEL)) {
+       return this.defaultGroupLabel || group.defaultGroupName || DEFAULT_GROUP_LABEL;
+     }
+-    const label = group?.label?.trim();
+-    if (label) {
+-      return label;
+-    }
+-    return this.defaultGroupLabel || group?.defaultGroupName || DEFAULT_GROUP_LABEL;
++    return group?.label?.trim() || "";
+   }
+ 
+-  async #formatL10nValue(id, fallback) {
++  async #formatL10nValue(id, fallback, args = undefined) {
+     try {
+-      const value = await document.l10n.formatValue(id);
++      const value = args
++        ? await document.l10n.formatValue(id, args)
++        : await document.l10n.formatValue(id);
+       if (value?.trim()) {
+         return value.trim();
+       }
+@@ -83,21 +84,36 @@ class PersonalTabGroupsManager {
+     return fallback;
+   }
+ 
++  async #getNextGroupName() {
++    const used = new Set(
++      this.groups
++        .filter(group => !this.isDefaultGroup(group))
++        .map(group => this.getGroupLabel(group))
++        .filter(Boolean)
++    );
++    for (let number = 1; number <= 9999; number++) {
++      const candidate = await this.#formatL10nValue(
++        "personal-groups-new-name",
++        `Group ${number}`,
++        { number: String(number) }
++      );
++      if (!used.has(candidate)) {
++        return candidate;
++      }
++    }
++    return `Group ${Date.now()}`;
++  }
++
+   #scheduleLocaleRefresh() {
+     if (this._localeRefreshTimer) {
+       clearTimeout(this._localeRefreshTimer);
+     }
+     this._localeRefreshTimer = window.setTimeout(async () => {
+       this._localeRefreshTimer = 0;
+-      const [defaultLabel, newLabel] = await Promise.all([
+-        this.#formatL10nValue(
+-          "personal-groups-default-name",
+-          DEFAULT_GROUP_LABEL
+-        ),
+-        this.#formatL10nValue("personal-groups-new-name", "New group"),
+-      ]);
+-      this.defaultGroupLabel = defaultLabel;
+-      this.newGroupLabel = newLabel;
++      this.defaultGroupLabel = await this.#formatL10nValue(
++        "personal-groups-default-name",
++        DEFAULT_GROUP_LABEL
++      );
+       this.ui?.scheduleUpdate();
+     }, 150);
+   }
+@@ -111,10 +127,6 @@ class PersonalTabGroupsManager {
+       "personal-groups-default-name",
+       DEFAULT_GROUP_LABEL
+     );
+-    this.newGroupLabel = await this.#formatL10nValue(
+-      "personal-groups-new-name",
+-      "New group"
+-    );
+     this.#normalizeGroups();
+     this.ui = new PersonalGroupsUI(this);
+     this.ui.init();
+@@ -532,7 +544,7 @@ class PersonalTabGroupsManager {
+   ) {
+     const group = gBrowser.addTabGroup(tabs, {
+       allowEmpty: !tabs.length,
+-      label: label || this.defaultGroupLabel || DEFAULT_GROUP_LABEL,
++      label: label?.trim() || this.defaultGroupLabel || DEFAULT_GROUP_LABEL,
+       color,
+     });
+     if (group) {
+@@ -597,16 +609,38 @@ class PersonalTabGroupsManager {
+     this.activateGroup(group);
+   }
+ 
+-  createNewGroup(label) {
++  async createNewGroup(label) {
++    const groupLabel = label?.trim() || (await this.#getNextGroupName());
+     const color =
+       gBrowser.tabGroupMenu?.nextUnusedColor || DEFAULT_GROUP_COLOR;
+-    const group = this.#addGroup(
+-      [],
+-      label?.trim() || this.newGroupLabel,
+-      color
++    const group = this.#addGroup([], groupLabel, color);
++    if (group) {
++      this.activateGroup(group);
++      this.ui?.scheduleUpdate();
++    }
++    return group;
++  }
++
++  async groupTabsInNewGroup(tabs) {
++    const list = [...new Set(tabs || [])].filter(tab =>
++      this.#isGroupableTab(tab)
+     );
++    if (!list.length) {
++      return null;
++    }
++    const label = await this.#getNextGroupName();
++    const color =
++      gBrowser.tabGroupMenu?.nextUnusedColor || DEFAULT_GROUP_COLOR;
++    const group = this.#addGroup(list, label, color);
+     if (group) {
+       this.activateGroup(group);
++      const target =
++        list.find(tab => tab.isConnected && tab.group === group) ||
++        group.tabs[0];
++      if (target && gBrowser.selectedTab !== target) {
++        gBrowser.selectedTab = target;
++        this.lastTabByGroup.set(group.id, target);
++      }
+       this.ui?.scheduleUpdate();
+     }
+     return group;
+@@ -618,16 +652,15 @@ class PersonalTabGroupsManager {
+     }
+     const trimmedLabel = label.trim();
+     const currentLabel = this.getGroupLabel(group);
++    const isDefault = group.hasAttribute(PERSONAL_DEFAULT_LABEL);
+     if (!trimmedLabel) {
+-      group.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+-      const defaultLabel = this.defaultGroupLabel || group.defaultGroupName;
+-      if (group.label !== defaultLabel) {
+-        group.label = defaultLabel;
++      group.removeAttribute(PERSONAL_DEFAULT_LABEL);
++      if (group.label !== "") {
++        group.label = "";
+       }
+-    } else if (
+-      !group.hasAttribute(PERSONAL_DEFAULT_LABEL) ||
+-      trimmedLabel !== currentLabel
+-    ) {
++    } else if (isDefault && trimmedLabel === currentLabel) {
++      // Keeping the localized default name unchanged preserves the marker.
++    } else {
+       group.removeAttribute(PERSONAL_DEFAULT_LABEL);
+       if (group.label !== trimmedLabel) {
+         group.label = trimmedLabel;
+@@ -639,17 +672,24 @@ class PersonalTabGroupsManager {
+     this.ui?.scheduleUpdate();
+   }
+ 
+-  togglePinnedToPanel(group) {
++  setPinnedToPanel(group, pinned) {
+     if (!group?.isConnected) {
+       return;
+     }
+-    group.setAttribute(
+-      PERSONAL_PINNED_TO_PANEL,
+-      this.isPinnedToPanel(group) ? "false" : "true"
+-    );
++    const value = pinned ? "true" : "false";
++    if (group.getAttribute(PERSONAL_PINNED_TO_PANEL) !== value) {
++      group.setAttribute(PERSONAL_PINNED_TO_PANEL, value);
++    }
+     this.ui?.scheduleUpdate();
+   }
+ 
++  togglePinnedToPanel(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    this.setPinnedToPanel(group, !this.isPinnedToPanel(group));
++  }
++
+   removeFromCloud(group) {
+     if (!group?.isConnected) {
+       return;
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index cf4d291f18d2..169ee5dcaff5 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -1384,6 +1384,14 @@ var TabContextMenu = {
+   },
+ 
+   moveTabsToNewGroup() {
++    const personalGroups =
++      gBrowser.ownerDocument?.defaultView?.PersonalTabGroups ||
++      globalThis.PersonalTabGroups;
++    if (personalGroups?.groupTabsInNewGroup) {
++      personalGroups.groupTabsInNewGroup(this.contextTabs);
++      gTabsPanel.hideAllTabsPanel();
++      return;
++    }
+     let insertBefore = this.contextTab;
+     if (insertBefore.index < gBrowser.pinnedTabCount) {
+       let firstUnpinnedTab = gBrowser.tabs[gBrowser.pinnedTabCount];
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index dfecf5e7353b..04a27a0099c1 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -3,7 +3,7 @@
+ personal-groups-default-name = Main
+ personal-groups-list-header = Tab groups
+ personal-groups-new-group = + New tab group
+-personal-groups-new-name = New group
++personal-groups-new-name = Group { $number }
+ personal-groups-move-title = Move tabs to…
+ personal-groups-move-empty = No other groups
+ personal-groups-move-cancel = Cancel
+@@ -22,6 +22,7 @@ personal-groups-dialog-cancel = Cancel
+ personal-groups-dialog-save = Save
+ personal-groups-dialog-settings-title = Group settings
+ personal-groups-settings-show-counts = Show tab counts on group chips
++personal-groups-settings-pinned = Pinned to panel
+ personal-groups-dialog-close = Close
+ 
+ ## Personal browser: accessible tooltips and color names

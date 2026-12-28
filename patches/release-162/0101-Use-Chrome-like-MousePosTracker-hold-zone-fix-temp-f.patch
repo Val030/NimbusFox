@@ -1,0 +1,548 @@
+From 924cd7c95fe495d3e6fc9e1d41a9d5ba18ce6208 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 24 Dec 2026 22:21:43 +0300
+Subject: [PATCH 101/158] Use Chrome-like MousePosTracker hold zone, fix temp
+ folder expand sizing and private/duplicate folder tab placement
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 219 +++++++++++-------
+ .../personal/content/personal-tab-groups.mjs  | 115 ++++++++-
+ .../tabbrowser/content/tab-context-menu.js    |   5 +
+ 3 files changed, 251 insertions(+), 88 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 7128bffe3c26..e355763420e7 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -147,6 +147,9 @@ export class PersonalGroupsUI {
+     this._tabSettleAnimations = null;
+     this._tabStripHover = false;
+     this._tabStripHoverHandlers = null;
++    this._stackHoldListener = null;
++    this._stackHoldTracker = null;
++    this._stackHoldLeaveTimer = 0;
+     this._memberDragUnderline = null;
+     this._tabDragSource = null;
+     this._stackPress = null;
+@@ -519,7 +522,9 @@ export class PersonalGroupsUI {
+       mousedown: event => this.#onGlobalMouseDown(event),
+       keydown: event => this.#onGlobalKeyDown(event),
+       pointermove: event => {
+-        this.#maybeReleaseStackWidthFreezeAt(event.clientX, event.clientY);
++        if (!this._stackHoldTracker) {
++          this.#noteStackHoldPointer(event.clientX, event.clientY);
++        }
+         this.#onResizerPointerMove(event);
+         this.#onPinnedPointerMove(event);
+         this.#onChipPointerMove(event);
+@@ -592,6 +597,15 @@ export class PersonalGroupsUI {
+   }
+ 
+   #onGlobalMouseDown(event) {
++    if (
++      this._stackWidthFreeze &&
++      !this._stackWidthFreeze.releaseRequested &&
++      Number.isFinite(event.clientX) &&
++      Number.isFinite(event.clientY) &&
++      !this.#isPointInStackHoldRegion(event.clientX, event.clientY)
++    ) {
++      this.#releaseStackWidthFreeze();
++    }
+     if (this.dialogBackdrop) {
+       if (event.target === this.dialogBackdrop) {
+         this.closeDialogs();
+@@ -2815,9 +2829,6 @@ export class PersonalGroupsUI {
+     if (!tabs || this._tabStripHoverHandlers) {
+       return;
+     }
+-    const navBar = document.getElementById("nav-bar");
+-    const tabsToolbar = document.getElementById("TabsToolbar");
+-    const holdElements = [tabs, tabsToolbar, navBar].filter(Boolean);
+     const onEnter = event => {
+       if (event.currentTarget === tabs) {
+         this._tabStripHover = true;
+@@ -2827,69 +2838,120 @@ export class PersonalGroupsUI {
+       if (event.currentTarget === tabs) {
+         this._tabStripHover = false;
+       }
+-      if (!this._stackWidthFreeze) {
+-        return;
+-      }
+-      const related = event.relatedTarget;
+-      const relatedElement =
+-        related?.nodeType === Node.ELEMENT_NODE ? related : null;
+-      if (relatedElement && this.#isElementInStackHoldRegion(relatedElement)) {
+-        return;
+-      }
+-      if (
+-        this.#isPointInStackHoldRegion(event.clientX, event.clientY) &&
+-        (!relatedElement || !relatedElement.isConnected)
+-      ) {
+-        return;
+-      }
+-      this.#releaseStackWidthFreeze();
+     };
+     const onDocLeave = () => {
+       this._tabStripHover = false;
+-      this.#releaseStackWidthFreeze();
+     };
+-    for (const element of holdElements) {
+-      element.addEventListener("pointerenter", onEnter);
+-      element.addEventListener("pointerleave", onLeave);
+-    }
++    tabs.addEventListener("pointerenter", onEnter);
++    tabs.addEventListener("pointerleave", onLeave);
+     document.documentElement?.addEventListener("pointerleave", onDocLeave);
+-    this._tabStripHoverHandlers = {
+-      holdElements,
+-      onEnter,
+-      onLeave,
+-      onDocLeave,
++    this._tabStripHoverHandlers = { tabs, onEnter, onLeave, onDocLeave };
++    this.#attachStackHoldTracker();
++  }
++
++  #attachStackHoldTracker() {
++    if (this._stackHoldListener) {
++      return;
++    }
++    const listener = {
++      getMouseTargetRect: () => this.#getStackHoldRect(),
++      onMouseEnter: () => {
++        this.#cancelStackWidthFreezeLeave();
++      },
++      onMouseLeave: () => {
++        this.#scheduleStackWidthFreezeRelease();
++      },
+     };
++    this._stackHoldListener = listener;
++    const tracker = window.MousePosTracker;
++    if (tracker?.addListener) {
++      this._stackHoldTracker = tracker;
++    }
+   }
+ 
+-  #isElementInStackHoldRegion(node) {
+-    if (!node?.isConnected) {
+-      return false;
++  #startStackWidthFreezeHold() {
++    this.#cancelStackWidthFreezeLeave();
++    const tracker = this._stackHoldTracker;
++    const listener = this._stackHoldListener;
++    if (tracker && listener) {
++      tracker.addListener(listener);
+     }
+-    const tabs = gBrowser.tabContainer;
+-    const containers = [
+-      tabs,
++  }
++
++  #stopStackWidthFreezeHold() {
++    this.#cancelStackWidthFreezeLeave();
++    const tracker = this._stackHoldTracker;
++    const listener = this._stackHoldListener;
++    if (tracker && listener) {
++      tracker.removeListener(listener);
++    }
++  }
++
++  #cancelStackWidthFreezeLeave() {
++    if (this._stackHoldLeaveTimer) {
++      window.clearTimeout(this._stackHoldLeaveTimer);
++      this._stackHoldLeaveTimer = 0;
++    }
++  }
++
++  #scheduleStackWidthFreezeRelease() {
++    if (!this._stackWidthFreeze || this._stackHoldLeaveTimer) {
++      return;
++    }
++    // Chrome's tab closing mode uses a 300 ms MouseWatcher grace period so a
++    // quick excursion outside the zone and back cancels the resize.
++    this._stackHoldLeaveTimer = window.setTimeout(() => {
++      this._stackHoldLeaveTimer = 0;
++      if (!this._stackWidthFreeze) {
++        return;
++      }
++      this.#releaseStackWidthFreeze();
++    }, 300);
++  }
++
++  #noteStackHoldPointer(clientX, clientY) {
++    if (
++      !this._stackWidthFreeze ||
++      this._stackWidthFreeze.releaseRequested ||
++      !Number.isFinite(clientX) ||
++      !Number.isFinite(clientY)
++    ) {
++      return;
++    }
++    if (this.#isPointInStackHoldRegion(clientX, clientY)) {
++      this.#cancelStackWidthFreezeLeave();
++    } else {
++      this.#scheduleStackWidthFreezeRelease();
++    }
++  }
++
++  #getStackHoldRect() {
++    const elements = [
++      gBrowser.tabContainer,
+       document.getElementById("TabsToolbar"),
+       document.getElementById("nav-bar"),
+-    ].filter(Boolean);
+-    if (!containers.length) {
+-      return false;
+-    }
+-    // Walk the composed tree: relatedTarget can live inside a shadow tree
+-    // (for example urlbar-input inside #urlbar), where contains() is false.
+-    let current =
+-      node.nodeType === Node.ELEMENT_NODE ? node : node.parentNode || node.host;
+-    while (current) {
+-      for (const container of containers) {
+-        if (current === container || container.contains(current)) {
+-          return true;
+-        }
++    ];
++    let left = Infinity;
++    let top = Infinity;
++    let right = -Infinity;
++    let bottom = -Infinity;
++    for (const element of elements) {
++      if (!element?.isConnected) {
++        continue;
+       }
+-      if (current === document || current === document.documentElement) {
+-        break;
++      const rect = element.getBoundingClientRect();
++      if (rect.width < 1 || rect.height < 1) {
++        continue;
+       }
+-      current = current.parentNode || current.host || null;
++      left = Math.min(left, rect.left);
++      top = Math.min(top, rect.top);
++      right = Math.max(right, rect.right);
++      bottom = Math.max(bottom, rect.bottom);
+     }
+-    return false;
++    if (!Number.isFinite(left)) {
++      return { left: 0, top: 0, right: 0, bottom: 0 };
++    }
++    return { left, top, right, bottom };
+   }
+ 
+   #isPointInStackHoldRegion(clientX, clientY) {
+@@ -2921,15 +2983,6 @@ export class PersonalGroupsUI {
+     return false;
+   }
+ 
+-  #maybeReleaseStackWidthFreezeAt(clientX, clientY) {
+-    if (!this._stackWidthFreeze || this._stackWidthFreeze.releaseRequested) {
+-      return;
+-    }
+-    if (!this.#isPointInStackHoldRegion(clientX, clientY)) {
+-      this.#releaseStackWidthFreeze();
+-    }
+-  }
+-
+   #captureStackMemberWidths(group, stackId, vertical) {
+     const widths = new Map();
+     for (const tab of group?.tabs || []) {
+@@ -3116,23 +3169,19 @@ export class PersonalGroupsUI {
+       this.#releaseStackWidthFreeze({ immediate: true, force: true });
+       freeze = null;
+     }
++    if (expanding) {
++      // Chrome's tab closing mode exits on expand: release held widths and
++      // let all tabs animate together in one in-flow pass.
++      if (freeze) {
++        this.#releaseStackWidthFreeze({ immediate: true, force: true });
++      }
++      return;
++    }
+     if (freeze && freeze.stackId === stack.id) {
+       freeze.header = header;
+       freeze.releaseRequested = false;
+       freeze.releaseNoAnimate = false;
+-      if (expanding) {
+-        freeze.expanding = true;
+-        if (!freeze.memberWidths?.size) {
+-          freeze.memberWidths =
+-            this.#captureExpandedStackMemberWidths(
+-              group,
+-              stack.id,
+-              vertical
+-            ) || new Map();
+-        }
+-        this._stackWidthFreeze = freeze;
+-        return;
+-      }
++      freeze.expanding = false;
+       if (freeze.mode !== "all") {
+         for (const item of this.#getStackFreezeItems(
+           group,
+@@ -3149,7 +3198,6 @@ export class PersonalGroupsUI {
+         }
+         freeze.mode = "all";
+       }
+-      freeze.expanding = false;
+       freeze.memberWidths = this.#captureStackMemberWidths(
+         group,
+         stack.id,
+@@ -3161,13 +3209,6 @@ export class PersonalGroupsUI {
+       this.#releaseStackWidthFreeze({ immediate: true, force: true });
+       freeze = null;
+     }
+-    if (expanding) {
+-      // Expanding from a settled collapsed state: don't hold neighbouring
+-      // tabs at their wider collapsed widths. They shrink in flex layout in
+-      // step with the folder members growing, so there is no oversized
+-      // intermediate layout and no later snap.
+-      return;
+-    }
+     const mode = "all";
+     const items = this.#getStackFreezeItems(
+       group,
+@@ -3199,6 +3240,7 @@ export class PersonalGroupsUI {
+     next.memberWidths =
+       this.#captureStackMemberWidths(group, stack.id, vertical) || new Map();
+     this._stackWidthFreeze = next;
++    this.#startStackWidthFreezeHold();
+   }
+ 
+   #getSettleTabElements(group, vertical) {
+@@ -3245,6 +3287,7 @@ export class PersonalGroupsUI {
+     if (!freeze) {
+       return;
+     }
++    this.#stopStackWidthFreezeHold();
+     if (!force && !immediate && this._stackAnimations?.size) {
+       freeze.releaseRequested = true;
+       freeze.releaseNoAnimate = freeze.releaseNoAnimate || !animate;
+@@ -3778,8 +3821,9 @@ export class PersonalGroupsUI {
+     }
+     const duration = STACK_COLLAPSE_DURATION_MS;
+     const easing = "cubic-bezier(0.2, 0, 0, 1)";
+-    const records = [];
+-    const animations = [];
++    // Measure every target size before changing any inline style: fixing one
++    // tab's flex width first would inflate the measured widths of the rest.
++    const targets = [];
+     for (const [tab, start] of starts) {
+       if (
+         !tab?.isConnected ||
+@@ -3808,6 +3852,11 @@ export class PersonalGroupsUI {
+             marginInlineStart: computed.marginInlineStart,
+             marginInlineEnd: computed.marginInlineEnd,
+           };
++      targets.push({ tab, start, targetSize, fullPadding });
++    }
++    const records = [];
++    const animations = [];
++    for (const { tab, start, targetSize, fullPadding } of targets) {
+       const snapshot = this.#captureInlineStyle(tab);
+       const style = tab.style;
+       style.transition = "none";
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index a0a88e5c4fa1..23a29f9d0741 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -101,6 +101,7 @@ class PersonalTabGroupsManager {
+     this._originalAddTab = null;
+     this._originalAddTabSplitView = null;
+     this._originalMoveTabToSplitView = null;
++    this._originalDuplicateTab = null;
+     this._containerObserver = null;
+     this.privateTabs = null;
+     this._reopenQueue = Promise.resolve();
+@@ -1770,6 +1771,37 @@ class PersonalTabGroupsManager {
+     if (!tab.isConnected || tab.closing) {
+       return null;
+     }
++    const sameGroup = Boolean(destGroup && destGroup === sourceGroup);
++    const sourceStackId = getTabStackId(tab);
++    const sourceStack = sourceStackId
++      ? lookupStackById(sourceGroup, sourceStackId)
++      : null;
++    const keepStack = Boolean(
++      sourceStack && sameGroup && normalizedTarget !== PRIVATE_CONTAINER_ID
++    );
++    let stackLeaveReference = null;
++    if (sourceStack && sameGroup && !keepStack) {
++      const members = getTabsForStack(sourceGroup, sourceStackId).filter(
++        member =>
++          member !== tab &&
++          member?.isConnected &&
++          member.parentNode === sourceGroup
++      );
++      let anchor = members.length ? members[members.length - 1] : null;
++      if (!anchor) {
++        anchor =
++          [...sourceGroup.children].find(
++            child =>
++              child.classList?.contains("personal-stack-header") &&
++              child.dataset.stackId === sourceStackId
++          ) || null;
++      }
++      if (anchor?.parentNode === sourceGroup) {
++        stackLeaveReference = anchor.nextSibling;
++      } else {
++        stackLeaveReference = tab.nextSibling;
++      }
++    }
+     let state = {};
+     try {
+       state = JSON.parse(SessionStore.getTabState(tab));
+@@ -1794,7 +1826,6 @@ class PersonalTabGroupsManager {
+     }
+     delete state.pinned;
+     const sourceTabIndex = tab.index;
+-    const sameGroup = Boolean(destGroup && destGroup === sourceGroup);
+     let newTab = null;
+     this.suppressEvents++;
+     this.switching = true;
+@@ -1813,9 +1844,22 @@ class PersonalTabGroupsManager {
+       if (destGroup?.isConnected && newTab.group !== destGroup) {
+         destGroup.addTabs([newTab]);
+       }
+-      if (sameGroup && tab.isConnected && tab.group === destGroup) {
++      if (
++        sameGroup &&
++        tab.isConnected &&
++        tab.group === destGroup &&
++        newTab.parentNode === destGroup
++      ) {
++        const insertReference =
++          sourceStack && !keepStack ? stackLeaveReference : tab;
+         try {
+-          destGroup.insertBefore(newTab, tab);
++          if (
++            insertReference === null ||
++            (insertReference?.parentNode === destGroup &&
++              insertReference !== newTab)
++          ) {
++            destGroup.insertBefore(newTab, insertReference);
++          }
+         } catch (error) {
+           // Keep the native insertion position if the DOM move is rejected.
+         }
+@@ -1832,6 +1876,9 @@ class PersonalTabGroupsManager {
+       }
+       newTab.removeAttribute("personal-sync-id");
+       newTab.removeAttribute(ATTR_STACK_ID);
++      if (keepStack && sourceStackId) {
++        setTabStackId(newTab, sourceStackId);
++      }
+       if (normalizedTarget === PRIVATE_CONTAINER_ID) {
+         markPrivateTab(newTab);
+         this.privateTabs?.markTabPrivate(newTab);
+@@ -1849,6 +1896,10 @@ class PersonalTabGroupsManager {
+           skipPermitUnload: true,
+         });
+       }
++      if (sourceStack && sourceGroup?.isConnected) {
++        cleanupGroupStacks(sourceGroup);
++        this.#ensureStackContiguous(sourceGroup, sourceStackId);
++      }
+       if (destGroup?.isConnected) {
+         this.lastTabByGroup.set(
+           destGroup.id,
+@@ -2150,6 +2201,59 @@ class PersonalTabGroupsManager {
+     };
+   }
+ 
++  #installDuplicateTabOverride() {
++    if (this._originalDuplicateTab || !gBrowser.duplicateTab) {
++      return;
++    }
++    this._originalDuplicateTab = gBrowser.duplicateTab;
++    gBrowser.duplicateTab = (aTab, aRestoreTabImmediately, options) => {
++      const newTab = this._originalDuplicateTab.call(
++        gBrowser,
++        aTab,
++        aRestoreTabImmediately,
++        options
++      );
++      if (newTab && !Number.isFinite(options?.tabIndex)) {
++        this.placeDuplicatedTabInStack(aTab, newTab);
++      }
++      return newTab;
++    };
++  }
++
++  placeDuplicatedTabInStack(sourceTab, newTab) {
++    const stackId = getTabStackId(sourceTab);
++    const group = sourceTab?.group;
++    if (
++      !stackId ||
++      !group?.isConnected ||
++      !newTab?.isConnected ||
++      newTab === sourceTab ||
++      newTab.group !== group ||
++      !isStackableTab(newTab) ||
++      !lookupStackById(group, stackId)
++    ) {
++      return false;
++    }
++    setTabStackId(newTab, stackId);
++    try {
++      if (
++        sourceTab.parentNode === group &&
++        newTab.parentNode === group &&
++        sourceTab.nextSibling !== newTab
++      ) {
++        group.insertBefore(newTab, sourceTab.nextSibling);
++      }
++    } catch (error) {
++      console.error(
++        "PersonalTabGroups: cannot place duplicate folder tab",
++        error
++      );
++    }
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++    this.#notifyStacksChanged(group);
++    return true;
++  }
++
+   #installAddTabOverride() {
+     if (this._originalAddTab) {
+       return;
+@@ -2562,6 +2666,7 @@ class PersonalTabGroupsManager {
+     this.ui.init();
+     this.#installMoveTabOverrides();
+     this.#installAddTabOverride();
++    this.#installDuplicateTabOverride();
+     this.#installSplitViewGuards();
+     this.#attachContainerObserver();
+     this.#applyUiFontSize();
+@@ -2829,6 +2934,10 @@ class PersonalTabGroupsManager {
+       gBrowser.addTab = this._originalAddTab;
+       this._originalAddTab = null;
+     }
++    if (this._originalDuplicateTab) {
++      gBrowser.duplicateTab = this._originalDuplicateTab;
++      this._originalDuplicateTab = null;
++    }
+     if (this._originalAddTabSplitView) {
+       gBrowser.addTabSplitView = this._originalAddTabSplitView;
+       this._originalAddTabSplitView = null;
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index 657b2919e560..b45f5d5d45d5 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -1341,11 +1341,16 @@ var TabContextMenu = {
+   },
+   duplicateSelectedTabs() {
+     let newIndex = this.contextTabs.at(-1).index + 1;
++    const personalGroups = window.PersonalTabGroups;
+     for (let tab of this.contextTabs) {
+       let newTab = SessionStore.duplicateTab(window, tab);
+       if (tab.group) {
+         Glean.tabgroup.tabInteractions.duplicate.add();
+       }
++      if (personalGroups?.placeDuplicatedTabInStack?.(tab, newTab)) {
++        newIndex++;
++        continue;
++      }
+       gBrowser.moveTabTo(newTab, { tabIndex: newIndex++ });
+     }
+   },

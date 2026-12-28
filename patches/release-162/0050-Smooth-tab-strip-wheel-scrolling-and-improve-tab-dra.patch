@@ -1,0 +1,647 @@
+From 2bc8a6b4239165b76c60f2b9be84c4560d65244d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 01:44:42 +0300
+Subject: [PATCH 050/158] Smooth tab-strip wheel scrolling and improve tab
+ dragging UX
+
+Tab strip: scroll arrows only scroll on click/hold (hover no longer scrolls); wheel scrolling now eases about one tab per notch, accumulates/retargets on rapid ticks, scales pixel deltas proportionally, and cancels pending arrow snaps. Dragging: replace the captured page thumbnail with a lightweight tab ghost, add an accent insertion marker that tracks the final drop boundary, shorten the dragover transition, lower moveOverThresholdPercent to 50, and remove the native drag-to-create tab groups UI/pref default in personal-groups mode.
+---
+ browser/app/profile/firefox.js                |   4 +-
+ .../preferences/config/tabs-browsing.mjs      |   4 -
+ .../tabbrowser/content/drag-and-drop.mjs      | 243 +++++++++++++-----
+ .../components/tabbrowser/content/tabs.mjs    | 165 ++++++++++++
+ browser/themes/shared/tabbrowser/tabs.css     |  34 ++-
+ 5 files changed, 377 insertions(+), 73 deletions(-)
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 7838dc8d30c0..b33077cdb5f2 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1266,12 +1266,12 @@ pref("browser.tabs.groups.smart.clusterMethod", "AGGLOMERATIVE");
+ pref("browser.tabs.groups.smart.agglomerativeThresholdInt", 650);
+ pref("browser.tabs.groups.smart.optin", false);
+ 
+-pref("browser.tabs.dragDrop.createGroup.enabled", true);
++pref("browser.tabs.dragDrop.createGroup.enabled", false);
+ pref("browser.tabs.dragDrop.createGroup.delayMS", 240);
+ pref("browser.tabs.dragDrop.expandGroup.delayMS", 350);
+ pref("browser.tabs.dragDrop.selectTab.delayMS", 350);
+ pref("browser.tabs.dragDrop.pinInteractionCue.delayMS", 500);
+-pref("browser.tabs.dragDrop.moveOverThresholdPercent", 80);
++pref("browser.tabs.dragDrop.moveOverThresholdPercent", 50);
+ 
+ pref("browser.tabs.firefox-view.logLevel", "Warn");
+ 
+diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/components/preferences/config/tabs-browsing.mjs
+index f64873d94414..655374797802 100644
+--- a/browser/components/preferences/config/tabs-browsing.mjs
++++ b/browser/components/preferences/config/tabs-browsing.mjs
+@@ -680,10 +680,6 @@ SettingGroupManager.registerGroups({
+             id: "tabGroupSuggestions",
+             l10nId: "settings-tabs-show-group-and-tab-suggestions",
+           },
+-          {
+-            id: "tabGroupDragToCreate",
+-            l10nId: "settings-tabs-drag-to-create-tab-groups",
+-          },
+           {
+             id: "showTabsInTaskbar",
+             l10nId: "show-tabs-in-taskbar",
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index 619d5edbaf4a..59347037c258 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -16,7 +16,6 @@ const lazy = XPCOMUtils.declareLazy({
+   AppConstants: "resource://gre/modules/AppConstants.sys.mjs",
+   OpenInTabsUtils:
+     "moz-src:///browser/components/tabbrowser/OpenInTabsUtils.sys.mjs",
+-  PageThumbs: "resource://gre/modules/PageThumbs.sys.mjs",
+   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+ });
+ 
+@@ -56,6 +55,42 @@ const elementToMove = element => {
+   throw new Error(`Element "${element.tagName}" is not expected to move`);
+ };
+ 
++/**
++ * Extract the 2D translation (in CSS pixels) from a CSS transform value.
++ *
++ * @param {string} value
++ * @returns {{ x: number, y: number }}
++ */
++function getTransformTranslation(value) {
++  if (!value || value == "none") {
++    return { x: 0, y: 0 };
++  }
++  let match = value.match(/^matrix\(([^)]+)\)$/);
++  if (match) {
++    let parts = match[1].split(",").map(parseFloat);
++    return { x: parts[4] || 0, y: parts[5] || 0 };
++  }
++  match = value.match(/^matrix3d\(([^)]+)\)$/);
++  if (match) {
++    let parts = match[1].split(",").map(parseFloat);
++    return { x: parts[12] || 0, y: parts[13] || 0 };
++  }
++  match = value.match(/^translateX\(([^)]+)\)$/);
++  if (match) {
++    return { x: parseFloat(match[1]) || 0, y: 0 };
++  }
++  match = value.match(/^translateY\(([^)]+)\)$/);
++  if (match) {
++    return { x: 0, y: parseFloat(match[1]) || 0 };
++  }
++  match = value.match(/^translate\(([^)]+)\)$/);
++  if (match) {
++    let parts = match[1].split(",").map(parseFloat);
++    return { x: parts[0] || 0, y: parts[1] || 0 };
++  }
++  return { x: 0, y: 0 };
++}
++
+ // How often to verify that moving-tab mode still has a drag session backing
+ // it.
+ const STALE_DRAG_CHECK_INTERVAL_MS = 1000;
+@@ -888,6 +923,7 @@ export class TabDragAndDrop {
+     }
+     this._clearDragOverGroupingTimer();
+     this.#resetPinnedDropIndicator();
++    this.#hideDropMarker();
+     this._tabbrowserTabs.removeAttribute("movingtab-group");
+     this._tabbrowserTabs.removeAttribute("movingtab-ungroup");
+     this._tabbrowserTabs.removeAttribute("movingtab-addToGroup");
+@@ -1304,81 +1340,56 @@ export class TabDragAndDrop {
+     // node to deliver the `dragend` event.  See bug 1345473.
+     dt.addElement(tab);
+ 
+-    // Create a canvas to which we capture the current tab.
+-    // Until canvas is HiDPI-aware (bug 780362), we need to scale the desired
+-    // canvas size (in CSS pixels) to the window's backing resolution in order
+-    // to get a full-resolution drag image for use on HiDPI displays.
++    // Use a lightweight tab-shaped ghost as the OS drag image rather than a
++    // captured page screenshot thumbnail. Thumbnail capture ignored the hover
++    // preview setting and caused an async image update at drag start.
+     let scale = window.devicePixelRatio;
+-    let canvas = this._tabbrowserTabs._dndCanvas;
+-    if (!canvas) {
+-      this._tabbrowserTabs._dndCanvas = canvas = document.createElementNS(
+-        "http://www.w3.org/1999/xhtml",
+-        "canvas"
+-      );
+-      canvas.style.width = "100%";
+-      canvas.style.height = "100%";
+-      canvas.mozOpaque = true;
+-    }
+-
+-    canvas.width = 160 * scale;
+-    canvas.height = 90 * scale;
+-    let toDrag = canvas;
++    let toDrag;
+     let dragImageOffset = -16;
+     let splitViewTab;
+     if (isSplitViewWrapper(tab)) {
+       splitViewTab = tab.tabs.find(t => t.selected);
+     }
+-    let browser = splitViewTab
+-      ? splitViewTab.linkedBrowser
+-      : isTab(tab) && tab.linkedBrowser;
+     if (isTabGroupLabel(tab)) {
+       toDrag = tab;
+-    } else if (gMultiProcessBrowser) {
+-      var context = canvas.getContext("2d");
+-      context.fillStyle = "white";
+-      context.fillRect(0, 0, canvas.width, canvas.height);
+-
+-      let captureListener;
+-      let platform = lazy.AppConstants.platform;
+-      // On Windows and Mac we can update the drag image during a drag
+-      // using updateDragImage. On Linux, we can use a panel.
+-      if (platform == "win" || platform == "macosx") {
+-        captureListener = function () {
+-          dt.updateDragImage(canvas, dragImageOffset, dragImageOffset);
+-        };
+-      } else {
+-        // Create a panel to use it in setDragImage
+-        // which will tell xul to render a panel that follows
+-        // the pointer while a dnd session is on.
+-        if (!this._tabbrowserTabs._dndPanel) {
+-          this._tabbrowserTabs._dndCanvas = canvas;
+-          this._tabbrowserTabs._dndPanel = document.createXULElement("panel");
+-          this._tabbrowserTabs._dndPanel.className = "dragfeedback-tab";
+-          this._tabbrowserTabs._dndPanel.setAttribute("type", "drag");
+-          let wrapper = document.createElementNS(
+-            "http://www.w3.org/1999/xhtml",
+-            "div"
+-          );
+-          wrapper.style.width = "160px";
+-          wrapper.style.height = "90px";
+-          wrapper.appendChild(canvas);
+-          this._tabbrowserTabs._dndPanel.appendChild(wrapper);
+-          document.documentElement.appendChild(this._tabbrowserTabs._dndPanel);
+-        }
+-        toDrag = this._tabbrowserTabs._dndPanel;
+-      }
+-      // PageThumb is async with e10s but that's fine
+-      // since we can update the image during the dnd.
+-      lazy.PageThumbs.captureToCanvas(browser, canvas)
+-        .then(captureListener)
+-        .catch(e => console.error(e));
+     } else {
+-      // For the non e10s case we can just use PageThumbs
+-      // sync, so let's use the canvas for setDragImage.
+-      lazy.PageThumbs.captureToCanvas(browser, canvas).catch(e =>
+-        console.error(e)
++      const sourceTab = splitViewTab || (isTab(tab) ? tab : null);
++      const sourceRect = elementToMove(tab).getBoundingClientRect();
++      const cssWidth = Math.round(
++        Math.min(Math.max(sourceRect.width || 160, 120), 220)
+       );
+-      dragImageOffset = dragImageOffset * scale;
++      const cssHeight = 34;
++      const canvas = document.createElementNS(
++        "http://www.w3.org/1999/xhtml",
++        "canvas"
++      );
++      canvas.width = Math.round(cssWidth * scale);
++      canvas.height = Math.round(cssHeight * scale);
++      const ctx = canvas.getContext("2d");
++      ctx.scale(scale, scale);
++      ctx.beginPath();
++      ctx.roundRect(1, 1, cssWidth - 2, cssHeight - 2, 8);
++      ctx.fillStyle = "rgba(43, 43, 51, 0.94)";
++      ctx.fill();
++      ctx.lineWidth = 1.5;
++      ctx.strokeStyle = "#b58cff";
++      ctx.stroke();
++      const label = (sourceTab?.label || tab.label || "").trim();
++      if (label) {
++        ctx.fillStyle = "#ffffff";
++        ctx.font = "13px system-ui, 'Segoe UI', sans-serif";
++        ctx.textBaseline = "middle";
++        let text = label;
++        const maxWidth = cssWidth - 20;
++        while (text.length > 1 && ctx.measureText(text).width > maxWidth) {
++          text = text.slice(0, -1);
++        }
++        if (text !== label) {
++          text = `${text.slice(0, Math.max(1, text.length - 1))}…`;
++        }
++        ctx.fillText(text, 10, cssHeight / 2);
++      }
++      toDrag = canvas;
+     }
+     dt.setDragImage(toDrag, dragImageOffset, dragImageOffset);
+ 
+@@ -2541,6 +2552,9 @@ export class TabDragAndDrop {
+       !isPinned &&
+       (!numPinned || newDropElementIndex >= numPinned)
+     ) {
++      const personalGroupsMode = Boolean(
++        this._tabbrowserTabs.ownerDocument.defaultView?.PersonalTabGroups
++      );
+       let dragOverGroupingThreshold = 1 - moveOverThreshold;
+       let groupingDelay = Services.prefs.getIntPref(
+         "browser.tabs.dragDrop.createGroup.delayMS"
+@@ -2549,6 +2563,7 @@ export class TabDragAndDrop {
+       // When dragging tab(s) over an ungrouped tab, signal to the user
+       // that dropping the tab(s) will create a new tab group.
+       let shouldCreateGroupOnDrop =
++        !personalGroupsMode &&
+         Services.prefs.getBoolPref(
+           "browser.tabs.dragDrop.createGroup.enabled"
+         ) &&
+@@ -2560,6 +2575,7 @@ export class TabDragAndDrop {
+       // When dragging tab(s) over a collapsed tab group label, signal to the
+       // user that dropping the tab(s) will add them to the group.
+       let shouldDropIntoCollapsedTabGroup =
++        !personalGroupsMode &&
+         isTabGroupLabel(dropElement) &&
+         dropElement.group.collapsed &&
+         overlapPercent > dragOverGroupingThreshold;
+@@ -2629,6 +2645,7 @@ export class TabDragAndDrop {
+       dropBefore == dragData.dropBefore &&
+       dropElement == dragData.dropElement
+     ) {
++      this.#updateDropMarker(dropElement, dropBefore);
+       return;
+     }
+ 
+@@ -2647,6 +2664,8 @@ export class TabDragAndDrop {
+       item = elementToMove(item);
+       item.style.transform = transform;
+     }
++
++    this.#updateDropMarker(dropElement, dropBefore);
+   }
+ 
+   _checkWithinPinnedContainerBounds({
+@@ -2724,6 +2743,97 @@ export class TabDragAndDrop {
+     }
+   }
+ 
++  #hideDropMarker() {
++    if (this._dropMarker) {
++      this._dropMarker.hidden = true;
++    }
++  }
++
++  #updateDropMarker(dropElement, dropBefore) {
++    let target = null;
++    if (
++      dropElement &&
++      (isTab(dropElement) ||
++        isSplitViewWrapper(dropElement) ||
++        isTabGroupLabel(dropElement))
++    ) {
++      target = dropElement;
++    } else if (dropElement?.tabs) {
++      // Dropping before/after a whole tab group: anchor the marker to the
++      // nearest visible, non-dragged tab of that group.
++      let groupTabs = dropElement.tabs.filter(
++        tab => tab.visible && !tab._dragData && !tab.hasAttribute("dragtarget")
++      );
++      if (groupTabs.length) {
++        target = dropBefore ? groupTabs[0] : groupTabs[groupTabs.length - 1];
++      }
++    }
++    if (target) {
++      this.#showDropMarker(target, dropBefore);
++    } else {
++      this.#hideDropMarker();
++    }
++  }
++
++  #ensureDropMarker() {
++    if (this._dropMarker?.isConnected) {
++      return this._dropMarker;
++    }
++    const marker = document.createElementNS(
++      "http://www.w3.org/1999/xhtml",
++      "div"
++    );
++    marker.className = "nimbus-tab-drop-marker";
++    marker.hidden = true;
++    this._tabbrowserTabs.appendChild(marker);
++    this._dropMarker = marker;
++    return marker;
++  }
++
++  /**
++   * Show the accent insertion marker at the boundary before/after a tab.
++   *
++   * @param {Element} target
++   * @param {boolean} before
++   */
++  #showDropMarker(target, before) {
++    const marker = target ? this.#ensureDropMarker() : null;
++    if (!marker || !target) {
++      this.#hideDropMarker();
++      return;
++    }
++    const targetEl = elementToMove(target);
++    const rect = targetEl.getBoundingClientRect();
++    if (!rect.width && !rect.height) {
++      this.#hideDropMarker();
++      return;
++    }
++    // Background tabs animate toward their new transform over a transition.
++    // Anchor the marker at the final boundary so it doesn't lag behind the gap
++    // when the pointer pauses right after crossing a drop threshold.
++    const currentShift = getTransformTranslation(
++      window.getComputedStyle(targetEl).transform
++    );
++    const finalShift = getTransformTranslation(targetEl.style.transform);
++    const shiftX = finalShift.x - currentShift.x;
++    const shiftY = finalShift.y - currentShift.y;
++    const containerRect = this._tabbrowserTabs.getBoundingClientRect();
++    const vertical = this._tabbrowserTabs.verticalMode;
++    marker.classList.toggle("vertical", vertical);
++    marker.hidden = false;
++    if (vertical) {
++      marker.style.left = `${rect.left - containerRect.left}px`;
++      marker.style.top = `${(before ? rect.top : rect.bottom) + shiftY - containerRect.top}px`;
++      marker.style.width = `${rect.width}px`;
++      marker.style.height = "";
++    } else {
++      marker.style.left = `${(before ? rect.left : rect.right) + shiftX - containerRect.left}px`;
++      marker.style.top = `${rect.top + shiftY - containerRect.top}px`;
++      marker.style.width = "";
++      marker.style.height = `${rect.height}px`;
++    }
++  }
++
+   #resetPinnedDropIndicator() {
+     this.#clearPinnedDropIndicatorTimer();
+     this._pinnedDropIndicator?.removeAttribute("visible");
+@@ -2867,6 +2977,7 @@ export class TabDragAndDrop {
+     );
+     let draggedTabContainer =
+       draggedTabDocument.documentGlobal.gBrowser.tabContainer;
++    this.#hideDropMarker();
+     pinnedDropIndicator?.removeAttribute("visible");
+     pinnedDropIndicator?.removeAttribute("interactive");
+     draggedTabContainer.style.maxWidth = "";
+diff --git a/browser/components/tabbrowser/content/tabs.mjs b/browser/components/tabbrowser/content/tabs.mjs
+index 3d4965385b9c..0498a396f3e5 100644
+--- a/browser/components/tabbrowser/content/tabs.mjs
++++ b/browser/components/tabbrowser/content/tabs.mjs
+@@ -53,6 +53,9 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+   /** @type {Set<MozTabbrowserTab>} */
+   #openingTabs = new Set();
+ 
++  #tabScrollAnimFrame = 0;
++  #tabScrollTarget = null;
++
+   constructor() {
+     super();
+ 
+@@ -156,6 +159,33 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+       get: () => this._tabMinWidthPref,
+     });
+ 
++    const arrowScrollbox = this.arrowScrollbox;
++    // Hovering over the scroll arrows must not scroll the tab strip; keep
++    // click-and-hold scrolling only while the primary button is pressed.
++    arrowScrollbox.on_mouseover = event => {
++      const button = event.originalTarget;
++      if (
++        button !== arrowScrollbox._scrollButtonUp &&
++        button !== arrowScrollbox._scrollButtonDown
++      ) {
++        return;
++      }
++      if (!(event.buttons & 1)) {
++        return;
++      }
++      arrowScrollbox._onButtonMouseOver(
++        button === arrowScrollbox._scrollButtonUp ? -1 : 1
++      );
++    };
++    arrowScrollbox.on_wheel = event => {
++      if (this.getAttribute("orient") === "vertical") {
++        const proto = Object.getPrototypeOf(arrowScrollbox);
++        proto?.on_wheel?.call(arrowScrollbox, event);
++        return;
++      }
++      this.#onTabStripWheel(event);
++    };
++
+     this.baseConnect();
+ 
+     this._blockDblClick = false;
+@@ -1976,10 +2006,145 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+     if (this.boundObserve) {
+       Services.prefs.removeObserver("privacy.userContext", this.boundObserve);
+     }
++    this.#stopTabStripScrollAnimation();
+     lazy.CustomizableUI.removeListener(this);
+     this.previewPanel?.forceReset();
+   }
+ 
++  #getTabStripScrollMetrics() {
++    const arrow = this.arrowScrollbox;
++    const box = arrow?.scrollbox;
++    if (!box) {
++      return null;
++    }
++    const rtl = arrow.isRTLScrollbox;
++    const max = Math.max(0, box.scrollWidth - box.clientWidth);
++    const current = Math.min(
++      Math.max(0, rtl ? -box.scrollLeft : box.scrollLeft),
++      max
++    );
++    return { arrow, box, rtl, max, current };
++  }
++
++  #setTabStripScrollPosition(metrics, position) {
++    const clamped = Math.min(Math.max(0, position), metrics.max);
++    // The tab strip scrollbox has `scroll-behavior: smooth`; use an explicit
++    // instant scroll so our rAF easing controls the motion instead of stacking
++    // native smooth-scroll animations on every frame.
++    metrics.box.scrollTo({
++      left: metrics.rtl ? -clamped : clamped,
++      behavior: "instant",
++    });
++  }
++
++  #stopTabStripScrollAnimation() {
++    if (this.#tabScrollAnimFrame) {
++      window.cancelAnimationFrame(this.#tabScrollAnimFrame);
++      this.#tabScrollAnimFrame = 0;
++    }
++  }
++
++  #onTabStripWheel(event) {
++    const arrow = this.arrowScrollbox;
++    if (!arrow?.overflowing) {
++      return;
++    }
++    const isVertical = Math.abs(event.deltaY) > Math.abs(event.deltaX);
++    const delta = isVertical ? event.deltaY : event.deltaX;
++    if (!delta) {
++      return;
++    }
++    event.stopPropagation();
++    event.preventDefault();
++    const metrics = this.#getTabStripScrollMetrics();
++    if (!metrics || metrics.max <= 0.5) {
++      return;
++    }
++    // Drop any pending arrow-button snap/scroll so it cannot fight the wheel
++    // animation.
++    if (arrow._ensureElementIsVisibleAnimationFrame) {
++      window.cancelAnimationFrame(arrow._ensureElementIsVisibleAnimationFrame);
++      arrow._ensureElementIsVisibleAnimationFrame = 0;
++    }
++    arrow._arrowScrollAnim?.stop();
++    arrow._scrollIndex = 0;
++    const tabWidth = Math.max(this._tabMinWidthPref || 76, 40);
++    let amount;
++    if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
++      amount = delta * metrics.box.clientWidth * 0.9;
++    } else if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) {
++      // A typical wheel notch is 3 lines: make it move about one tab.
++      amount = (delta / 3) * tabWidth;
++    } else {
++      // Pixel deltas (precision touchpads, smooth wheels) scroll smoothly by
++      // pixels without the old instant jump.
++      amount = delta;
++    }
++    if (metrics.rtl && !isVertical) {
++      amount = -amount;
++    }
++    const base = this.#tabScrollTarget ?? metrics.current;
++    const destination = Math.min(Math.max(0, base + amount), metrics.max);
++    if (Math.abs(destination - base) < 0.05) {
++      return;
++    }
++    this.#tabScrollTarget = destination;
++    this.#animateTabStripScroll(destination, event.deltaMode);
++  }
++
++  #animateTabStripScroll(destination, deltaMode) {
++    this.#stopTabStripScrollAnimation();
++    const metrics = this.#getTabStripScrollMetrics();
++    if (!metrics) {
++      this.#tabScrollTarget = null;
++      return;
++    }
++    const startPosition = metrics.current;
++    const distance = Math.abs(destination - startPosition);
++    const reducedMotion = window.matchMedia?.(
++      "(prefers-reduced-motion: reduce)"
++    )?.matches;
++    if (reducedMotion || distance < 0.5) {
++      this.#setTabStripScrollPosition(metrics, destination);
++      this.#tabScrollTarget = null;
++      return;
++    }
++    // A mouse-wheel notch (line mode) takes about one tab at a relaxed pace;
++    // trackpad pixel deltas stay proportional and responsive.
++    const isPixel = deltaMode === WheelEvent.DOM_DELTA_PIXEL;
++    const duration = isPixel
++      ? Math.min(200, Math.max(80, 70 + distance * 0.9))
++      : Math.min(260, Math.max(200, 150 + distance));
++    const startTime = window.performance.now();
++    const step = now => {
++      if (!this.isConnected || !this.arrowScrollbox?.isConnected) {
++        this.#tabScrollAnimFrame = 0;
++        this.#tabScrollTarget = null;
++        return;
++      }
++      const metricsNow = this.#getTabStripScrollMetrics();
++      if (!metricsNow) {
++        this.#tabScrollAnimFrame = 0;
++        this.#tabScrollTarget = null;
++        return;
++      }
++      const progress = Math.min(1, (now - startTime) / duration);
++      const eased = 1 - Math.pow(1 - progress, 3);
++      this.#setTabStripScrollPosition(
++        metricsNow,
++        startPosition + (destination - startPosition) * eased
++      );
++      if (progress < 1) {
++        this.#tabScrollAnimFrame = window.requestAnimationFrame(step);
++        return;
++      }
++      this.#tabScrollAnimFrame = 0;
++      this.#setTabStripScrollPosition(metricsNow, destination);
++      this.#tabScrollTarget = null;
++    };
++    this.#tabScrollAnimFrame = window.requestAnimationFrame(step);
++  }
++
+   updateTabSoundLabel(tab) {
+     // Add aria-label for inline audio button
+     const [unmute, mute, unblock] = gBrowser.tabLocalization.formatMessagesSync(
+diff --git a/browser/themes/shared/tabbrowser/tabs.css b/browser/themes/shared/tabbrowser/tabs.css
+index dbf6618b1cb1..23a9fb781ca0 100644
+--- a/browser/themes/shared/tabbrowser/tabs.css
++++ b/browser/themes/shared/tabbrowser/tabs.css
+@@ -73,7 +73,7 @@
+   &[lwtheme] {
+     --tab-border-color-selected: var(--lwt-tab-line-color, currentColor);
+   }
+-  --tab-dragover-transition: transform 200ms var(--animation-easing-function);
++  --tab-dragover-transition: transform 160ms var(--animation-easing-function);
+   --tab-dragover-outline-color: var(--focus-outline-color);
+   --tab-vertical-scrollbar-color: auto;
+   @media (-moz-platform: macos) {
+@@ -167,6 +167,7 @@
+ #tabbrowser-tabs {
+   /* Overriding tabbox.css */
+   border: 0;
++  position: relative;
+ 
+   /* Use a bigger flex value than the searchbar to prevent it from
+    * taking all the toolbar space. */
+@@ -320,10 +321,15 @@ tab-split-view-wrapper[dragtarget] {
+       :not(tab-group:active) > &[fadein]:not(:active, [multiselected]),
+       &[multiselected-move-together] {
+         transition: var(--tab-dragover-transition);
++        will-change: transform;
+       }
+     }
+   }
+ 
++  &[dragtarget] {
++    will-change: transform;
++  }
++
+   @media (prefers-reduced-motion: no-preference) {
+     &[tabdrop-samewindow] {
+       transition: var(--tab-dragover-transition);
+@@ -3249,6 +3255,32 @@ tab-group {
+   pointer-events: none;
+ }
+ 
++/* NimbusFox: explicit insertion marker while dragging a tab in the same window. */
++.nimbus-tab-drop-marker {
++  position: absolute;
++  z-index: 10;
++  width: 3px;
++  margin-left: -1.5px;
++  border-radius: 999px;
++  background-color: var(--color-accent-primary, #b58cff);
++  box-shadow: 0 0 7px 1px color-mix(in srgb, var(--color-accent-primary, #b58cff) 65%, transparent);
++  pointer-events: none;
++  transition:
++    left 80ms ease-out,
++    top 80ms ease-out;
++}
++
++.nimbus-tab-drop-marker[hidden] {
++  display: none;
++}
++
++.nimbus-tab-drop-marker.vertical {
++  width: auto;
++  height: 3px;
++  margin-left: 0;
++  margin-top: -1.5px;
++}
++
+ .dragfeedback-tab {
+   appearance: none;
+   opacity: 0.65;

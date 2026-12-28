@@ -1,0 +1,2170 @@
+From f2281cf593d21c27f11bf3193bba35c0253974c0 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 22 Dec 2026 18:32:00 +0300
+Subject: [PATCH 080/158] Add tab suspension exceptions, download guard and
+ group controls
+
+---
+ browser/app/profile/firefox.js                |   2 +
+ browser/base/content/main-popupset.inc.xhtml  |   6 +
+ .../CustomizableWidgets.sys.mjs               |  16 +
+ .../personal/content/personal-groups-ui.mjs   | 116 ++++-
+ .../personal/content/personal-groups.css      |  15 +
+ .../content/personal-suspend-exclusions.svg   |  10 +
+ .../personal/content/personal-sync-engine.mjs |   5 +
+ .../personal/content/personal-sync-groups.mjs |  12 +
+ .../personal/content/personal-tab-groups.mjs  |  35 ++
+ .../content/personal-tab-suspension-data.mjs  |   5 +
+ .../personal-tab-suspension-downloads.mjs     | 140 ++++++
+ .../content/personal-tab-suspension-popup.mjs | 462 ++++++++++++++++++
+ .../content/personal-tab-suspension-rules.mjs | 270 ++++++++++
+ .../content/personal-tab-suspension.mjs       | 284 ++++++++++-
+ .../personal/content/personal-tabs.css        | 141 ++++++
+ browser/components/personal/jar.mn            |   4 +
+ .../preferences/config/nimbus-fox.mjs         |  12 +
+ .../sessionstore/TabGroupState.sys.mjs        |   5 +
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |   3 +
+ browser/locales/en-US/browser/personal.ftl    |  27 +
+ browser/themes/shared/toolbarbutton-icons.css |   7 +
+ 21 files changed, 1566 insertions(+), 11 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-suspend-exclusions.svg
+ create mode 100644 browser/components/personal/content/personal-tab-suspension-downloads.mjs
+ create mode 100644 browser/components/personal/content/personal-tab-suspension-popup.mjs
+ create mode 100644 browser/components/personal/content/personal-tab-suspension-rules.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index ab01a61d414a..4bdda0fc5e7e 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1237,6 +1237,8 @@ pref("browser.personal.tabs.suspend.keepSuspendedOnSelect", false);
+ pref("browser.personal.tabs.suspend.restoreScroll", true);
+ pref("browser.personal.tabs.suspend.keepYouTubeTime", true);
+ pref("browser.personal.tabs.suspend.protectForms", true);
++pref("browser.personal.tabs.suspend.protectDownloads", true);
++pref("browser.personal.tabs.suspend.excludedDomains", "");
+ 
+ // Personal browser: native mouse gestures.
+ pref("browser.personal.gestures.enabled", true);
+diff --git a/browser/base/content/main-popupset.inc.xhtml b/browser/base/content/main-popupset.inc.xhtml
+index 41c8571a8062..b60884f19ef7 100644
+--- a/browser/base/content/main-popupset.inc.xhtml
++++ b/browser/base/content/main-popupset.inc.xhtml
+@@ -80,6 +80,9 @@
+               data-lazy-l10n-id="tab-context-unload-n-tabs"
+               data-l10n-args='{"tabCount": 1}'
+               data-alt-l10n-id="tab-context-unload-tabs"/>
++    <menuitem id="context_personalExcludeDomainTab"
++              type="checkbox"
++              hidden="true"/>
+     <menuitem id="context_personalSuspendTab"
+               data-l10n-id="personal-tab-context-suspend"
+               hidden="true"/>
+@@ -818,6 +821,9 @@
+ # read by macOS cocoa code to enable the "services" menu here:
+              showservicesmenu="true">
+ #include browser-context.inc.xhtml
++    <menuitem id="context_personalExcludeDomainPage"
++              type="checkbox"
++              hidden="true"/>
+     <menuseparator id="context_personalSuspendSeparator" hidden="true"/>
+     <menuitem id="context_personalSuspendPageTab"
+               data-l10n-id="personal-tab-context-suspend"
+diff --git a/browser/components/customizableui/CustomizableWidgets.sys.mjs b/browser/components/customizableui/CustomizableWidgets.sys.mjs
+index 8d651bd2c901..712d404b5a37 100644
+--- a/browser/components/customizableui/CustomizableWidgets.sys.mjs
++++ b/browser/components/customizableui/CustomizableWidgets.sys.mjs
+@@ -1134,6 +1134,22 @@ if (PrivateBrowsingUtils.enabled) {
+       win.PersonalTabSuspension?.suspendActiveTab();
+     },
+   });
++  CustomizableWidgets.push({
++    id: "personal-suspend-exclusions-button",
++    l10nId: "personal-toolbar-button-suspend-exclusions",
++    showInPrivateBrowsing: false,
++    onCreated(node) {
++      node.setAttribute("aria-haspopup", "dialog");
++      node.setAttribute("aria-expanded", "false");
++    },
++    onCommand(e) {
++      let win = e.target.documentGlobal;
++      const button =
++        e.currentTarget ||
++        win.document.getElementById("personal-suspend-exclusions-button");
++      win.PersonalTabSuspension?.toggleExclusionsPopup(button);
++    },
++  });
+ }
+ 
+ if (Services.prefs.getBoolPref("browser.toolbars.tab-groups.enabled", false)) {
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index a53c1e539ba6..21e2060b6919 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -34,6 +34,7 @@ const RESIZER_DRAG_THRESHOLD = 4;
+ const PINNED_DRAG_THRESHOLD = 4;
+ const CHIP_DRAG_THRESHOLD = 5;
+ const TAB_SEPARATOR_MIN_WIDTH = 110;
++const RESTORE_GROUP_CONFIRM_THRESHOLD = 5;
+ 
+ function truncateChipName(name) {
+   const chars = Array.from(name);
+@@ -2293,6 +2294,45 @@ export class PersonalGroupsUI {
+         this.#positionGroupMenu();
+       })
+     );
++    const suspension = window.PersonalTabSuspension || null;
++    if (suspension) {
++      const canFreeze = suspension.canFreezeGroup(group);
++      const restorableCount = suspension.getGroupRestorableTabs(group).length;
++      popup.append(
++        this.#createMenuItem(
++          "personal-groups-menu-freeze",
++          "Suspend group",
++          () => {
++            this.closePopups();
++            suspension.freezeGroup(group);
++          },
++          { disabled: !canFreeze }
++        )
++      );
++      popup.append(
++        this.#createMenuItem(
++          "personal-groups-menu-restore",
++          "Restore group",
++          () => {
++            this.closePopups();
++            this.#requestRestoreGroup(group, restorableCount);
++          },
++          { disabled: !restorableCount }
++        )
++      );
++    }
++    const noSuspend = this.manager.isGroupNoSuspend?.(group) || false;
++    popup.append(
++      this.#createMenuItem(
++        "personal-groups-menu-no-suspend",
++        "Do not suspend group",
++        () => {
++          this.closePopups();
++          this.manager.setGroupNoSuspend?.(group, !noSuspend);
++        },
++        { checked: noSuspend }
++      )
++    );
+     const cloudVisual = this.manager.getGroupCloudVisualState(group);
+     if (cloudVisual !== "inactive") {
+       const cloudOn = cloudVisual === "on";
+@@ -2350,12 +2390,34 @@ export class PersonalGroupsUI {
+     );
+   }
+ 
+-  #createMenuItem(l10nId, fallback, onClick) {
+-    const button = h("button", {
+-      type: "button",
+-      class: "personal-popup-menu-item",
+-      role: "menuitem",
+-    });
++  #createMenuItem(
++    l10nId,
++    fallback,
++    onClick,
++    { disabled = false, checked = null } = {}
++  ) {
++    const isCheckbox = checked !== null;
++    const button = h(
++      "button",
++      {
++        type: "button",
++        class: "personal-popup-menu-item",
++        role: isCheckbox ? "menuitemcheckbox" : "menuitem",
++        disabled,
++        "aria-disabled": disabled ? "true" : undefined,
++        "aria-checked": isCheckbox ? String(Boolean(checked)) : undefined,
++      },
++      []
++    );
++    if (isCheckbox) {
++      button.append(
++        h("span", {
++          class: "personal-popup-menu-check",
++          "aria-hidden": "true",
++          text: checked ? "✓" : "",
++        })
++      );
++    }
+     const label = h("span", { class: "personal-popup-menu-label" });
+     if (l10nId) {
+       l10n(label, l10nId, fallback);
+@@ -2366,6 +2428,9 @@ export class PersonalGroupsUI {
+     button.addEventListener("click", event => {
+       event.preventDefault();
+       event.stopPropagation();
++      if (disabled) {
++        return;
++      }
+       onClick(event);
+     });
+     return button;
+@@ -2757,6 +2822,32 @@ export class PersonalGroupsUI {
+     });
+   }
+ 
++  #requestRestoreGroup(group, suspendedCount) {
++    if (!group?.isConnected || !suspendedCount) {
++      return;
++    }
++    const suspension = window.PersonalTabSuspension;
++    if (!suspension) {
++      return;
++    }
++    if (suspendedCount <= RESTORE_GROUP_CONFIRM_THRESHOLD) {
++      suspension.restoreGroup(group);
++      return;
++    }
++    const name = this.manager.getGroupLabel(group) || "Group";
++    this.openConfirmDialog({
++      titleId: "personal-groups-dialog-restore-title",
++      titleFallback: "Restore group tabs?",
++      messageId: "personal-groups-dialog-restore-message",
++      messageFallback: `Restore group “${name}”? Suspended tabs: ${suspendedCount}. They will start loading.`,
++      messageArgs: { name, tabCount: suspendedCount },
++      confirmId: "personal-groups-dialog-restore-confirm",
++      confirmFallback: "Restore",
++      confirmStyle: "primary",
++      onConfirm: () => suspension.restoreGroup(group),
++    });
++  }
++
+   #confirmContainerChange(group, targetContainer, onConfirm) {
+     if (!group?.isConnected) {
+       return;
+@@ -2913,6 +3004,17 @@ export class PersonalGroupsUI {
+       "Show tab counts on group chips"
+     );
+     countsLabel.append(countsInput, countsText);
++    const noSuspendLabel = h("label", { class: "personal-settings-row" });
++    const noSuspendInput = h("input", {
++      type: "checkbox",
++      checked: this.manager.isGroupNoSuspend?.(group) || false,
++    });
++    const noSuspendText = l10n(
++      h("span"),
++      "personal-groups-settings-no-suspend",
++      "Do not suspend group"
++    );
++    noSuspendLabel.append(noSuspendInput, noSuspendText);
+     const footer = h("div", { class: "personal-dialog-footer" });
+     const deleteButton = l10n(
+       h("button", {
+@@ -2950,6 +3052,7 @@ export class PersonalGroupsUI {
+         this.manager.renameGroup(group, name, colors.getColor());
+         this.manager.setGroupIcon?.(group, iconPicker.getIcon());
+         this.manager.setPinnedToPanel(group, pinnedInput.checked);
++        this.manager.setGroupNoSuspend?.(group, noSuspendInput.checked);
+         this.manager.showCounts = countsInput.checked;
+         if (containerChanged) {
+           await this.manager.setGroupContainer(group, targetContainer);
+@@ -2988,6 +3091,7 @@ export class PersonalGroupsUI {
+       manageContainers,
+       pinnedLabel,
+       countsLabel,
++      noSuspendLabel,
+       footer
+     );
+     input.focus();
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index f9410acc15aa..216c8cc6669d 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1314,6 +1314,21 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   outline: none;
+ }
+ 
++.personal-popup-menu-item:disabled {
++  opacity: 0.45;
++  cursor: default;
++}
++
++.personal-popup-menu-item:disabled:hover {
++  background: transparent;
++}
++
++.personal-popup-menu-check {
++  flex: 0 0 16px;
++  width: 16px;
++  text-align: center;
++}
++
+ .personal-popup-empty {
+   padding: 8px 10px;
+   color: var(--personal-text-muted);
+diff --git a/browser/components/personal/content/personal-suspend-exclusions.svg b/browser/components/personal/content/personal-suspend-exclusions.svg
+new file mode 100644
+index 000000000000..25ebeff11148
+--- /dev/null
++++ b/browser/components/personal/content/personal-suspend-exclusions.svg
+@@ -0,0 +1,10 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
++  <g fill="none" stroke="context-stroke" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
++    <path d="M8 1.5v13M2.37 4.75l11.26 6.5M13.63 4.75 2.37 11.25"/>
++    <path d="M6.4 2.8 8 4.4l1.6-1.6M6.4 13.2 8 11.6l1.6 1.6M2.8 6.7l2.1-.55-.55-2.1M13.2 6.7l-2.1-.55.55-2.1M2.8 9.3l2.1.55-.55 2.1M13.2 9.3l-2.1.55.55 2.1"/>
++    <path d="M2.3 2.3 13.7 13.7"/>
++  </g>
++</svg>
+diff --git a/browser/components/personal/content/personal-sync-engine.mjs b/browser/components/personal/content/personal-sync-engine.mjs
+index 3d7f63b29b85..41b322a44573 100644
+--- a/browser/components/personal/content/personal-sync-engine.mjs
++++ b/browser/components/personal/content/personal-sync-engine.mjs
+@@ -60,6 +60,7 @@ function normalizeGroupFields(fields, { deleted = false, updatedAt, deviceId })
+     icon: deleted ? "" : String(fields?.icon || ""),
+     defaultLabel: deleted ? false : Boolean(fields?.defaultLabel),
+     pinnedToPanel: deleted ? true : fields?.pinnedToPanel !== false,
++    noSuspend: deleted ? false : Boolean(fields?.noSuspend),
+     order: deleted ? null : normalizeOrder(fields?.order),
+     deleted: Boolean(deleted),
+     updatedAt: numberOrZero(updatedAt),
+@@ -119,6 +120,7 @@ function cloneGroup(group) {
+       icon: "",
+       defaultLabel: false,
+       pinnedToPanel: true,
++      noSuspend: false,
+       order: null,
+       deleted: true,
+       updatedAt: numberOrZero(group.updatedAt),
+@@ -131,6 +133,7 @@ function cloneGroup(group) {
+     icon: String(group.icon || ""),
+     defaultLabel: Boolean(group.defaultLabel),
+     pinnedToPanel: group.pinnedToPanel !== false,
++    noSuspend: Boolean(group.noSuspend),
+     order: normalizeOrder(group.order),
+     deleted: false,
+     updatedAt: numberOrZero(group.updatedAt),
+@@ -302,6 +305,7 @@ function groupFieldsFromSnapshot(group) {
+     color: String(group.color || "blue"),
+     icon: String(group.icon || ""),
+     pinnedToPanel: group.pinnedToPanel !== false,
++    noSuspend: Boolean(group.noSuspend),
+     order: normalizeOrder(group.order),
+   };
+ }
+@@ -327,6 +331,7 @@ function groupFieldsEqual(group, fields) {
+     group.icon === fields.icon &&
+     group.defaultLabel === fields.defaultLabel &&
+     group.pinnedToPanel === fields.pinnedToPanel &&
++    Boolean(group.noSuspend) === fields.noSuspend &&
+     normalizeOrder(group.order) === fields.order
+   );
+ }
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 3c8dd72791e0..459ebbddaec8 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -4,6 +4,7 @@
+ 
+ import { tabsInOrder } from "chrome://browser/content/personal/personal-sync-engine.mjs";
+ import {
++  ATTR_GROUP_NO_SUSPEND,
+   ATTR_TAB_SUSPENDED,
+   getSuspendedTabTitle,
+   getSuspendedTabURL,
+@@ -320,6 +321,7 @@ export function collectLocalSnapshot(manager) {
+       pinnedToPanel: manager.isPinnedToPanel
+         ? manager.isPinnedToPanel(group)
+         : group.getAttribute(ATTR_PINNED_TO_PANEL) !== "false",
++      noSuspend: group.hasAttribute(ATTR_GROUP_NO_SUSPEND),
+       // Order is the position among synced groups, independent of local-only
+       // and container groups that stay on this device.
+       order: groups.length,
+@@ -361,6 +363,9 @@ function createCloudGroup(manager, cloudId, groupRecord) {
+     ATTR_PINNED_TO_PANEL,
+     groupRecord.pinnedToPanel === false ? "false" : "true"
+   );
++  if (groupRecord.noSuspend) {
++    group.setAttribute(ATTR_GROUP_NO_SUSPEND, "true");
++  }
+   if (cloudId === "main") {
+     group.setAttribute(ATTR_MAIN_GROUP, "true");
+   }
+@@ -392,6 +397,13 @@ function updateCloudGroup(manager, group, record, cloudId) {
+   if (group.getAttribute(ATTR_PINNED_TO_PANEL) !== pinnedValue) {
+     group.setAttribute(ATTR_PINNED_TO_PANEL, pinnedValue);
+   }
++  if (groupRecord.noSuspend) {
++    if (!group.hasAttribute(ATTR_GROUP_NO_SUSPEND)) {
++      group.setAttribute(ATTR_GROUP_NO_SUSPEND, "true");
++    }
++  } else if (group.hasAttribute(ATTR_GROUP_NO_SUSPEND)) {
++    group.removeAttribute(ATTR_GROUP_NO_SUSPEND);
++  }
+   const wantDefaultLabel = Boolean(groupRecord.defaultLabel);
+   if (wantDefaultLabel) {
+     if (!group.hasAttribute(ATTR_DEFAULT_LABEL)) {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 03472c982f7a..50cf205ba554 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -1,6 +1,7 @@
+ import { PersonalGroupsUI } from "chrome://browser/content/personal/personal-groups-ui.mjs";
+ import { PersonalSync } from "chrome://browser/content/personal/personal-sync.mjs";
+ import { PersonalPrivateTabs } from "chrome://browser/content/personal/personal-private-tabs.mjs";
++import { ATTR_GROUP_NO_SUSPEND } from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
+ import {
+   ATTR_GROUP_CONTAINER,
+   ATTR_GROUP_ICON,
+@@ -183,6 +184,40 @@ class PersonalTabGroupsManager {
+     return true;
+   }
+ 
++  isGroupNoSuspend(group) {
++    return Boolean(
++      group?.isConnected && group.hasAttribute(ATTR_GROUP_NO_SUSPEND)
++    );
++  }
++
++  setGroupNoSuspend(group, noSuspend) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    const enabled = Boolean(noSuspend);
++    if (this.isGroupNoSuspend(group) === enabled) {
++      return false;
++    }
++    if (enabled) {
++      group.setAttribute(ATTR_GROUP_NO_SUSPEND, "true");
++    } else {
++      group.removeAttribute(ATTR_GROUP_NO_SUSPEND);
++    }
++    this.sync?.notifyLocalChange();
++    this.ui?.scheduleUpdate();
++    return true;
++  }
++
++  toggleGroupNoSuspend(group) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    return this.setGroupNoSuspend(
++      group,
++      !this.isGroupNoSuspend(group)
++    );
++  }
++
+   getContainerName(containerId) {
+     try {
+       return String(
+diff --git a/browser/components/personal/content/personal-tab-suspension-data.mjs b/browser/components/personal/content/personal-tab-suspension-data.mjs
+index 4ad0426cbc97..07adae0f6c97 100644
+--- a/browser/components/personal/content/personal-tab-suspension-data.mjs
++++ b/browser/components/personal/content/personal-tab-suspension-data.mjs
+@@ -23,10 +23,15 @@ export const PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME =
+   "browser.personal.tabs.suspend.keepYouTubeTime";
+ export const PREF_TAB_SUSPEND_PROTECT_FORMS =
+   "browser.personal.tabs.suspend.protectForms";
++export const PREF_TAB_SUSPEND_PROTECT_DOWNLOADS =
++  "browser.personal.tabs.suspend.protectDownloads";
++export const PREF_TAB_SUSPEND_EXCLUDED_DOMAINS =
++  "browser.personal.tabs.suspend.excludedDomains";
+ 
+ export const ATTR_TAB_SUSPENDED = "personal-suspended";
+ export const ATTR_TAB_SUSPENDED_URL = "personal-suspended-url";
+ export const ATTR_TAB_SUSPENDED_TITLE = "personal-suspended-title";
++export const ATTR_GROUP_NO_SUSPEND = "personal-no-suspend";
+ 
+ export function getSuspendedTabURL(tab) {
+   if (!tab?.hasAttribute?.(ATTR_TAB_SUSPENDED)) {
+diff --git a/browser/components/personal/content/personal-tab-suspension-downloads.mjs b/browser/components/personal/content/personal-tab-suspension-downloads.mjs
+new file mode 100644
+index 000000000000..f352b93c81cb
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-suspension-downloads.mjs
+@@ -0,0 +1,140 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++const lazy = {};
++ChromeUtils.defineESModuleGetters(lazy, {
++  Downloads: "resource://gre/modules/Downloads.sys.mjs",
++});
++
++/**
++ * @param {object} download
++ * @returns {boolean}
++ */
++export function isUnfinishedDownload(download) {
++  if (!download) {
++    return false;
++  }
++  if (download.succeeded || download.error) {
++    return false;
++  }
++  return !download.canceled || Boolean(download.hasPartialData);
++}
++
++/**
++ * Tracks downloads that were started from a tab and are still in progress or
++ * paused, so suspension eligibility can be checked synchronously.
++ */
++export class TabDownloadGuard {
++  constructor() {
++    this._list = null;
++    this._initPromise = null;
++    this._destroyed = false;
++    // Maps an unfinished download to the top-level browsing context id of the
++    // tab it was started from.
++    this._downloads = new Map();
++    this._protectedContextIds = new Set();
++  }
++
++  init() {
++    if (this._initPromise) {
++      return this._initPromise;
++    }
++    this._initPromise = (async () => {
++      try {
++        const list = await lazy.Downloads.getList(lazy.Downloads.ALL);
++        if (this._destroyed) {
++          return;
++        }
++        this._list = list;
++        list.addView(this);
++      } catch (error) {
++        console.error(
++          "PersonalTabSuspension: cannot track downloads",
++          error
++        );
++      }
++    })();
++    return this._initPromise;
++  }
++
++  destroy() {
++    this._destroyed = true;
++    if (this._list) {
++      try {
++        this._list.removeView(this);
++      } catch (error) {
++        // The list may already be gone during shutdown.
++      }
++      this._list = null;
++    }
++    this._downloads.clear();
++    this._protectedContextIds.clear();
++  }
++
++  onDownloadAdded(download) {
++    this.#updateDownload(download);
++  }
++
++  onDownloadChanged(download) {
++    this.#updateDownload(download);
++  }
++
++  onDownloadRemoved(download) {
++    if (this._downloads.delete(download)) {
++      this.#rebuildProtectedContexts();
++    }
++  }
++
++  #updateDownload(download) {
++    const existing = this._downloads.get(download) || 0;
++    if (!isUnfinishedDownload(download)) {
++      if (this._downloads.delete(download)) {
++        this.#rebuildProtectedContexts();
++      }
++      return;
++    }
++    let contextId = existing;
++    if (!contextId) {
++      contextId = this.#resolveTopContextId(download);
++    }
++    if (contextId) {
++      if (this._downloads.get(download) !== contextId) {
++        this._downloads.set(download, contextId);
++        this.#rebuildProtectedContexts();
++      }
++    } else if (this._downloads.has(download)) {
++      this._downloads.delete(download);
++      this.#rebuildProtectedContexts();
++    }
++  }
++
++  #resolveTopContextId(download) {
++    const rawId = Number(download?.source?.browsingContextId) || 0;
++    if (!rawId) {
++      return 0;
++    }
++    try {
++      const context = BrowsingContext.get(rawId);
++      return context?.top?.id || 0;
++    } catch (error) {
++      return 0;
++    }
++  }
++
++  #rebuildProtectedContexts() {
++    this._protectedContextIds = new Set(this._downloads.values());
++  }
++
++  /**
++   * @param {MozTabbrowserTab} tab
++   * @returns {boolean}
++   */
++  isTabProtected(tab) {
++    if (!this._protectedContextIds.size) {
++      return false;
++    }
++    const contextId = tab?.linkedBrowser?.browsingContext?.id;
++    return Boolean(contextId && this._protectedContextIds.has(contextId));
++  }
++}
+diff --git a/browser/components/personal/content/personal-tab-suspension-popup.mjs b/browser/components/personal/content/personal-tab-suspension-popup.mjs
+new file mode 100644
+index 000000000000..6a5b72f9491d
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-suspension-popup.mjs
+@@ -0,0 +1,462 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* global document, window, DOMRect */
++
++import {
++  addExcludedDomain,
++  getExcludedDomains,
++  hostnameFromWebURL,
++  isUrlExcluded,
++  observeExcludedDomains,
++  removeExcludedDomain,
++} from "chrome://browser/content/personal/personal-tab-suspension-rules.mjs";
++
++const XHTML_NS = "http://www.w3.org/1999/xhtml";
++
++function h(tag, attrs = {}, children = []) {
++  const node = document.createElementNS(XHTML_NS, tag);
++  for (const [key, value] of Object.entries(attrs)) {
++    if (value === undefined || value === null || value === false) {
++      continue;
++    }
++    if (key === "class") {
++      node.className = value;
++    } else if (key === "text") {
++      node.textContent = value;
++    } else {
++      node.setAttribute(key, value === true ? "" : String(value));
++    }
++  }
++  for (const child of children) {
++    if (child !== null && child !== undefined) {
++      node.append(child);
++    }
++  }
++  return node;
++}
++
++function l10n(el, id, fallback = "", args = null) {
++  if (args) {
++    el.setAttribute("data-l10n-args", JSON.stringify(args));
++  }
++  el.setAttribute("data-l10n-id", id);
++  if (fallback) {
++    el.textContent = fallback;
++  }
++  return el;
++}
++
++export class PersonalSuspendExclusionsPopup {
++  constructor(manager) {
++    this.manager = manager;
++    this.win = manager.win;
++    this.popup = null;
++    this.anchor = null;
++    this.input = null;
++    this.addButton = null;
++    this.currentButton = null;
++    this.errorEl = null;
++    this.listEl = null;
++    this.emptyEl = null;
++    this._unsubscribe = null;
++    this._handlers = null;
++    this._destroyed = false;
++  }
++
++  get isOpen() {
++    return Boolean(this.popup && !this.popup.hidden);
++  }
++
++  init() {
++    if (this.popup || this._destroyed) {
++      return;
++    }
++    const doc = this.win.document;
++    this.popup = h(
++      "div",
++      {
++        class: "personal-groups-popup personal-suspend-exclusions-popup",
++        hidden: true,
++        role: "dialog",
++      },
++      [
++        l10n(
++          h("div", {
++            class: "personal-popup-header",
++            id: "personal-suspend-exclusions-title",
++          }),
++          "personal-suspend-exclusions-title",
++          "Suspend exceptions"
++        ),
++      ]
++    );
++    this.popup.setAttribute(
++      "aria-labelledby",
++      "personal-suspend-exclusions-title"
++    );
++
++    const form = h("div", { class: "personal-suspend-exclusions-add" });
++    this.input = h("input", {
++      type: "text",
++      class: "personal-suspend-exclusions-input",
++      placeholder: "example.com",
++      autocomplete: "off",
++      spellcheck: "false",
++    });
++    this.input.setAttribute("data-l10n-id", "personal-suspend-exclusions-input");
++    this.addButton = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-suspend-exclusions-button",
++      }),
++      "personal-suspend-exclusions-add",
++      "Add"
++    );
++    form.append(this.input, this.addButton);
++
++    this.errorEl = h("div", {
++      class: "personal-suspend-exclusions-error",
++      hidden: true,
++      role: "status",
++    });
++    this.errorEl.hidden = true;
++
++    this.currentButton = l10n(
++      h("button", {
++        type: "button",
++        class:
++          "personal-suspend-exclusions-button personal-suspend-exclusions-current",
++      }),
++      "personal-suspend-exclusions-add-current",
++      "Add current site"
++    );
++
++    this.listEl = h("div", {
++      class: "personal-suspend-exclusions-list",
++      role: "list",
++    });
++    this.emptyEl = l10n(
++      h("div", { class: "personal-suspend-exclusions-empty" }),
++      "personal-suspend-exclusions-empty",
++      "No excluded sites yet. Tabs on these sites are not suspended automatically."
++    );
++    this.emptyEl.hidden = true;
++
++    this.popup.append(
++      form,
++      this.errorEl,
++      this.currentButton,
++      this.emptyEl,
++      this.listEl
++    );
++
++    const root =
++      doc.getElementById("browser")?.parentNode ||
++      doc.body ||
++      doc.documentElement;
++    root.append(this.popup);
++
++    this.addButton.addEventListener("click", () => this.#submitInput());
++    this.input.addEventListener("keydown", event => {
++      if (event.key === "Enter") {
++        event.preventDefault();
++        this.#submitInput();
++      }
++    });
++    this.input.addEventListener("input", () => this.#clearError());
++    this.currentButton.addEventListener("click", () => this.#addCurrentSite());
++
++    this._unsubscribe = observeExcludedDomains(() => {
++      if (this.isOpen) {
++        this.refresh();
++      }
++    });
++
++    this._handlers = {
++      mousedown: event => {
++        if (!this.isOpen) {
++          return;
++        }
++        const target = event.target;
++        if (
++          this.popup.contains(target) ||
++          (this.anchor &&
++            (target === this.anchor || this.anchor.contains?.(target)))
++        ) {
++          return;
++        }
++        this.hide();
++      },
++      keydown: event => {
++        if (event.key !== "Escape" || !this.isOpen) {
++          return;
++        }
++        event.preventDefault();
++        event.stopPropagation();
++        this.hide({ restoreFocus: true });
++      },
++      blur: event => {
++        if (event.target === this.win) {
++          this.hide();
++        }
++      },
++      resize: () => {
++        if (this.isOpen) {
++          this.#positionPopup();
++        }
++      },
++      tabSelect: () => {
++        if (this.isOpen) {
++          this.#updateCurrentButton();
++        }
++      },
++    };
++  }
++
++  destroy() {
++    this._destroyed = true;
++    this.hide();
++    if (this._unsubscribe) {
++      this._unsubscribe();
++      this._unsubscribe = null;
++    }
++    this.#detachListeners();
++    this.popup?.remove();
++    this.popup = null;
++    this.input = null;
++    this.addButton = null;
++    this.currentButton = null;
++    this.errorEl = null;
++    this.listEl = null;
++    this.emptyEl = null;
++    this.anchor = null;
++  }
++
++  toggle(anchor) {
++    if (this.isOpen) {
++      this.hide({ restoreFocus: true });
++      return;
++    }
++    this.show(anchor);
++  }
++
++  show(anchor) {
++    this.init();
++    if (!this.popup) {
++      return;
++    }
++    this.anchor = anchor || null;
++    this.#clearError();
++    this.refresh();
++    this.popup.hidden = false;
++    this.#positionPopup();
++    this.#attachListeners();
++    this.anchor?.setAttribute?.("aria-expanded", "true");
++    this.input?.focus();
++  }
++
++  hide({ restoreFocus = false } = {}) {
++    if (!this.popup || this.popup.hidden) {
++      return;
++    }
++    this.popup.hidden = true;
++    this.#clearError();
++    this.#detachListeners();
++    this.anchor?.setAttribute?.("aria-expanded", "false");
++    const anchor = this.anchor;
++    this.anchor = null;
++    if (restoreFocus && anchor?.isConnected) {
++      anchor.focus?.();
++    }
++  }
++
++  refresh() {
++    if (!this.popup) {
++      return;
++    }
++    const domains = getExcludedDomains();
++    this.listEl.replaceChildren();
++    if (!domains.length) {
++      this.emptyEl.hidden = false;
++    } else {
++      this.emptyEl.hidden = true;
++      for (const domain of domains) {
++        this.listEl.append(this.#createRow(domain));
++      }
++    }
++    this.#updateCurrentButton();
++  }
++
++  handleTabSelected() {
++    if (this.isOpen) {
++      this.#updateCurrentButton();
++    }
++  }
++
++  #createRow(domain) {
++    const row = h("div", {
++      class: "personal-suspend-exclusions-row",
++      role: "listitem",
++    });
++    const label = h("span", {
++      class: "personal-suspend-exclusions-domain",
++      text: domain,
++      title: domain,
++    });
++    const remove = h("button", {
++      type: "button",
++      class: "personal-suspend-exclusions-remove",
++      text: "×",
++    });
++    l10n(remove, "personal-suspend-exclusions-remove", "", { domain });
++    remove.addEventListener("click", () => {
++      removeExcludedDomain(domain);
++      this.refresh();
++      this.input?.focus();
++    });
++    row.append(label, remove);
++    return row;
++  }
++
++  #updateCurrentButton() {
++    if (!this.currentButton) {
++      return;
++    }
++    const url = this.manager.getActiveTabPageURL?.() || "";
++    const host = hostnameFromWebURL(url);
++    const excluded = host ? isUrlExcluded(url) : false;
++    this.currentButton.disabled = !host || excluded;
++  }
++
++  #submitInput() {
++    const result = addExcludedDomain(this.input?.value || "");
++    if (!result.ok) {
++      this.#showError("personal-suspend-exclusions-invalid");
++      return;
++    }
++    if (result.duplicate) {
++      this.#showError("personal-suspend-exclusions-duplicate");
++      return;
++    }
++    this.#clearError();
++    if (this.input) {
++      this.input.value = "";
++      this.input.focus();
++    }
++    this.refresh();
++  }
++
++  #addCurrentSite() {
++    const url = this.manager.getActiveTabPageURL?.() || "";
++    const host = hostnameFromWebURL(url);
++    if (!host) {
++      return;
++    }
++    const result = addExcludedDomain(host);
++    if (!result.ok) {
++      this.#showError("personal-suspend-exclusions-invalid");
++      return;
++    }
++    if (result.duplicate) {
++      this.#showError("personal-suspend-exclusions-duplicate");
++      return;
++    }
++    this.#clearError();
++    this.refresh();
++  }
++
++  #showError(id) {
++    if (!this.errorEl) {
++      return;
++    }
++    const fallback =
++      id === "personal-suspend-exclusions-duplicate"
++        ? "This domain is already in the list"
++        : "Enter a valid domain, for example example.com";
++    l10n(this.errorEl, id, fallback);
++    this.errorEl.hidden = false;
++  }
++
++  #clearError() {
++    if (!this.errorEl) {
++      return;
++    }
++    this.errorEl.hidden = true;
++    this.errorEl.textContent = "";
++    this.errorEl.removeAttribute("data-l10n-id");
++    this.errorEl.removeAttribute("data-l10n-args");
++  }
++
++  #positionPopup() {
++    if (!this.popup) {
++      return;
++    }
++    this.popup.style.left = "0px";
++    this.popup.style.top = "0px";
++    const popupRect = this.popup.getBoundingClientRect();
++    const margin = 6;
++    let anchorRect = null;
++    try {
++      if (this.anchor?.isConnected) {
++        anchorRect = this.anchor.getBoundingClientRect();
++      }
++    } catch (error) {
++      anchorRect = null;
++    }
++    if (!anchorRect || (!anchorRect.width && !anchorRect.height)) {
++      anchorRect = DOMRect.fromRect({ x: 8, y: 48, width: 1, height: 1 });
++    }
++    let left = anchorRect.right - popupRect.width;
++    left = Math.max(
++      margin,
++      Math.min(left, this.win.innerWidth - popupRect.width - margin)
++    );
++    let top = anchorRect.bottom + margin;
++    if (top + popupRect.height > this.win.innerHeight - margin) {
++      const above = anchorRect.top - popupRect.height - margin;
++      top =
++        above >= margin
++          ? above
++          : Math.max(
++              margin,
++              this.win.innerHeight - popupRect.height - margin
++            );
++    }
++    this.popup.style.left = `${left}px`;
++    this.popup.style.top = `${top}px`;
++  }
++
++  #attachListeners() {
++    if (!this._handlers) {
++      return;
++    }
++    this.win.document.addEventListener("mousedown", this._handlers.mousedown, true);
++    this.win.addEventListener("keydown", this._handlers.keydown, true);
++    this.win.addEventListener("blur", this._handlers.blur);
++    this.win.addEventListener("resize", this._handlers.resize);
++    this.manager.gBrowser?.tabContainer?.addEventListener(
++      "TabSelect",
++      this._handlers.tabSelect
++    );
++  }
++
++  #detachListeners() {
++    if (!this._handlers) {
++      return;
++    }
++    this.win.document.removeEventListener(
++      "mousedown",
++      this._handlers.mousedown,
++      true
++    );
++    this.win.removeEventListener("keydown", this._handlers.keydown, true);
++    this.win.removeEventListener("blur", this._handlers.blur);
++    this.win.removeEventListener("resize", this._handlers.resize);
++    this.manager.gBrowser?.tabContainer?.removeEventListener(
++      "TabSelect",
++      this._handlers.tabSelect
++    );
++  }
++}
+diff --git a/browser/components/personal/content/personal-tab-suspension-rules.mjs b/browser/components/personal/content/personal-tab-suspension-rules.mjs
+new file mode 100644
+index 000000000000..b29b521a36d5
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-suspension-rules.mjs
+@@ -0,0 +1,270 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* global Services */
++
++import {
++  ATTR_GROUP_NO_SUSPEND,
++  PREF_TAB_SUSPEND_EXCLUDED_DOMAINS,
++} from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
++
++let cachedExcludedRaw = null;
++let cachedExcludedDomains = [];
++
++/**
++ * Extracts a normalized hostname from a user-entered domain or URL.
++ *
++ * @param {string} value
++ * @returns {string}
++ */
++export function normalizeDomainInput(value) {
++  let text = String(value ?? "").trim();
++  if (!text) {
++    return "";
++  }
++  if (!text.includes("://")) {
++    text = `https://${text}`;
++  }
++  let url;
++  try {
++    url = new URL(text);
++  } catch (error) {
++    return "";
++  }
++  if (url.protocol !== "http:" && url.protocol !== "https:") {
++    return "";
++  }
++  return normalizeHostname(url.hostname);
++}
++
++/**
++ * @param {string} hostname
++ * @returns {string}
++ */
++export function normalizeHostname(hostname) {
++  let host = String(hostname ?? "")
++    .trim()
++    .toLowerCase()
++    .replace(/\.+$/, "");
++  if (!host || /\s/.test(host)) {
++    return "";
++  }
++  if (host.startsWith("www.") && host.slice(4).includes(".")) {
++    host = host.slice(4);
++  }
++  return host;
++}
++
++/**
++ * Returns a normalized hostname for web page URLs; internal and local URLs
++ * have no domain and are not matched by domain rules.
++ *
++ * @param {string} url
++ * @returns {string}
++ */
++export function hostnameFromWebURL(url) {
++  let parsed;
++  try {
++    parsed = new URL(String(url ?? ""));
++  } catch (error) {
++    return "";
++  }
++  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
++    return "";
++  }
++  return normalizeHostname(parsed.hostname);
++}
++
++/**
++ * @param {string} hostname
++ * @param {string} rule
++ * @returns {boolean}
++ */
++export function domainMatchesRule(hostname, rule) {
++  const host = normalizeHostname(hostname);
++  const normalizedRule = normalizeHostname(rule);
++  if (!host || !normalizedRule) {
++    return false;
++  }
++  return host === normalizedRule || host.endsWith(`.${normalizedRule}`);
++}
++
++/**
++ * @param {string|string[]} value
++ * @returns {string[]}
++ */
++export function normalizeExcludedDomains(value) {
++  let raw = value;
++  if (typeof raw === "string") {
++    const text = raw.trim();
++    if (!text) {
++      return [];
++    }
++    try {
++      raw = JSON.parse(text);
++    } catch (error) {
++      return [];
++    }
++  }
++  if (!Array.isArray(raw)) {
++    return [];
++  }
++  const domains = new Set();
++  for (const item of raw) {
++    const host = normalizeDomainInput(String(item ?? ""));
++    if (host) {
++      domains.add(host);
++    }
++  }
++  return [...domains].sort();
++}
++
++/**
++ * @returns {string[]}
++ */
++export function getExcludedDomains() {
++  let raw = "";
++  try {
++    raw = Services.prefs.getStringPref(
++      PREF_TAB_SUSPEND_EXCLUDED_DOMAINS,
++      ""
++    );
++  } catch (error) {
++    raw = "";
++  }
++  if (raw !== cachedExcludedRaw) {
++    cachedExcludedRaw = raw;
++    cachedExcludedDomains = normalizeExcludedDomains(raw);
++  }
++  return [...cachedExcludedDomains];
++}
++
++/**
++ * @param {string[]} domains
++ */
++export function setExcludedDomains(domains) {
++  const normalized = normalizeExcludedDomains(domains);
++  Services.prefs.setStringPref(
++    PREF_TAB_SUSPEND_EXCLUDED_DOMAINS,
++    JSON.stringify(normalized)
++  );
++  cachedExcludedRaw = null;
++  cachedExcludedDomains = [];
++}
++
++/**
++ * @param {string} url
++ * @returns {boolean}
++ */
++export function isUrlExcluded(url) {
++  const host = hostnameFromWebURL(url);
++  if (!host) {
++    return false;
++  }
++  return getExcludedDomains().some(rule => domainMatchesRule(host, rule));
++}
++
++/**
++ * @param {string} input
++ * @returns {{ ok: boolean, domain: string, duplicate?: boolean }}
++ */
++export function addExcludedDomain(input) {
++  const domain = normalizeDomainInput(input);
++  if (!domain) {
++    return { ok: false, domain: "" };
++  }
++  const domains = getExcludedDomains();
++  if (domains.includes(domain)) {
++    return { ok: true, domain, duplicate: true };
++  }
++  domains.push(domain);
++  setExcludedDomains(domains);
++  return { ok: true, domain, duplicate: false };
++}
++
++/**
++ * @param {string} input
++ * @returns {boolean}
++ */
++export function removeExcludedDomain(input) {
++  const domain = normalizeDomainInput(input);
++  if (!domain) {
++    return false;
++  }
++  const domains = getExcludedDomains();
++  const next = domains.filter(item => item !== domain);
++  if (next.length === domains.length) {
++    return false;
++  }
++  setExcludedDomains(next);
++  return true;
++}
++
++/**
++ * Toggles the domain rule for a URL or domain.
++ *
++ * @param {string} input
++ * @returns {{ ok: boolean, domain: string, excluded?: boolean, duplicate?: boolean }}
++ */
++export function toggleExcludedDomain(input) {
++  const domain = normalizeDomainInput(input);
++  if (!domain) {
++    return { ok: false, domain: "" };
++  }
++  const domains = getExcludedDomains();
++  if (domains.includes(domain)) {
++    setExcludedDomains(domains.filter(item => item !== domain));
++    return { ok: true, domain, excluded: false };
++  }
++  domains.push(domain);
++  setExcludedDomains(domains);
++  return { ok: true, domain, excluded: true };
++}
++
++/**
++ * @param {string} input
++ * @returns {boolean}
++ */
++export function isDomainExcluded(input) {
++  const domain = normalizeDomainInput(input);
++  if (!domain) {
++    return false;
++  }
++  return getExcludedDomains().some(rule => domainMatchesRule(domain, rule));
++}
++
++/**
++ * Subscribes to excluded-domain preference changes.
++ *
++ * @param {() => void} callback
++ * @returns {() => void}
++ */
++export function observeExcludedDomains(callback) {
++  const observer = () => {
++    cachedExcludedRaw = null;
++    cachedExcludedDomains = [];
++    callback();
++  };
++  Services.prefs.addObserver(PREF_TAB_SUSPEND_EXCLUDED_DOMAINS, observer);
++  return () => {
++    try {
++      Services.prefs.removeObserver(
++        PREF_TAB_SUSPEND_EXCLUDED_DOMAINS,
++        observer
++      );
++    } catch (error) {
++      // Observer may already be gone.
++    }
++  };
++}
++
++/**
++ * @param {MozTabbrowserTabGroup} group
++ * @returns {boolean}
++ */
++export function isGroupNoSuspend(group) {
++  return Boolean(
++    group?.isConnected && group.hasAttribute(ATTR_GROUP_NO_SUSPEND)
++  );
++}
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index bdd09e7549d3..62bd93c50f66 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -18,8 +18,10 @@ import {
+   PREF_TAB_SUSPEND_ALLOW_AUDIO,
+   PREF_TAB_SUSPEND_ALLOW_PINNED,
+   PREF_TAB_SUSPEND_ENABLED,
++  PREF_TAB_SUSPEND_EXCLUDED_DOMAINS,
+   PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
+   PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
++  PREF_TAB_SUSPEND_PROTECT_DOWNLOADS,
+   PREF_TAB_SUSPEND_PROTECT_FORMS,
+   PREF_TAB_SUSPEND_PROTECT_PINNED_LEGACY,
+   PREF_TAB_SUSPEND_RESTORE_SCROLL,
+@@ -27,6 +29,14 @@ import {
+   PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
+   setSuspendedTabData,
+ } from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
++import { TabDownloadGuard } from "chrome://browser/content/personal/personal-tab-suspension-downloads.mjs";
++import { PersonalSuspendExclusionsPopup } from "chrome://browser/content/personal/personal-tab-suspension-popup.mjs";
++import {
++  hostnameFromWebURL,
++  isGroupNoSuspend,
++  isUrlExcluded,
++  toggleExcludedDomain,
++} from "chrome://browser/content/personal/personal-tab-suspension-rules.mjs";
+ 
+ const lazy = {};
+ ChromeUtils.defineESModuleGetters(lazy, {
+@@ -43,8 +53,10 @@ export {
+   PREF_TAB_SUSPEND_ALLOW_AUDIO,
+   PREF_TAB_SUSPEND_ALLOW_PINNED,
+   PREF_TAB_SUSPEND_ENABLED,
++  PREF_TAB_SUSPEND_EXCLUDED_DOMAINS,
+   PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
+   PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
++  PREF_TAB_SUSPEND_PROTECT_DOWNLOADS,
+   PREF_TAB_SUSPEND_PROTECT_FORMS,
+   PREF_TAB_SUSPEND_RESTORE_SCROLL,
+   PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
+@@ -54,8 +66,10 @@ const SCAN_INTERVAL_MS = 5_000;
+ const TAB_MENU_ID = "tabContextMenu";
+ const SUSPEND_MENU_ID = "context_personalSuspendTab";
+ const NATIVE_UNLOAD_MENU_ID = "context_unloadTab";
++const TAB_EXCLUDE_MENU_ID = "context_personalExcludeDomainTab";
+ const PAGE_MENU_ID = "context_personalSuspendPageTab";
+ const PAGE_MENU_SEPARATOR_ID = "context_personalSuspendSeparator";
++const PAGE_EXCLUDE_MENU_ID = "context_personalExcludeDomainPage";
+ const PLACEHOLDER_ID = "personal-tab-suspend-placeholder";
+ const PLACEHOLDER_TITLE_ID = "personal-suspend-placeholder-tab-title";
+ const PLACEHOLDER_URL_ID = "personal-suspend-placeholder-url";
+@@ -88,8 +102,10 @@ export class PersonalTabSuspensionManager {
+     this._onTabBrowserDiscarded = null;
+     this._onPopupShowing = null;
+     this._onMenuCommand = null;
++    this._onTabExcludeMenuCommand = null;
+     this._onPagePopupShowing = null;
+     this._onPageMenuCommand = null;
++    this._onPageExcludeMenuCommand = null;
+     this._onPlaceholderClick = null;
+     this._onSplitViewChanged = null;
+     this._onPrefChanged = null;
+@@ -97,6 +113,10 @@ export class PersonalTabSuspensionManager {
+     this._placeholder = null;
+     this._placeholderTitle = null;
+     this._placeholderUrl = null;
++    this._downloadGuard = new TabDownloadGuard();
++    this._exclusionsPopup = null;
++    this._tabExcludeMenuTarget = null;
++    this._pageExcludeMenuTarget = null;
+   }
+ 
+   get gBrowser() {
+@@ -225,6 +245,17 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
++  get protectDownloads() {
++    try {
++      return Services.prefs.getBoolPref(
++        PREF_TAB_SUSPEND_PROTECT_DOWNLOADS,
++        true
++      );
++    } catch (error) {
++      return true;
++    }
++  }
++
+   #migrateLegacyPrefs() {
+     try {
+       if (
+@@ -320,6 +351,23 @@ export class PersonalTabSuspensionManager {
+         };
+         menuItem.addEventListener("command", this._onMenuCommand);
+       }
++      const tabExcludeItem = this.document.getElementById(TAB_EXCLUDE_MENU_ID);
++      if (tabExcludeItem) {
++        this._onTabExcludeMenuCommand = () => {
++          const target = this._tabExcludeMenuTarget;
++          this._tabExcludeMenuTarget = null;
++          const url =
++            target?.url ||
++            (target?.tab ? this.getTabPageURL(target.tab) : "");
++          if (url) {
++            toggleExcludedDomain(url);
++          }
++        };
++        tabExcludeItem.addEventListener(
++          "command",
++          this._onTabExcludeMenuCommand
++        );
++      }
+     }
+ 
+     const pageMenu = this.document.getElementById("contentAreaContextMenu");
+@@ -341,9 +389,31 @@ export class PersonalTabSuspensionManager {
+         };
+         pageItem.addEventListener("command", this._onPageMenuCommand);
+       }
++      const pageExcludeItem = this.document.getElementById(
++        PAGE_EXCLUDE_MENU_ID
++      );
++      if (pageExcludeItem) {
++        this._onPageExcludeMenuCommand = () => {
++          const target = this._pageExcludeMenuTarget;
++          this._pageExcludeMenuTarget = null;
++          const url =
++            target?.url ||
++            (target?.tab ? this.getTabPageURL(target.tab) : "");
++          if (url) {
++            toggleExcludedDomain(url);
++          }
++        };
++        pageExcludeItem.addEventListener(
++          "command",
++          this._onPageExcludeMenuCommand
++        );
++      }
+     }
+ 
+     this.#setupPlaceholder();
++    this._downloadGuard.init();
++    this._exclusionsPopup = new PersonalSuspendExclusionsPopup(this);
++    this._exclusionsPopup.init();
+ 
+     this._onPrefChanged = (subject, topic, data) => {
+       if (data !== PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT) {
+@@ -424,6 +494,15 @@ export class PersonalTabSuspensionManager {
+     if (this.protectForms && this._dirtyFormTabs.has(tab)) {
+       return true;
+     }
++    if (isGroupNoSuspend(tab.group)) {
++      return true;
++    }
++    if (isUrlExcluded(this.getTabPageURL(tab))) {
++      return true;
++    }
++    if (this.protectDownloads && this._downloadGuard.isTabProtected(tab)) {
++      return true;
++    }
+     if (
+       !this.allowPinned &&
+       (tab.pinned || tab.hasAttribute("personal-pinned"))
+@@ -516,6 +595,13 @@ export class PersonalTabSuspensionManager {
+     if (menuItem && this._onMenuCommand) {
+       menuItem.removeEventListener("command", this._onMenuCommand);
+     }
++    const tabExcludeItem = this.document.getElementById(TAB_EXCLUDE_MENU_ID);
++    if (tabExcludeItem && this._onTabExcludeMenuCommand) {
++      tabExcludeItem.removeEventListener(
++        "command",
++        this._onTabExcludeMenuCommand
++      );
++    }
+     const pageMenu = this.document.getElementById("contentAreaContextMenu");
+     if (pageMenu && this._onPagePopupShowing) {
+       pageMenu.removeEventListener("popupshowing", this._onPagePopupShowing);
+@@ -524,6 +610,16 @@ export class PersonalTabSuspensionManager {
+     if (pageItem && this._onPageMenuCommand) {
+       pageItem.removeEventListener("command", this._onPageMenuCommand);
+     }
++    const pageExcludeItem = this.document.getElementById(PAGE_EXCLUDE_MENU_ID);
++    if (pageExcludeItem && this._onPageExcludeMenuCommand) {
++      pageExcludeItem.removeEventListener(
++        "command",
++        this._onPageExcludeMenuCommand
++      );
++    }
++    this._downloadGuard.destroy();
++    this._exclusionsPopup?.destroy();
++    this._exclusionsPopup = null;
+     if (this._placeholder) {
+       if (this._onPlaceholderClick) {
+         this._placeholder.removeEventListener("click", this._onPlaceholderClick);
+@@ -549,6 +645,8 @@ export class PersonalTabSuspensionManager {
+     this._onSplitViewChanged = null;
+     this._initialized = false;
+     this._menuCandidates = [];
++    this._tabExcludeMenuTarget = null;
++    this._pageExcludeMenuTarget = null;
+     this._tabState.clear();
+     this._dirtyFormTabs.clear();
+     this._nativePreparedState.clear();
+@@ -698,6 +796,16 @@ export class PersonalTabSuspensionManager {
+     if (!tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
+       return false;
+     }
++    if (!tab.linkedPanel && this.gBrowser.insertBrowser) {
++      try {
++        this.gBrowser.insertBrowser(tab);
++      } catch (error) {
++        console.error(
++          "PersonalTabSuspension: cannot insert lazy browser",
++          error
++        );
++      }
++    }
+     this.#ensureSuspendedState(tab);
+     let restored = false;
+     try {
+@@ -795,6 +903,7 @@ export class PersonalTabSuspensionManager {
+         // Star state is best-effort.
+       }
+     }
++    this._exclusionsPopup?.handleTabSelected();
+   }
+ 
+   #syncPlaceholderUrlBar(tab) {
+@@ -1051,6 +1160,35 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
++  /**
++   * Returns the current or saved page URL for a tab.
++   *
++   * @param {MozTabbrowserTab} tab
++   * @returns {string}
++   */
++  getTabPageURL(tab) {
++    if (!tab?.isConnected || tab.closing) {
++      return "";
++    }
++    if (tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
++      return (
++        this._tabState.get(tab)?.url ||
++        getSuspendedTabURL(tab) ||
++        this.#getTabURL(tab) ||
++        ""
++      );
++    }
++    return this.#getTabURL(tab);
++  }
++
++  getActiveTabPageURL() {
++    return this.getTabPageURL(this.gBrowser.selectedTab);
++  }
++
++  toggleExclusionsPopup(anchor) {
++    this._exclusionsPopup?.toggle(anchor);
++  }
++
+   #scheduleRestoreState(tab) {
+     const state = this._tabState.get(tab);
+     if (!state || state.restoreScheduled) {
+@@ -1160,6 +1298,20 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
++  #getContextTriggerTab(popup) {
++    const trigger = popup?.triggerNode;
++    const triggerTab =
++      trigger?.tab || trigger?.closest?.("tab") || trigger?._personalTab;
++    if (triggerTab) {
++      return triggerTab;
++    }
++    const contextMenu = this.win.TabContextMenu;
++    if (contextMenu?.contextTabs?.length) {
++      return contextMenu.contextTabs[0];
++    }
++    return this.gBrowser.selectedTab || null;
++  }
++
+   #getContextTabs(popup) {
+     const trigger = popup.triggerNode;
+     const triggerTab =
+@@ -1176,12 +1328,49 @@ export class PersonalTabSuspensionManager {
+     return this.gBrowser.selectedTab ? [this.gBrowser.selectedTab] : [];
+   }
+ 
++  #updateDomainExcludeMenuItem(item, { tab = null, url = "" } = {}) {
++    if (!item) {
++      return false;
++    }
++    const privateWindow = lazy.PrivateBrowsingUtils.isWindowPrivate(this.win);
++    const domain =
++      tab && !privateWindow && url ? hostnameFromWebURL(url) : "";
++    const visible = Boolean(
++      domain && tab?.isConnected && !tab.closing && !isPrivateTab(tab)
++    );
++    item.hidden = !visible;
++    item.disabled = !visible;
++    if (!visible) {
++      item.removeAttribute("checked");
++      return false;
++    }
++    item.setAttribute("data-l10n-id", "personal-tab-context-exclude-domain");
++    item.setAttribute("data-l10n-args", JSON.stringify({ domain }));
++    const checked = isUrlExcluded(url);
++    if (checked) {
++      item.setAttribute("checked", "true");
++    } else {
++      item.removeAttribute("checked");
++    }
++    return true;
++  }
++
+   #updateContextMenu(popup) {
+     const nativeUnload = this.document.getElementById(NATIVE_UNLOAD_MENU_ID);
+     if (nativeUnload) {
+       nativeUnload.hidden = true;
+     }
+     const menuItem = this.document.getElementById(SUSPEND_MENU_ID);
++    const excludeItem = this.document.getElementById(TAB_EXCLUDE_MENU_ID);
++    const triggerTab = this.#getContextTriggerTab(popup);
++    const triggerUrl = triggerTab ? this.getTabPageURL(triggerTab) : "";
++    const excludeVisible = this.#updateDomainExcludeMenuItem(excludeItem, {
++      tab: triggerTab,
++      url: triggerUrl,
++    });
++    this._tabExcludeMenuTarget = excludeVisible
++      ? { tab: triggerTab, url: triggerUrl }
++      : null;
+     if (!menuItem) {
+       return;
+     }
+@@ -1203,15 +1392,21 @@ export class PersonalTabSuspensionManager {
+ 
+   #updatePageContextMenu(popup) {
+     const item = this.document.getElementById(PAGE_MENU_ID);
++    const excludeItem = this.document.getElementById(PAGE_EXCLUDE_MENU_ID);
+     const separator = this.document.getElementById(PAGE_MENU_SEPARATOR_ID);
+-    if (!item) {
+-      return;
+-    }
+     const tab = this.gBrowser.selectedTab;
++    const url = tab ? this.getTabPageURL(tab) : "";
++    const excludeVisible = this.#updateDomainExcludeMenuItem(excludeItem, {
++      tab,
++      url,
++    });
++    this._pageExcludeMenuTarget = excludeVisible ? { tab, url } : null;
+     const can = !!tab && this.canSuspendTab(tab, { manual: true });
+     this._pageMenuCandidate = can ? tab : null;
+-    item.hidden = !can;
+-    item.disabled = !can;
++    if (item) {
++      item.hidden = !can;
++      item.disabled = !can;
++    }
+     if (separator) {
+       separator.hidden = !can;
+     }
+@@ -1252,6 +1447,9 @@ export class PersonalTabSuspensionManager {
+     if (this.protectForms && this._dirtyFormTabs.has(tab)) {
+       return false;
+     }
++    if (this.protectDownloads && this._downloadGuard.isTabProtected(tab)) {
++      return false;
++    }
+     if (
+       tab.hasAttribute(ATTR_TAB_SUSPENDED) ||
+       tab.hasAttribute("pending") ||
+@@ -1279,6 +1477,12 @@ export class PersonalTabSuspensionManager {
+     if (!/^(https?|file|ftp):/i.test(url)) {
+       return false;
+     }
++    if (
++      !manual &&
++      (isUrlExcluded(url) || isGroupNoSuspend(tab.group))
++    ) {
++      return false;
++    }
+     if (
+       !this.allowAudio &&
+       (tab.soundPlaying || tab.hasAttribute("soundplaying"))
+@@ -1425,6 +1629,76 @@ export class PersonalTabSuspensionManager {
+     return suspended;
+   }
+ 
++  getGroupFreezeCandidates(group) {
++    if (!group?.isConnected) {
++      return [];
++    }
++    const candidates = [];
++    for (const tab of [...(group.tabs || [])]) {
++      if (
++        !tab?.isConnected ||
++        tab.closing ||
++        tab.group !== group ||
++        tab.selected ||
++        tab.hasAttribute(ATTR_TAB_SUSPENDED)
++      ) {
++        continue;
++      }
++      if (this.canSuspendTab(tab, { manual: true })) {
++        candidates.push(tab);
++      }
++    }
++    return candidates;
++  }
++
++  canFreezeGroup(group) {
++    return this.getGroupFreezeCandidates(group).length > 0;
++  }
++
++  async freezeGroup(group) {
++    const candidates = this.getGroupFreezeCandidates(group);
++    if (!candidates.length) {
++      return 0;
++    }
++    const suspended = await this.suspendTabs(candidates, { manual: true });
++    return suspended.length;
++  }
++
++  getGroupRestorableTabs(group) {
++    if (!group?.isConnected) {
++      return [];
++    }
++    return [...(group.tabs || [])].filter(
++      tab =>
++        tab?.isConnected &&
++        !tab.closing &&
++        tab.group === group &&
++        tab.hasAttribute(ATTR_TAB_SUSPENDED)
++    );
++  }
++
++  canRestoreGroup(group) {
++    return this.getGroupRestorableTabs(group).length > 0;
++  }
++
++  restoreGroup(group) {
++    const tabs = this.getGroupRestorableTabs(group);
++    let restored = 0;
++    for (const tab of tabs) {
++      try {
++        if (this.restoreTab(tab)) {
++          restored++;
++        }
++      } catch (error) {
++        console.error(
++          "PersonalTabSuspension: cannot restore group tab",
++          error
++        );
++      }
++    }
++    return restored;
++  }
++
+   async suspendActiveTab() {
+     const tab = this.gBrowser.selectedTab;
+     if (!tab) {
+diff --git a/browser/components/personal/content/personal-tabs.css b/browser/components/personal/content/personal-tabs.css
+index 782b12a7ad92..577f20b8301c 100644
+--- a/browser/components/personal/content/personal-tabs.css
++++ b/browser/components/personal/content/personal-tabs.css
+@@ -248,6 +248,147 @@
+   pointer-events: none;
+ }
+ 
++/* Personal browser: suspend exceptions popup. */
++.personal-suspend-exclusions-popup {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  min-width: 300px;
++  max-width: min(360px, calc(100vw - 12px));
++}
++
++.personal-suspend-exclusions-add {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++}
++
++.personal-suspend-exclusions-input {
++  flex: 1 1 auto;
++  min-width: 0;
++  box-sizing: border-box;
++  height: 28px;
++  padding: 4px 8px;
++  border: 1px solid var(--personal-border);
++  border-radius: 6px;
++  background: Field;
++  color: FieldText;
++  font: inherit;
++}
++
++.personal-suspend-exclusions-input:focus-visible {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: -1px;
++}
++
++.personal-suspend-exclusions-button {
++  flex: 0 0 auto;
++  min-height: 28px;
++  padding: 4px 10px;
++  border: 1px solid var(--personal-border);
++  border-radius: 6px;
++  background: transparent;
++  color: inherit;
++  font: inherit;
++  cursor: pointer;
++}
++
++.personal-suspend-exclusions-button:hover:not(:disabled) {
++  background: var(--personal-hover);
++}
++
++.personal-suspend-exclusions-button:focus-visible {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: -1px;
++}
++
++.personal-suspend-exclusions-button:disabled {
++  opacity: 0.45;
++  cursor: default;
++}
++
++.personal-suspend-exclusions-current {
++  align-self: flex-start;
++}
++
++.personal-suspend-exclusions-error {
++  color: light-dark(#c50042, #ff9bb3);
++  font-size: 0.92em;
++}
++
++.personal-suspend-exclusions-error[hidden],
++.personal-suspend-exclusions-empty[hidden] {
++  display: none;
++}
++
++.personal-suspend-exclusions-empty {
++  padding: 4px 4px 6px;
++  color: var(--personal-text-muted);
++  font-size: 0.92em;
++  line-height: 1.35;
++}
++
++.personal-suspend-exclusions-list {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  max-height: 260px;
++  overflow-y: auto;
++}
++
++.personal-suspend-exclusions-list:empty {
++  display: none;
++}
++
++.personal-suspend-exclusions-row {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++  min-height: 28px;
++  padding: 2px 4px 2px 8px;
++  border-radius: 6px;
++}
++
++.personal-suspend-exclusions-row:hover {
++  background: var(--personal-hover);
++}
++
++.personal-suspend-exclusions-domain {
++  flex: 1 1 auto;
++  min-width: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.personal-suspend-exclusions-remove {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  flex: 0 0 auto;
++  width: 24px;
++  height: 24px;
++  padding: 0;
++  border: 0;
++  border-radius: 5px;
++  background: transparent;
++  color: inherit;
++  font: inherit;
++  font-size: 16px;
++  line-height: 1;
++  cursor: pointer;
++}
++
++.personal-suspend-exclusions-remove:hover {
++  background: color-mix(in srgb, currentColor 13%, transparent);
++}
++
++.personal-suspend-exclusions-remove:focus-visible {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: -1px;
++}
++
+ @media -moz-pref("browser.personal.tabs.style", "square") {
+   :root {
+     --tab-border-radius: 0px;
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 580423435a07..2bd9e2c8c7b8 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -6,7 +6,11 @@ browser.jar:
+   content/browser/personal/personal-tab-groups.mjs       (content/personal-tab-groups.mjs)
+   content/browser/personal/personal-tab-suspension.mjs   (content/personal-tab-suspension.mjs)
+   content/browser/personal/personal-tab-suspension-data.mjs (content/personal-tab-suspension-data.mjs)
++  content/browser/personal/personal-tab-suspension-rules.mjs (content/personal-tab-suspension-rules.mjs)
++  content/browser/personal/personal-tab-suspension-downloads.mjs (content/personal-tab-suspension-downloads.mjs)
++  content/browser/personal/personal-tab-suspension-popup.mjs (content/personal-tab-suspension-popup.mjs)
+   content/browser/personal/personal-suspended.svg        (content/personal-suspended.svg)
++  content/browser/personal/personal-suspend-exclusions.svg (content/personal-suspend-exclusions.svg)
+   content/browser/personal/personal-containers.mjs       (content/personal-containers.mjs)
+   content/browser/personal/personal-private-tabs.mjs     (content/personal-private-tabs.mjs)
+   content/browser/personal/personal-groups-ui.mjs        (content/personal-groups-ui.mjs)
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 25c7ed723f07..ea12a8363bde 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -33,6 +33,7 @@ import {
+   PREF_TAB_SUSPEND_ENABLED,
+   PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
+   PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
++  PREF_TAB_SUSPEND_PROTECT_DOWNLOADS,
+   PREF_TAB_SUSPEND_PROTECT_FORMS,
+   PREF_TAB_SUSPEND_RESTORE_SCROLL,
+   PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
+@@ -85,6 +86,7 @@ Preferences.addAll([
+   { id: PREF_TAB_SUSPEND_RESTORE_SCROLL, type: "bool" },
+   { id: PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME, type: "bool" },
+   { id: PREF_TAB_SUSPEND_PROTECT_FORMS, type: "bool" },
++  { id: PREF_TAB_SUSPEND_PROTECT_DOWNLOADS, type: "bool" },
+   { id: TAB_MIN_WIDTH_PREF, type: "int" },
+   { id: "browser.tabs.insertAfterCurrent", type: "bool" },
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+@@ -195,6 +197,11 @@ Preferences.addSetting({
+   pref: PREF_TAB_SUSPEND_PROTECT_FORMS,
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendProtectDownloads",
++  pref: PREF_TAB_SUSPEND_PROTECT_DOWNLOADS,
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabSuspendCommonHeading",
+ });
+@@ -545,6 +552,11 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-tab-suspend-protect-forms",
+         control: "moz-checkbox",
+       },
++      {
++        id: "nimbusFoxTabSuspendProtectDownloads",
++        l10nId: "personal-nimbusfox-tab-suspend-protect-downloads",
++        control: "moz-checkbox",
++      },
+     ],
+   },
+   nimbusFoxTopBar: {
+diff --git a/browser/components/sessionstore/TabGroupState.sys.mjs b/browser/components/sessionstore/TabGroupState.sys.mjs
+index 07946831cfe8..1f7202a09136 100644
+--- a/browser/components/sessionstore/TabGroupState.sys.mjs
++++ b/browser/components/sessionstore/TabGroupState.sys.mjs
+@@ -22,6 +22,8 @@
+  *   Whether this group is the active personal group workspace.
+  * @property {boolean} [personalPinnedToPanel]
+  *   Whether this group is shown as a chip on the horizontal panel.
++ * @property {boolean} [personalNoSuspend]
++ *   Whether automatic suspension is disabled for this group.
+  * @property {boolean} [personalDefaultLabel]
+  *   Whether the group label is the localized automatic default name.
+  * @property {boolean} [personalMainGroup]
+@@ -139,6 +141,9 @@ class _TabGroupState {
+     if (tabGroup.hasAttribute("personal-container-auto-label")) {
+       data.personalContainerAutoLabel = true;
+     }
++    if (tabGroup.hasAttribute("personal-no-suspend")) {
++      data.personalNoSuspend = true;
++    }
+     return data;
+   }
+ 
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 9a57574a66e2..e570b6d67b17 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4380,6 +4380,9 @@ export class Tabbrowser {
+     if (stateData.personalContainerAutoLabel) {
+       group.setAttribute("personal-container-auto-label", "true");
+     }
++    if (stateData.personalNoSuspend) {
++      group.setAttribute("personal-no-suspend", "true");
++    }
+     return group;
+   }
+ 
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index b40576480f08..2b8fee5a2459 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -10,6 +10,9 @@ personal-groups-move-cancel = Cancel
+ personal-groups-menu-move-left = Move group left
+ personal-groups-menu-move-right = Move group right
+ personal-groups-menu-move = Move tabs to…
++personal-groups-menu-freeze = Suspend group
++personal-groups-menu-restore = Restore group
++personal-groups-menu-no-suspend = Do not suspend group
+ personal-groups-menu-cloud-remove = Remove from cloud
+ personal-groups-menu-unpin-panel = Unpin from panel
+ personal-groups-menu-pin-panel = Pin to panel
+@@ -27,6 +30,7 @@ personal-groups-dialog-save = Save
+ personal-groups-dialog-settings-title = Group settings
+ personal-groups-settings-show-counts = Show tab counts on group chips
+ personal-groups-settings-pinned = Pinned to panel
++personal-groups-settings-no-suspend = Do not suspend group
+ personal-groups-dialog-close = Close
+ personal-groups-dialog-delete-title = Delete group?
+ personal-groups-dialog-delete-message = Delete group “{ $name }”? All tabs in this group will be closed.
+@@ -34,6 +38,9 @@ personal-groups-dialog-delete-confirm = Delete group
+ personal-groups-dialog-close-tabs-title = Close group tabs?
+ personal-groups-dialog-close-tabs-message = Close all tabs in “{ $name }” ({ $tabCount })? The group itself will remain.
+ personal-groups-dialog-close-tabs-confirm = Close tabs
++personal-groups-dialog-restore-title = Restore group tabs?
++personal-groups-dialog-restore-message = Restore group “{ $name }”? Suspended tabs: { $tabCount }. They will start loading.
++personal-groups-dialog-restore-confirm = Restore
+ 
+ ## Personal browser: accessible tooltips and color names
+ 
+@@ -195,6 +202,9 @@ personal-nimbusfox-tab-suspend-keep-youtube-time =
+ personal-nimbusfox-tab-suspend-protect-forms =
+     .label = Do not suspend tabs with unsaved forms
+     .description = Skip tabs that contain changed but unsubmitted input fields, including memory-pressure unloading.
++personal-nimbusfox-tab-suspend-protect-downloads =
++    .label = Do not suspend tabs with unfinished downloads
++    .description = Skip tabs that started a download that is still in progress or paused, including memory-pressure unloading.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips, and address bar display.
+@@ -505,6 +515,21 @@ personal-toolbar-button-new-private-tab =
+ personal-toolbar-button-suspend-tab =
+     .label = Suspend tab
+     .tooltiptext = Suspend the active tab
++personal-toolbar-button-suspend-exclusions =
++    .label = Suspend exceptions
++    .tooltiptext = Sites that are not suspended automatically
++personal-suspend-exclusions-title = Suspend exceptions
++personal-suspend-exclusions-input =
++    .placeholder = example.com
++    .aria-label = Site domain
++personal-suspend-exclusions-add = Add
++personal-suspend-exclusions-add-current = Add current site
++personal-suspend-exclusions-empty = No excluded sites yet. Tabs on these sites are not suspended automatically.
++personal-suspend-exclusions-remove =
++    .title = Remove { $domain } from exceptions
++    .aria-label = Remove { $domain } from exceptions
++personal-suspend-exclusions-invalid = Enter a valid domain, for example example.com
++personal-suspend-exclusions-duplicate = This domain is already in the list
+ personal-appmenuitem-new-private-tab =
+     .label = New private tab
+ personal-menu-file-new-private-tab =
+@@ -528,6 +553,8 @@ personal-tab-context-suspend =
+     .label = Suspend Tab
+ personal-tab-context-suspend-selected =
+     .label = Suspend Selected Tabs
++personal-tab-context-exclude-domain =
++    .label = Do not suspend { $domain }
+ personal-tab-suspended-tooltip = Suspended — click to restore
+ personal-tab-suspend-placeholder-title = Tab suspended
+ personal-tab-suspend-placeholder-hint = Click to restore
+diff --git a/browser/themes/shared/toolbarbutton-icons.css b/browser/themes/shared/toolbarbutton-icons.css
+index 8cc30de50274..a845bd6b77d6 100644
+--- a/browser/themes/shared/toolbarbutton-icons.css
++++ b/browser/themes/shared/toolbarbutton-icons.css
+@@ -132,6 +132,13 @@ toolbar .toolbarbutton-1 {
+   fill: currentColor;
+ }
+ 
++#personal-suspend-exclusions-button {
++  list-style-image: url("chrome://browser/content/personal/personal-suspend-exclusions.svg");
++  -moz-context-properties: fill, stroke;
++  fill: none;
++  stroke: currentColor;
++}
++
+ #find-button {
+   list-style-image: url("chrome://global/skin/icons/search-glass.svg");
+ }

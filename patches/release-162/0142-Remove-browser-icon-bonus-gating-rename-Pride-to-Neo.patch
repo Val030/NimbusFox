@@ -1,0 +1,701 @@
+From fa0bcee4f04b4a54fa045fcbd88e6ef2a5ea0a32 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 23:00:20 +0300
+Subject: [PATCH 142/158] Remove browser icon bonus gating, rename Pride to
+ Neon
+
+---
+ .../preferences/config/browser-icon.mjs       | 242 +-----------------
+ browser/components/preferences/preferences.js |   2 +-
+ .../preferences/tests/browser_browserIcon.js  | 195 ++++----------
+ .../shell/CustomIconManager.sys.mjs           |   7 -
+ .../en-US/browser/preferences/browserIcon.ftl |  28 +-
+ .../themes/shared/preferences/preferences.css |  19 --
+ 6 files changed, 60 insertions(+), 433 deletions(-)
+
+diff --git a/browser/components/preferences/config/browser-icon.mjs b/browser/components/preferences/config/browser-icon.mjs
+index 087555d7ed7c..f81f76c618ac 100644
+--- a/browser/components/preferences/config/browser-icon.mjs
++++ b/browser/components/preferences/config/browser-icon.mjs
+@@ -4,7 +4,6 @@
+ 
+ import { Preferences } from "chrome://global/content/preferences/Preferences.mjs";
+ import { SettingGroupManager } from "chrome://browser/content/preferences/config/SettingGroupManager.mjs";
+-import { DefaultBrowserHelper } from "chrome://browser/content/preferences/DefaultBrowserHelper.mjs";
+ 
+ const { XPCOMUtils } = ChromeUtils.importESModule(
+   "resource://gre/modules/XPCOMUtils.sys.mjs"
+@@ -31,100 +30,14 @@ function watchScheme(emitChange) {
+   COLOR_SCHEME_QUERY.addEventListener("change", emitChange);
+   return () => COLOR_SCHEME_QUERY.removeEventListener("change", emitChange);
+ }
+-XPCOMUtils.defineLazyServiceGetters(lazy, {
+-  WinTaskbar: ["@mozilla.org/windows-taskbar;1", Ci.nsIWinTaskbar],
+-});
+ 
+ const PREF_ICON_ID = "browser.shell.customIcon.id";
+ 
+-// The default-browser and taskbar-pin state, resolved asynchronously. The Bonus
+-// icons are unlocked only when both are true; until then they stay disabled and
+-// the header promo offers a button for each missing action.
+-let gIsDefault = false;
+-let gIsPinned = false;
+-let gIconsUnlocked = false;
+-
+-// Re-render callbacks for the elements that depend on this state (the Bonus
+-// picker, its header promo, and the promo's action buttons), so they update
+-// together when the asynchronous check resolves.
+-const gUnlockListeners = new Set();
+-
+-// Unsubscribe handle for the shared DefaultBrowserHelper poll, held while any
+-// dependent element is alive so a single subscription is shared.
+-let gPollUnsubscribe = null;
+-
+-/**
+- * Recompute the default-browser / taskbar-pin state and, if anything changed,
+- * notify every dependent element to re-render.
+- */
+-async function refreshUnlockState() {
+-  let isDefault = false;
+-  let isPinned = false;
+-  try {
+-    isDefault = DefaultBrowserHelper.isBrowserDefault;
+-    // Reach the shell service through getShellService() (rather than the raw
+-    // XPCOM component) so tests can substitute it. Call the native pin check on
+-    // .shellService directly: ShellService is a Proxy that would forward the
+-    // method but invoke it with the wrong `this`.
+-    isPinned = await window
+-      .getShellService()
+-      .shellService.isCurrentAppPinnedToTaskbar(lazy.WinTaskbar.defaultGroupId);
+-  } catch (ex) {
+-    isDefault = false;
+-    isPinned = false;
+-  }
+-  let unlocked = isDefault && isPinned;
+-  if (
+-    isDefault !== gIsDefault ||
+-    isPinned !== gIsPinned ||
+-    unlocked !== gIconsUnlocked
+-  ) {
+-    gIsDefault = isDefault;
+-    gIsPinned = isPinned;
+-    gIconsUnlocked = unlocked;
+-    for (let notify of gUnlockListeners) {
+-      notify();
+-    }
+-  }
+-}
+-
+-/**
+- * setup() helper: register a re-render callback tied to the unlock state and
+- * kick off the (async) check. Returns the teardown function.
+- *
+- * While any dependent element is alive, subscribe (once) to the shared
+- * DefaultBrowserHelper poll so the unlock state also refreshes when the default
+- * browser changes outside this sub-pane (the OS, or the General pane's "Set as
+- * default"). The taskbar-pin half is re-checked as part of refreshUnlockState.
+- *
+- * @param {Function} emitChange Callback that triggers a re-render.
+- * @returns {() => void} Teardown that removes this listener and, once the last
+- *          listener is gone, unsubscribes from the default-browser poller.
+- */
+-function watchUnlockState(emitChange) {
+-  if (!gUnlockListeners.size && DefaultBrowserHelper.canCheck) {
+-    gPollUnsubscribe =
+-      DefaultBrowserHelper.pollForDefaultChanges(refreshUnlockState);
+-  }
+-  gUnlockListeners.add(emitChange);
+-  refreshUnlockState();
+-  return () => {
+-    gUnlockListeners.delete(emitChange);
+-    if (!gUnlockListeners.size && gPollUnsubscribe) {
+-      gPollUnsubscribe();
+-      gPollUnsubscribe = null;
+-    }
+-  };
+-}
+-
+-// Re-check the default/pinned state each time the user (re-)enters the Browser
+-// icon sub-pane, so a change made outside about:settings (setting default via
+-// the OS, pinning to the taskbar) is reflected without reloading the page. The
+-// first entry is already covered by the settings' setup(); this catches
+-// re-entry. "paneBrowserIcon" is the internal name of the "browserIcon" pane.
++// Refresh the taskbar buttons each time the user (re-)enters the Browser icon
++// sub-pane, so a changed icon is reflected without reloading the page.
++// "paneBrowserIcon" is the internal name of the "browserIcon" pane.
+ document.addEventListener("paneshown", event => {
+   if (event.detail?.category === "paneBrowserIcon") {
+-    refreshUnlockState();
+     lazy.CustomIconManager.refreshTaskbarButtons();
+   }
+ });
+@@ -150,29 +63,24 @@ function iconOption(id, l10nId, preview) {
+ }
+ 
+ /**
+- * Returns the list of alternative browser icons from the catalog, as
+- * an option object that can be rendered by the moz-visual-picker.
++ * Returns the list of browser icons from the catalog, as option objects that
++ * can be rendered by the moz-visual-picker.
+  *
+- * @param {boolean} isGated
+- *   True if the gated browser icons should be returned, otherwise this
+- *   will return the non-gated icons.
+  * @returns {object[]}
+  */
+-function getOptions(isGated) {
++function getOptions() {
+   let scheme = currentScheme();
+   let options = [];
+   for (let [id, entry] of Object.entries(lazy.ICON_CATALOG)) {
+-    if (!!entry.gated == isGated) {
+-      options.push(
+-        iconOption(id, entry.l10nId, lazy.resolvePreview(entry, scheme))
+-      );
+-    }
++    options.push(
++      iconOption(id, entry.l10nId, lazy.resolvePreview(entry, scheme))
++    );
+   }
+   return options;
+ }
+ 
+ // Re-resolve each option's preview for the current color scheme, so theme-aware
+-// icons show the right variant after a theme switch. Called from the pickers'
++// icons show the right variant after a theme switch. Called from the picker's
+ // getControlConfig so it runs on every (re-)render.
+ function resolveOptionPreviews(config) {
+   let scheme = currentScheme();
+@@ -188,20 +96,10 @@ function resolveOptionPreviews(config) {
+   return config;
+ }
+ 
+-// Which ids each card owns. The active icon is a single value (the pref); each
+-// picker shows it only if it owns that id, otherwise it shows nothing selected.
+-function isBonusId(id) {
+-  return !!lazy.ICON_CATALOG[id]?.gated;
+-}
+-function isBasicId(id) {
+-  let entry = lazy.ICON_CATALOG[id];
+-  return !!entry && !entry.gated;
+-}
+-
+ /**
+  * Apply or revert the icon identified by a picker value. No pref on the picker
+  * settings: apply/revert own the side effects and update the pref themselves,
+- * which re-renders both pickers via the customIconIdPref dep.
++ * which re-renders the picker via the customIconIdPref dep.
+  *
+  * @param {string} val A catalog id, or "default" to revert.
+  */
+@@ -215,91 +113,25 @@ async function selectIcon(val) {
+ 
+ Preferences.addAll([{ id: PREF_ICON_ID, type: "string" }]);
+ 
+-// Tracks the icon pref so the pickers re-render when the active icon changes
++// Tracks the icon pref so the picker re-renders when the active icon changes
+ // (including from another window or the startup reconcile).
+ Preferences.addSetting({
+   id: "customIconIdPref",
+   pref: PREF_ICON_ID,
+ });
+ 
+-// Basic card picker: shows the active icon if it is a Basic id, else nothing.
+ Preferences.addSetting({
+   id: "customBrowserIconBasic",
+   deps: ["customIconIdPref"],
+   get(_, { customIconIdPref }) {
+     let id = customIconIdPref.value || "default";
+-    return isBasicId(id) ? id : "";
++    return lazy.ICON_CATALOG[id] ? id : "";
+   },
+   set: selectIcon,
+   setup: watchScheme,
+   getControlConfig: resolveOptionPreviews,
+ });
+ 
+-// Bonus card picker: shows the active icon if it is a Bonus id, else nothing,
+-// and disables every option until the icons are unlocked.
+-Preferences.addSetting({
+-  id: "customBrowserIconBonus",
+-  deps: ["customIconIdPref"],
+-  get(_, { customIconIdPref }) {
+-    let id = customIconIdPref.value || "default";
+-    return isBonusId(id) ? id : "";
+-  },
+-  set: selectIcon,
+-  setup(emitChange) {
+-    let stopUnlock = watchUnlockState(emitChange);
+-    let stopScheme = watchScheme(emitChange);
+-    return () => {
+-      stopUnlock();
+-      stopScheme();
+-    };
+-  },
+-  getControlConfig(config) {
+-    resolveOptionPreviews(config);
+-    for (let option of config.options) {
+-      option.disabled = !gIconsUnlocked;
+-    }
+-    return config;
+-  },
+-});
+-
+-// Header promo on the Bonus card, shown only while the icons are locked.
+-Preferences.addSetting({
+-  id: "customBrowserIconRequirement",
+-  setup: watchUnlockState,
+-  visible: () => !gIconsUnlocked,
+-});
+-
+-// Success promo on the Bonus card, shown once the icons are unlocked (the
+-// inverse of customBrowserIconRequirement). Shares watchUnlockState so it
+-// re-renders when the async default/pin check resolves.
+-Preferences.addSetting({
+-  id: "customBrowserIconUnlocked",
+-  setup: watchUnlockState,
+-  visible: () => gIconsUnlocked,
+-});
+-
+-// Action buttons in the promo header. Each is shown only while its condition is
+-// unmet, performs that single action, then re-checks state so the UI (buttons,
+-// promo, Bonus picker) updates.
+-Preferences.addSetting({
+-  id: "browserIconSetDefaultButton",
+-  setup: watchUnlockState,
+-  visible: () => !gIsDefault,
+-  async onUserClick() {
+-    await DefaultBrowserHelper.setDefaultBrowser();
+-    refreshUnlockState();
+-  },
+-});
+-Preferences.addSetting({
+-  id: "browserIconPinButton",
+-  setup: watchUnlockState,
+-  visible: () => !gIsPinned,
+-  async onUserClick() {
+-    await window.getShellService().pinToTaskbar();
+-    refreshUnlockState();
+-  },
+-});
+-
+ SettingGroupManager.registerGroups({
+   browserIconBasic: {
+     l10nId: "appearance-browser-icon-basic-group",
+@@ -309,53 +141,7 @@ SettingGroupManager.registerGroups({
+         id: "customBrowserIconBasic",
+         control: "moz-visual-picker",
+         controlAttrs: { orientation: "vertical" },
+-        options: getOptions(false /* isGated */),
+-      },
+-    ],
+-  },
+-  browserIconBonus: {
+-    l10nId: "appearance-browser-icon-bonus-group2",
+-    headingLevel: 2,
+-    items: [
+-      {
+-        id: "customBrowserIconRequirement",
+-        l10nId: "appearance-browser-icon-requirement",
+-        control: "moz-promo",
+-        controlAttrs: {
+-          imagesrc: "chrome://global/skin/illustrations/kit-holding-lock.svg",
+-          imagewidth: "small",
+-          imagedisplay: "cover",
+-        },
+-        items: [
+-          {
+-            id: "browserIconSetDefaultButton",
+-            l10nId: "appearance-browser-icon-set-default-button",
+-            control: "moz-button",
+-            slot: "actions",
+-          },
+-          {
+-            id: "browserIconPinButton",
+-            l10nId: "appearance-browser-icon-pin-button",
+-            control: "moz-button",
+-            slot: "actions",
+-          },
+-        ],
+-      },
+-      {
+-        id: "customBrowserIconUnlocked",
+-        l10nId: "appearance-browser-icon-unlocked",
+-        control: "moz-promo",
+-        controlAttrs: {
+-          imagesrc: "chrome://global/skin/illustrations/kit-confetti.svg",
+-          imagewidth: "small",
+-          imagedisplay: "cover",
+-        },
+-      },
+-      {
+-        id: "customBrowserIconBonus",
+-        control: "moz-visual-picker",
+-        controlAttrs: { orientation: "vertical" },
+-        options: getOptions(true /* isGated */),
++        options: getOptions(),
+       },
+     ],
+   },
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index 9a98576b2dd8..c7ccec5a696f 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -631,7 +631,7 @@ function init_all() {
+         parent: "appearance",
+         iconSrc: "chrome://browser/skin/sidebar/firefox.svg",
+         l10nId: "appearance-browser-icon-subpage-title",
+-        groupIds: ["browserIconBasic", "browserIconBonus"],
++        groupIds: ["browserIconBasic"],
+         module: "chrome://browser/content/preferences/config/browser-icon.mjs",
+       });
+     }
+diff --git a/browser/components/preferences/tests/browser_browserIcon.js b/browser/components/preferences/tests/browser_browserIcon.js
+index 2684836f9ecc..99674fb6023b 100644
+--- a/browser/components/preferences/tests/browser_browserIcon.js
++++ b/browser/components/preferences/tests/browser_browserIcon.js
+@@ -12,11 +12,6 @@ const { CustomIconManager, ICON_CATALOG } = ChromeUtils.importESModule(
+ 
+ const PREF_ICON_ID = "browser.shell.customIcon.id";
+ 
+-// Fake default-browser / taskbar-pin state, flipped by the stubs in the unlock
+-// task. The Bonus icons unlock only when both are true.
+-let gIsDefault = false;
+-let gIsPinned = false;
+-
+ /**
+  * Stub CustomIconManager.apply()/revert() so they only drive the icon pref
+  * (no OS calls). Returns the sinon sandbox; caller restores it.
+@@ -137,9 +132,15 @@ add_task(async function test_appearance_readout_shows_momo_description() {
+   });
+ });
+ 
+-// The sub-pane splits icons into Basic and Bonus pickers, and choosing an icon
+-// drives CustomIconManager.apply()/revert() with the right id.
+-add_task(async function test_subpane_pickers_apply_and_revert() {
++// The sub-pane offers every icon in one Standard picker with nothing locked,
++// and choosing an icon drives CustomIconManager.apply()/revert() with the
++// right id.
++add_task(async function test_subpane_picker_apply_and_revert() {
++  ok(
++    Object.values(ICON_CATALOG).every(entry => !("gated" in entry)),
++    "No catalog entry is gated"
++  );
++
+   await withBrowserIconUI(async ({ doc, win }) => {
+     let paneChange = waitForPaneChange("browserIcon", win);
+     doc.location.hash = "browserIcon";
+@@ -149,36 +150,50 @@ add_task(async function test_subpane_pickers_apply_and_revert() {
+       "customBrowserIconBasic",
+       win
+     );
+-    let bonusControl = await settingControlRenders(
+-      "customBrowserIconBonus",
+-      win
+-    );
+     let basic = basicControl.controlEl;
+-    let bonus = bonusControl.controlEl;
++    let items = [...basic.querySelectorAll("moz-visual-picker-item")];
+ 
+-    let basicValues = [...basic.querySelectorAll("moz-visual-picker-item")].map(
+-      item => item.value
++    Assert.deepEqual(
++      items.map(item => item.value),
++      [
++        "default",
++        "retro2004",
++        "retro2017",
++        "pride",
++        "minimal",
++        "kit",
++        "pixelated",
++        "momo",
++      ],
++      "Single picker offers the default plus all alternative icons"
+     );
+-    let bonusValues = [...bonus.querySelectorAll("moz-visual-picker-item")].map(
+-      item => item.value
++    ok(
++      items.every(item => !item.disabled),
++      "Every icon option is enabled immediately"
+     );
+ 
+-    Assert.deepEqual(
+-      basicValues,
+-      ["default", "retro2004", "retro2017", "pride", "minimal"],
+-      "Basic picker offers the default plus the non-gated icons"
+-    );
+-    Assert.deepEqual(
+-      bonusValues,
+-      ["kit", "pixelated", "momo"],
+-      "Bonus picker offers the gated icons"
++    for (let id of [
++      "customBrowserIconBonus",
++      "customBrowserIconRequirement",
++      "customBrowserIconUnlocked",
++      "browserIconSetDefaultButton",
++      "browserIconPinButton",
++    ]) {
++      is(getSettingControl(id, win), null, `${id} is not rendered`);
++    }
++
++    // Choosing a previously gated icon applies it without any unlock step.
++    await selectPickerValue(basic, "kit");
++    await TestUtils.waitForCondition(
++      () => CustomIconManager.apply.calledWith("kit"),
++      "apply('kit') called when the Kit icon is chosen"
+     );
+ 
+-    // Choosing a Basic icon applies it.
++    // Choosing another icon applies it.
+     await selectPickerValue(basic, "retro2004");
+     await TestUtils.waitForCondition(
+       () => CustomIconManager.apply.calledWith("retro2004"),
+-      "apply('retro2004') called when a Basic icon is chosen"
++      "apply('retro2004') called when the Retro 2004 icon is chosen"
+     );
+ 
+     // Choosing the default reverts.
+@@ -189,127 +204,3 @@ add_task(async function test_subpane_pickers_apply_and_revert() {
+     );
+   });
+ });
+-
+-// The gated Bonus icons stay locked until the browser is both the default and
+-// pinned to the taskbar.
+-add_task(async function test_bonus_icons_unlock_on_default_and_pin() {
+-  gIsDefault = false;
+-  gIsPinned = false;
+-
+-  await withBrowserIconUI(async ({ doc, win }) => {
+-    let sandbox = sinon.createSandbox();
+-    // The sub-pane reads the default-browser and taskbar-pin state through
+-    // getShellService(); override it with a fake that reports our fake state and
+-    // flips it when the buttons act, so the unlock gate never touches the OS.
+-    sandbox.stub(win, "getShellService").returns({
+-      isDefaultBrowser: () => gIsDefault,
+-      setDefaultBrowser: () => {
+-        gIsDefault = true;
+-      },
+-      pinToTaskbar: () => {
+-        gIsPinned = true;
+-      },
+-      shellService: {
+-        isCurrentAppPinnedToTaskbar: () => Promise.resolve(gIsPinned),
+-      },
+-    });
+-
+-    try {
+-      let paneChange = waitForPaneChange("browserIcon", win);
+-      doc.location.hash = "browserIcon";
+-      await paneChange;
+-
+-      let bonusControl = await settingControlRenders(
+-        "customBrowserIconBonus",
+-        win
+-      );
+-      let bonus = bonusControl.controlEl;
+-      let bonusItems = () => [
+-        ...bonus.querySelectorAll("moz-visual-picker-item"),
+-      ];
+-
+-      let promo = await settingControlRenders(
+-        "customBrowserIconRequirement",
+-        win
+-      );
+-      let unlockedPromo = await settingControlRenders(
+-        "customBrowserIconUnlocked",
+-        win
+-      );
+-      let setDefaultButton = await settingControlRenders(
+-        "browserIconSetDefaultButton",
+-        win
+-      );
+-      let pinButton = await settingControlRenders("browserIconPinButton", win);
+-
+-      // Locked: every Bonus option is disabled, the requirement promo shows,
+-      // and both action buttons are offered.
+-      ok(
+-        bonusItems().every(item => item.disabled),
+-        "Bonus options are disabled while locked"
+-      );
+-      ok(
+-        !BrowserTestUtils.isHidden(promo),
+-        "Requirement promo shown while locked"
+-      );
+-      ok(
+-        BrowserTestUtils.isHidden(unlockedPromo),
+-        "Unlocked promo hidden while locked"
+-      );
+-      ok(
+-        !BrowserTestUtils.isHidden(setDefaultButton),
+-        "Set-default button shown while not default"
+-      );
+-      ok(
+-        !BrowserTestUtils.isHidden(pinButton),
+-        "Pin button shown while not pinned"
+-      );
+-
+-      // Becoming default is not enough on its own: the icons stay locked and
+-      // only the (now satisfied) set-default button drops away. Click the button
+-      // element directly (rather than by screen coordinates) so a mid-transition
+-      // pane layout can't move it out from under a synthesized mouse event; the
+-      // setting-group's delegated handler keys off the event target's `.control`
+-      // back-reference, so wait for the button to finish rendering first.
+-      await setDefaultButton.controlEl.updateComplete;
+-      setDefaultButton.controlEl.click();
+-      await TestUtils.waitForCondition(
+-        () => BrowserTestUtils.isHidden(setDefaultButton),
+-        "Set-default button hides once the browser is default"
+-      );
+-      ok(gIsDefault, "Clicking set-default made the browser default");
+-      ok(
+-        bonusItems().every(item => item.disabled),
+-        "Bonus options remain disabled while still not pinned"
+-      );
+-      ok(
+-        !BrowserTestUtils.isHidden(promo),
+-        "Requirement promo still shown while not pinned"
+-      );
+-      ok(
+-        !BrowserTestUtils.isHidden(pinButton),
+-        "Pin button still shown while not pinned"
+-      );
+-
+-      // Pinning satisfies the last condition: the icons unlock and the promo
+-      // (with its buttons) goes away.
+-      await pinButton.controlEl.updateComplete;
+-      pinButton.controlEl.click();
+-      await TestUtils.waitForCondition(
+-        () => bonusItems().every(item => !item.disabled),
+-        "Bonus options enable once default and pinned"
+-      );
+-      ok(gIsPinned, "Clicking pin pinned the browser to the taskbar");
+-      await TestUtils.waitForCondition(
+-        () => BrowserTestUtils.isHidden(promo),
+-        "Requirement promo hidden once unlocked"
+-      );
+-      ok(
+-        !BrowserTestUtils.isHidden(unlockedPromo),
+-        "Unlocked promo shown once unlocked"
+-      );
+-    } finally {
+-      sandbox.restore();
+-    }
+-  });
+-});
+diff --git a/browser/components/shell/CustomIconManager.sys.mjs b/browser/components/shell/CustomIconManager.sys.mjs
+index 605bf063b2bd..77498a0ee39e 100644
+--- a/browser/components/shell/CustomIconManager.sys.mjs
++++ b/browser/components/shell/CustomIconManager.sys.mjs
+@@ -29,10 +29,6 @@ const kCommonShortcut = "common";
+  *     the about:settings picker; never used to apply the icon. PE resources are
+  *     not addressable by a URL, hence the separate display asset.
+  *   l10nId: Fluent id for the icon's about:settings label.
+- *   gated: if true, the icon is a "Bonus" icon, offered only once the browser is
+- *     both the default browser and pinned to the taskbar. This is purely an
+- *     about:settings policy (the UI disables the option); CustomIconManager
+- *     itself does not enforce it.
+  *
+  * Theme-aware icons (e.g. Minimal, a monochrome silhouette that's only legible
+  * against a matching background) instead carry a `variants` object keyed by
+@@ -85,19 +81,16 @@ export const ICON_CATALOG = Object.freeze({
+     iconResourceId: 1107, // IDI_CUSTOM_KIT
+     preview: "chrome://browser/content/icons/kit.ico",
+     l10nId: "appearance-browser-icon-kit",
+-    gated: true,
+   }),
+   pixelated: Object.freeze({
+     iconResourceId: 1104, // IDI_CUSTOM_PIXELATED
+     preview: "chrome://browser/content/icons/pixelated.ico",
+     l10nId: "appearance-browser-icon-pixelated",
+-    gated: true,
+   }),
+   momo: Object.freeze({
+     iconResourceId: 1105, // IDI_CUSTOM_MOMO
+     preview: "chrome://browser/content/icons/momo.ico",
+     l10nId: "appearance-browser-icon-momo",
+-    gated: true,
+   }),
+ });
+ 
+diff --git a/browser/locales/en-US/browser/preferences/browserIcon.ftl b/browser/locales/en-US/browser/preferences/browserIcon.ftl
+index 17893b7ecf14..5cd8488a642c 100644
+--- a/browser/locales/en-US/browser/preferences/browserIcon.ftl
++++ b/browser/locales/en-US/browser/preferences/browserIcon.ftl
+@@ -19,35 +19,11 @@ appearance-browser-icon-button =
+ appearance-browser-icon-subpage-title =
+     .heading = More icons
+ 
+-## Icons are organized into two groups: "Standard" and "Bonus". The icons in
+-## the "Bonus" group only become available when the user has set the browser
+-## as the default and pinned its launcher to the taskbar.
++## All available icons are listed together in one group.
+ 
+ appearance-browser-icon-basic-group =
+     .label = Standard
+ 
+-# “Bonus” rather than “Special” as these are additional icons unlocked by an
+-# action.
+-appearance-browser-icon-bonus-group2 =
+-    .label = Bonus
+-
+-##
+-
+-# “Bonus” means “additional” in this context
+-appearance-browser-icon-requirement =
+-    .message = Complete and unlock bonus fox icons to personalize { -brand-short-name }.
+-
+-# Shown in place of appearance-browser-icon-requirement once the bonus icons are
+-# unlocked (the browser is both the default and pinned to the taskbar).
+-appearance-browser-icon-unlocked =
+-    .message = You unlocked all of the bonus icons!
+-
+-appearance-browser-icon-set-default-button =
+-    .label = Set to default
+-
+-appearance-browser-icon-pin-button =
+-    .label = Pin to taskbar
+-
+ ## Icon names
+ 
+ appearance-browser-icon-default =
+@@ -60,7 +36,7 @@ appearance-browser-icon-retro2017 =
+     .label = Retro 2017
+ 
+ appearance-browser-icon-pride =
+-    .label = Pride
++    .label = Neon
+ 
+ appearance-browser-icon-minimal =
+     .label = Minimal
+diff --git a/browser/themes/shared/preferences/preferences.css b/browser/themes/shared/preferences/preferences.css
+index 8ecb7de13a13..38d87e954979 100644
+--- a/browser/themes/shared/preferences/preferences.css
++++ b/browser/themes/shared/preferences/preferences.css
+@@ -839,25 +839,6 @@ richlistitem .text-link:hover {
+   --visual-picker-item-padding: var(--space-large);
+ }
+ 
+-.browser-icon-item[disabled] {
+-  pointer-events: none;
+-  opacity: var(--button-opacity-disabled);
+-  position: relative;
+-
+-  /* Gated (Bonus) icons are disabled until unlocked (default browser + pinned);
+-   while locked, show a lock pinned to the trailing edge of the item. */
+-  &::after {
+-    content: url("chrome://global/skin/icons/security.svg");
+-    -moz-context-properties: fill;
+-    fill: currentColor;
+-    position: absolute;
+-    height: var(--icon-size);
+-    width: var(--icon-size);
+-    inset-inline-end: var(--space-large);
+-    inset-block-start: 50%;
+-    transform: translateY(-50%);
+-  }
+-}
+ /** Browser icon picker END **/
+ 
+ /** SRD rows control for Homepage START **/

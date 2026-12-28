@@ -1,0 +1,304 @@
+From 68dcab29f395cc9a9184133aad1964ece40a3c04 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 23:16:27 +0300
+Subject: [PATCH 067/158] Fix tab group creation/order and use checkboxes in
+ NimbusFox settings
+
+---
+ .../personal/content/personal-sync-groups.mjs | 50 ++++++++++----
+ .../personal/content/personal-tab-groups.mjs  | 66 +++++++++++--------
+ .../preferences/config/nimbus-fox.mjs         | 20 +++---
+ 3 files changed, 89 insertions(+), 47 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 7eeaec446281..38ce410fa576 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -376,11 +376,13 @@ function reconcileGroupTabs(manager, group, record) {
+       try {
+         created = gBrowser.addTrustedTab(url || "about:blank", {
+           inBackground: true,
++          tabGroup: group,
+         });
+       } catch (error) {
+         try {
+           created = gBrowser.addTrustedTab("about:blank", {
+             inBackground: true,
++            tabGroup: group,
+           });
+         } catch (fallbackError) {
+           created = null;
+@@ -394,7 +396,9 @@ function reconcileGroupTabs(manager, group, record) {
+         created.setAttribute(ATTR_PINNED, "true");
+       }
+       try {
+-        group.addTabs([created]);
++        if (created.group !== group) {
++          group.addTabs([created]);
++        }
+       } catch (error) {
+         removeTabQuietly(created);
+         continue;
+@@ -443,16 +447,40 @@ function reconcileGroupTabs(manager, group, record) {
+         removeTabQuietly(tab);
+       }
+     }
+-    // Re-append in remote order. The group element supports direct tab DOM
+-    // moves (the same mechanism used for pinned tab reordering).
+-    for (const tab of orderedTabs) {
+-      if (!tab?.isConnected) {
+-        continue;
+-      }
+-      try {
+-        group.appendChild(tab);
+-      } catch (error) {
+-        // Keep current order if the native group rejects the move.
++    const currentSynced = [...group.tabs].filter(tab =>
++      desiredIds.has(tab.getAttribute(ATTR_SYNC_ID))
++    );
++    const alreadyOrdered =
++      currentSynced.length === orderedTabs.length &&
++      currentSynced.every((tab, index) => tab === orderedTabs[index]);
++    if (!alreadyOrdered) {
++      // Reorder only the synced tabs, moving a tab right after its predecessor
++      // when needed. Unsynced tabs (new tab page, blank tabs, container tabs,
++      // closes in progress) stay in place instead of drifting to the front.
++      let previous = null;
++      for (const tab of orderedTabs) {
++        if (!tab?.isConnected || tab.group !== group) {
++          continue;
++        }
++        if (!previous) {
++          previous = tab;
++          continue;
++        }
++        const tabsNow = [...group.tabs];
++        const previousIndex = tabsNow.indexOf(previous);
++        const tabIndex = tabsNow.indexOf(tab);
++        if (previousIndex === -1 || tabIndex === -1) {
++          previous = tab;
++          continue;
++        }
++        if (tabIndex < previousIndex) {
++          try {
++            group.insertBefore(tab, previous.nextSibling);
++          } catch (error) {
++            // Keep current order if the native group rejects the move.
++          }
++        }
++        previous = tab;
+       }
+     }
+   }
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 2b7422c10caf..eba9054e27c4 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -671,18 +671,27 @@ class PersonalTabGroupsManager {
+     gBrowser.addTab = (uriString, options = {}) => {
+       let nextOptions = options;
+       try {
+-        if (
+-          options &&
+-          typeof options === "object" &&
+-          options.userContextId == null
+-        ) {
++        if (options && typeof options === "object") {
++          const hasExplicitGroup = Object.prototype.hasOwnProperty.call(
++            options,
++            "tabGroup"
++          );
+           const explicitGroup = options.tabGroup?.isConnected
+             ? options.tabGroup
+             : null;
+-          const targetGroup = explicitGroup || this.activeGroup;
++          const targetGroup = hasExplicitGroup
++            ? explicitGroup
++            : this.activeGroup;
+           const containerId = this.getGroupContainerId(targetGroup);
+-          if (containerId > 0) {
+-            nextOptions = { ...options, userContextId: containerId };
++          if (options.userContextId == null && containerId > 0) {
++            nextOptions = { ...nextOptions, userContextId: containerId };
++          }
++          if (
++            !hasExplicitGroup &&
++            !options.pinned &&
++            targetGroup?.isConnected
++          ) {
++            nextOptions = { ...nextOptions, tabGroup: targetGroup };
+           }
+         }
+       } catch (error) {
+@@ -1224,15 +1233,8 @@ class PersonalTabGroupsManager {
+       this.#sortPinnedTabs(group);
+     }
+ 
+-    for (const group of gBrowser.tabGroups) {
+-      const isActive = group === active;
+-      group.toggleAttribute(PERSONAL_ACTIVE, isActive);
+-      group.toggleAttribute(PERSONAL_INACTIVE, !isActive);
+-      if (group.collapsed !== !isActive) {
+-        group.collapsed = !isActive;
+-      }
+-    }
+     this.activeGroup = active;
++    this.#updateGroupPresentation();
+ 
+     const selected = gBrowser.selectedTab;
+     if (selected?.group === active) {
+@@ -1926,6 +1928,22 @@ class PersonalTabGroupsManager {
+     gBrowser.tabContainer._invalidateCachedTabs?.();
+   }
+ 
++  #updateGroupPresentation() {
++    const active = this.activeGroup;
++    if (!active?.isConnected) {
++      return;
++    }
++    for (const group of gBrowser.tabGroups) {
++      const isActive = group === active;
++      this.#ensureGroupAttrs(group);
++      group.toggleAttribute(PERSONAL_ACTIVE, isActive);
++      group.toggleAttribute(PERSONAL_INACTIVE, !isActive);
++      if (group.collapsed !== !isActive) {
++        group.collapsed = !isActive;
++      }
++    }
++  }
++
+   #createTabInGroup(group, { placeholder = false } = {}) {
+     let tab = null;
+     this.suppressEvents++;
+@@ -1933,11 +1951,12 @@ class PersonalTabGroupsManager {
+       tab = gBrowser.addTrustedTab("about:newtab", {
+         inBackground: false,
+         userContextId: this.getGroupContainerId(group) || 0,
++        tabGroup: group,
+       });
+       if (tab && placeholder) {
+         tab.setAttribute(PERSONAL_CLOSE_PLACEHOLDER, "true");
+       }
+-      if (tab && !tab.group) {
++      if (tab && tab.group !== group) {
+         group.addTabs([tab]);
+       }
+     } catch (error) {
+@@ -2010,16 +2029,8 @@ class PersonalTabGroupsManager {
+       if (this.activeGroup && selected?.group === this.activeGroup) {
+         this.lastTabByGroup.set(this.activeGroup.id, selected);
+       }
+-      for (const item of gBrowser.tabGroups) {
+-        const active = item === group;
+-        this.#ensureGroupAttrs(item);
+-        item.toggleAttribute(PERSONAL_ACTIVE, active);
+-        item.toggleAttribute(PERSONAL_INACTIVE, !active);
+-        if (item.collapsed !== !active) {
+-          item.collapsed = !active;
+-        }
+-      }
+       this.activeGroup = group;
++      this.#updateGroupPresentation();
+       if (!skipSelect) {
+         let target = this.lastTabByGroup.get(group.id);
+         if (
+@@ -2481,10 +2492,12 @@ class PersonalTabGroupsManager {
+       } else {
+         this.#createDefaultGroup();
+       }
++      this.#updateGroupPresentation();
+       return;
+     }
+     if (!active.tabs.length) {
+       this.#keepGroupActiveWithTab(active);
++      this.#updateGroupPresentation();
+       return;
+     }
+     const selected = gBrowser.selectedTab;
+@@ -2501,6 +2514,7 @@ class PersonalTabGroupsManager {
+         this.lastTabByGroup.set(active.id, target);
+       }
+     }
++    this.#updateGroupPresentation();
+   }
+ }
+ 
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 1f7aef08faf3..ec2d1755bd39 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -345,22 +345,22 @@ SettingGroupManager.registerGroups({
+       {
+         id: "nimbusFoxTabInsertAfterCurrent",
+         l10nId: "personal-nimbusfox-tabs-insert-after-current",
+-        control: "moz-toggle",
++        control: "moz-checkbox",
+       },
+       {
+         id: "nimbusFoxTabBookmarksNextToActive",
+         l10nId: "personal-nimbusfox-tabs-bookmarks-next-to-active",
+-        control: "moz-toggle",
++        control: "moz-checkbox",
+       },
+       {
+         id: "nimbusFoxTabSelectLastActiveOnClose",
+         l10nId: "personal-nimbusfox-tabs-select-last-active",
+-        control: "moz-toggle",
++        control: "moz-checkbox",
+       },
+       {
+         id: "nimbusFoxTabProtectPinned",
+         l10nId: "personal-nimbusfox-tabs-protect-pinned",
+-        control: "moz-toggle",
++        control: "moz-checkbox",
+       },
+     ],
+   },
+@@ -371,7 +371,7 @@ SettingGroupManager.registerGroups({
+       {
+         id: "nimbusFoxFullUrl",
+         l10nId: "personal-nimbusfox-full-url",
+-        control: "moz-toggle",
++        control: "moz-checkbox",
+       },
+       {
+         id: "personalTopBarFontSize",
+@@ -387,7 +387,7 @@ SettingGroupManager.registerGroups({
+       {
+         id: "nimbusFoxAutoplay",
+         l10nId: "personal-nimbusfox-autoplay",
+-        control: "moz-toggle",
++        control: "moz-checkbox",
+       },
+     ],
+   },
+@@ -398,12 +398,12 @@ SettingGroupManager.registerGroups({
+       {
+         id: "nimbusFoxGesturesEnabled",
+         l10nId: "personal-nimbusfox-gestures-enabled",
+-        control: "moz-toggle",
++        control: "moz-checkbox",
+       },
+       {
+         id: "nimbusFoxGesturesTrail",
+         l10nId: "personal-nimbusfox-gestures-trail",
+-        control: "moz-toggle",
++        control: "moz-checkbox",
+       },
+       {
+         id: "nimbusFoxGesturesTrailThickness",
+@@ -423,12 +423,12 @@ SettingGroupManager.registerGroups({
+       {
+         id: "nimbusFoxGesturesHint",
+         l10nId: "personal-nimbusfox-gestures-hint",
+-        control: "moz-toggle",
++        control: "moz-checkbox",
+       },
+       {
+         id: "nimbusFoxGesturesCancelZone",
+         l10nId: "personal-nimbusfox-gestures-cancel-zone",
+-        control: "moz-toggle",
++        control: "moz-checkbox",
+       },
+       {
+         id: "nimbusFoxGesturesSensitivity",

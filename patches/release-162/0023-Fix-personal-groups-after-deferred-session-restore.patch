@@ -1,0 +1,71 @@
+From 381200134cd3f849402bb04236b6efbb43220831 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 11:56:13 +0300
+Subject: [PATCH 023/158] Fix personal groups after deferred session restore
+
+---
+ .../personal/content/personal-tab-groups.mjs  | 37 +++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index d8da5142271b..607e53e3f001 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -254,6 +254,10 @@ class PersonalTabGroupsManager {
+     this._forgettingNativeGroups = true;
+     try {
+       for (const group of SessionStore.getSavedTabGroups()) {
++        if (group.removeAfterRestore) {
++          // Preserve groups parked for History → Restore Previous Session.
++          continue;
++        }
+         try {
+           SessionStore.forgetSavedTabGroup(group.id, "user-deleted");
+         } catch (error) {
+@@ -555,6 +559,9 @@ class PersonalTabGroupsManager {
+         return;
+       }
+       this.#ensureGroupAttrs(group);
++      if (group.hasAttribute(PERSONAL_MAIN_GROUP)) {
++        this.#dedupeMainGroups(group);
++      }
+       if (!this.suppressEvents && group.tabs.length) {
+         this.activateGroup(group);
+       } else {
+@@ -563,6 +570,36 @@ class PersonalTabGroupsManager {
+     });
+   }
+ 
++  #dedupeMainGroups(newGroup) {
++    const mainGroups = this.groups.filter(group =>
++      group.hasAttribute(PERSONAL_MAIN_GROUP)
++    );
++    if (mainGroups.length < 2) {
++      return;
++    }
++    const keep = mainGroups.find(group => group.tabs.length) || newGroup;
++    let changed = false;
++    for (const group of mainGroups) {
++      if (group === keep) {
++        continue;
++      }
++      if (!group.tabs.length) {
++        if (this.activeGroup === group) {
++          this.activeGroup = keep;
++        }
++        this.lastTabByGroup.delete(group.id);
++        this.#removeGroupNode(group);
++      } else {
++        group.removeAttribute(PERSONAL_MAIN_GROUP);
++        group.removeAttribute(PERSONAL_DEFAULT_LABEL);
++      }
++      changed = true;
++    }
++    if (changed) {
++      this.ui?.scheduleUpdate();
++    }
++  }
++
+   #handleTabGroupRemoved(group) {
+     if (!this.initialized || this.suppressEvents) {
+       this.ui?.scheduleUpdate();

@@ -1,0 +1,514 @@
+From d3d208f3ed2096668d610174c692f017b8497b03 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 18:15:34 +0300
+Subject: [PATCH 028/158] Add UI review round 11 fixes: hide empty group close
+ item, group-scoped close, keep active group, merge duplicate main groups
+
+---
+ .../personal/content/personal-groups-ui.mjs   |  22 +-
+ .../personal/content/personal-tab-groups.mjs  | 209 +++++++++++++++---
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |  95 ++++++--
+ .../tabbrowser/content/tab-context-menu.js    |  14 +-
+ 4 files changed, 281 insertions(+), 59 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 1c471b9e0451..06d9e2111d88 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -1779,16 +1779,18 @@ export class PersonalGroupsUI {
+         }
+       )
+     );
+-    popup.append(
+-      this.#createMenuItem(
+-        "personal-groups-menu-close-tabs",
+-        "Close group tabs",
+-        () => {
+-          this.closePopups();
+-          this.#confirmCloseGroupTabs(group);
+-        }
+-      )
+-    );
++    if (group.tabs.length) {
++      popup.append(
++        this.#createMenuItem(
++          "personal-groups-menu-close-tabs",
++          "Close group tabs",
++          () => {
++            this.closePopups();
++            this.#confirmCloseGroupTabs(group);
++          }
++        )
++      );
++    }
+     if (!this.manager.isDefaultGroup(group)) {
+       popup.append(
+         this.#createMenuItem("personal-groups-menu-delete", "Delete group", () => {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index a64a7f670ad3..716908a78bb3 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -393,6 +393,17 @@ class PersonalTabGroupsManager {
+       this.#ensureGroupAttrs(group);
+     }
+ 
++    const mainKeep = this.#dedupeMainGroups();
++    groups = [...gBrowser.tabGroups];
++    if (!active?.isConnected) {
++      active =
++        mainKeep?.isConnected
++          ? mainKeep
++          : groups.find(group => group.hasAttribute(PERSONAL_ACTIVE)) ||
++            groups[0] ||
++            null;
++    }
++
+     for (const group of groups) {
+       for (const tab of [...group.tabs]) {
+         if (pinnedOrphans.has(tab) || tab.pinned) {
+@@ -431,7 +442,7 @@ class PersonalTabGroupsManager {
+     this._handlers = {
+       TabOpen: event => this.#handleTabOpen(event.target),
+       TabSelect: event => this.#handleTabSelect(event.target),
+-      TabClose: () => this.ui?.scheduleUpdate(),
++      TabClose: event => this.#handleTabClose(event.target),
+       TabAttrModified: event => {
+         if (event.target?.hasAttribute?.(PERSONAL_PINNED)) {
+           this.ui?.scheduleUpdate();
+@@ -532,6 +543,27 @@ class PersonalTabGroupsManager {
+     }
+     if (tab.group) {
+       if (tab.group !== this.activeGroup) {
++        const previousActive = this.activeGroup;
++        if (
++          previousActive?.isConnected &&
++          previousActive.tabs.length <= 1
++        ) {
++          // Selection can move to another group while the last tab of the
++          // active group is being closed. Re-check once the close finishes;
++          // if that group ended up empty, keep it active with a fresh tab.
++          const candidate = previousActive;
++          queueMicrotask(() => {
++            if (
++              this.initialized &&
++              !this.suppressEvents &&
++              !window.closed &&
++              candidate.isConnected &&
++              !candidate.tabs.length
++            ) {
++              this.#keepGroupActiveWithTab(candidate);
++            }
++          });
++        }
+         this.activateGroup(tab.group, { skipSelect: true });
+       }
+       this.lastTabByGroup.set(tab.group.id, tab);
+@@ -550,54 +582,177 @@ class PersonalTabGroupsManager {
+     this.ui?.scheduleUpdate();
+   }
+ 
+-  #handleTabGroupCreate(group) {
+-    if (!this.initialized || !group) {
++  #keepGroupActiveWithTab(group) {
++    if (
++      !this.initialized ||
++      this.suppressEvents ||
++      window.closed ||
++      !group?.isConnected ||
++      group.tabs.length
++    ) {
+       return;
+     }
++    if (this.activeGroup !== group) {
++      this.activateGroup(group);
++      if (this.activeGroup !== group) {
++        return;
++      }
++      if (group.tabs.length) {
++        this.ui?.scheduleUpdate();
++        return;
++      }
++    }
++    // Adopt any orphan tabs first, otherwise open a fresh tab in the group.
++    const orphans = this.#getOrphanTabs();
++    if (orphans.length) {
++      this.#adoptTabsInto(group, orphans);
++      const target =
++        orphans.find(tab => tab.isConnected) || group.tabs[0];
++      if (target) {
++        if (gBrowser.selectedTab !== target) {
++          gBrowser.selectedTab = target;
++        }
++        this.lastTabByGroup.set(group.id, target);
++      }
++    } else {
++      this.#createTabInGroup(group);
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  #handleTabClose(tab) {
++    if (!this.initialized || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (tab?.group?.isConnected && tab.group === this.activeGroup) {
++      this._closingActiveGroup = tab.group;
++    }
++    this.ui?.scheduleUpdate();
+     queueMicrotask(() => {
+-      if (!group.isConnected) {
++      if (!this.initialized || this.suppressEvents || window.closed) {
+         return;
+       }
+-      this.#ensureGroupAttrs(group);
+-      if (group.hasAttribute(PERSONAL_MAIN_GROUP)) {
+-        this.#dedupeMainGroups(group);
++      const closing = this._closingActiveGroup;
++      this._closingActiveGroup = null;
++      const active = this.activeGroup;
++      if (!active?.isConnected) {
++        return;
+       }
+-      if (!this.suppressEvents && group.tabs.length) {
+-        this.activateGroup(group);
+-      } else {
+-        this.ui?.scheduleUpdate();
++      if (!active.tabs.length) {
++        // Closing all tabs of the active group keeps the group active and
++        // replaces the tabs with a fresh one in the same group.
++        this.#keepGroupActiveWithTab(active);
++        return;
++      }
++      if (closing !== active) {
++        return;
++      }
++      const selected = gBrowser.selectedTab;
++      if (selected?.group !== active) {
++        const remembered = this.lastTabByGroup.get(active.id);
++        const target =
++          remembered?.isConnected && remembered.group === active
++            ? remembered
++            : active.tabs[0];
++        if (target) {
++          if (selected !== target) {
++            gBrowser.selectedTab = target;
++          }
++          this.lastTabByGroup.set(active.id, target);
++        }
+       }
+     });
+   }
+ 
+-  #dedupeMainGroups(newGroup) {
+-    const mainGroups = this.groups.filter(group =>
+-      group.hasAttribute(PERSONAL_MAIN_GROUP)
++  #dedupeMainGroups(newGroup = null) {
++    const mainGroups = this.groups.filter(
++      group =>
++        group.isConnected &&
++        (group.hasAttribute(PERSONAL_MAIN_GROUP) ||
++          group.hasAttribute(PERSONAL_DEFAULT_LABEL))
+     );
+     if (mainGroups.length < 2) {
+-      return;
++      return mainGroups[0] || null;
++    }
++    let keep;
++    if (newGroup?.isConnected) {
++      keep = mainGroups.find(group => group !== newGroup) || newGroup;
++    } else {
++      keep = mainGroups[0];
++    }
++    if (!keep?.isConnected) {
++      return null;
+     }
+-    const keep = mainGroups.find(group => group.tabs.length) || newGroup;
+     let changed = false;
+     for (const group of mainGroups) {
+-      if (group === keep) {
++      if (group === keep || !group.isConnected) {
+         continue;
+       }
+-      if (!group.tabs.length) {
+-        if (this.activeGroup === group) {
+-          this.activeGroup = keep;
+-        }
+-        this.lastTabByGroup.delete(group.id);
+-        this.#removeGroupNode(group);
+-      } else {
+-        group.removeAttribute(PERSONAL_MAIN_GROUP);
+-        group.removeAttribute(PERSONAL_DEFAULT_LABEL);
++      if (this.#mergeDuplicateMainGroup(keep, group)) {
++        changed = true;
+       }
+-      changed = true;
+     }
++    keep.setAttribute(PERSONAL_MAIN_GROUP, "true");
+     if (changed) {
+       this.ui?.scheduleUpdate();
+     }
++    return keep;
++  }
++
++  #mergeDuplicateMainGroup(keep, duplicate) {
++    if (!keep?.isConnected || !duplicate?.isConnected || keep === duplicate) {
++      return false;
++    }
++    const movedTabs = [...duplicate.tabs];
++    if (movedTabs.length) {
++      this.suppressEvents++;
++      try {
++        keep.addTabs(movedTabs);
++      } catch (error) {
++        console.error(
++          "PersonalTabGroups: cannot merge duplicate main group",
++          error
++        );
++        return false;
++      } finally {
++        this.suppressEvents--;
++      }
++      this.#sortPinnedTabs(keep);
++    }
++    if (this.activeGroup === duplicate) {
++      this.activeGroup = keep;
++    }
++    this.lastTabByGroup.delete(duplicate.id);
++    this.#removeGroupNode(duplicate);
++    this.#ensureGroupAttrs(keep);
++    keep.setAttribute(PERSONAL_MAIN_GROUP, "true");
++    return true;
++  }
++
++  #handleTabGroupCreate(group) {
++    if (!this.initialized || !group) {
++      return;
++    }
++    queueMicrotask(() => {
++      if (!group.isConnected) {
++        return;
++      }
++      this.#ensureGroupAttrs(group);
++      const keep = this.#dedupeMainGroups(
++        group.hasAttribute(PERSONAL_MAIN_GROUP) ? group : null
++      );
++      const target = group.isConnected ? group : keep;
++      if (
++        !this.suppressEvents &&
++        target?.isConnected &&
++        target.tabs.length
++      ) {
++        this.activateGroup(target);
++      } else {
++        this.ui?.scheduleUpdate();
++      }
++    });
+   }
+ 
+   #handleTabGroupRemoved(group) {
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index d83fb23a5887..a328412cc0ea 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4424,10 +4424,10 @@ export class Tabbrowser {
+    *   Options to use when removing tabs. @see removeTabs for more info.
+    */
+   async removeTabGroup(group, options = {}) {
+-    if (
++    const isProtectedMainGroup =
+       group?.hasAttribute?.("personal-main-group") ||
+-      group?.hasAttribute?.("personal-default-label")
+-    ) {
++      group?.hasAttribute?.("personal-default-label");
++    if (isProtectedMainGroup && !options.allowProtectedGroup) {
+       return;
+     }
+     if (group?.hasAttribute?.("personal-keep-empty")) {
+@@ -5736,6 +5736,44 @@ export class Tabbrowser {
+     tab.dispatchEvent(evt);
+   }
+ 
++  #isPersonalPinnedTab(tab) {
++    return Boolean(tab?.hasAttribute?.("personal-pinned"));
++  }
++
++  /**
++   * Returns the tabs that belong to the same personal group as `aTab`.
++   * Native operations otherwise use all tabs in the window and would affect
++   * hidden groups in personal mode.
++   *
++   * @param {MozTabbrowserTab} aTab
++   * @returns {MozTabbrowserTab[]}
++   */
++  #getContextGroupTabs(aTab) {
++    if (this.documentGlobal.PersonalTabGroups && aTab?.group?.isConnected) {
++      return aTab.group.tabs;
++    }
++    return this.openTabs;
++  }
++
++  /**
++   * Tabs that "Close other tabs" would close for the provided context tab.
++   *
++   * @param {MozTabbrowserTab} aTab
++   * @param {boolean} [multiselected]
++   * @returns {MozTabbrowserTab[]}
++   */
++  _getTabsToCloseOther(aTab, multiselected = Boolean(aTab?.multiselected)) {
++    return this.#getContextGroupTabs(aTab).filter(tab => {
++      if (tab.pinned || this.#isPersonalPinnedTab(tab) || tab.hidden) {
++        return false;
++      }
++      if (multiselected) {
++        return !tab.multiselected;
++      }
++      return tab != aTab;
++    });
++  }
++
+   /**
+    * @param {MozTabbrowserTab} aTab
+    * @returns {MozTabbrowserTab[]}
+@@ -5745,13 +5783,17 @@ export class Tabbrowser {
+     if (!aTab.visible) {
+       return tabsToStart;
+     }
+-    let tabs = this.openTabs;
++    let tabs = this.#getContextGroupTabs(aTab);
+     for (let i = 0; i < tabs.length; ++i) {
+       if (tabs[i] == aTab) {
+         break;
+       }
+       // Ignore pinned and hidden tabs.
+-      if (tabs[i].pinned || tabs[i].hidden) {
++      if (
++        tabs[i].pinned ||
++        this.#isPersonalPinnedTab(tabs[i]) ||
++        tabs[i].hidden
++      ) {
+         continue;
+       }
+       // In a multi-select context, select all unselected tabs
+@@ -5773,13 +5815,17 @@ export class Tabbrowser {
+     if (!aTab.visible) {
+       return tabsToEnd;
+     }
+-    let tabs = this.openTabs;
++    let tabs = this.#getContextGroupTabs(aTab);
+     for (let i = tabs.length - 1; i >= 0; --i) {
+       if (tabs[i] == aTab) {
+         break;
+       }
+       // Ignore pinned and hidden tabs.
+-      if (tabs[i].pinned || tabs[i].hidden) {
++      if (
++        tabs[i].pinned ||
++        this.#isPersonalPinnedTab(tabs[i]) ||
++        tabs[i].hidden
++      ) {
+         continue;
+       }
+       // In a multi-select context, select all unselected tabs
+@@ -5852,8 +5898,8 @@ export class Tabbrowser {
+     }
+ 
+     let duplicateTabs = [];
+-    for (let tab of this.tabs) {
+-      if (tab == aTab || tab.pinned) {
++    for (let tab of this.#getContextGroupTabs(aTab)) {
++      if (tab == aTab || tab.pinned || this.#isPersonalPinnedTab(tab)) {
+         continue;
+       }
+       if (aTab.multiselected && tab.multiselected) {
+@@ -5869,7 +5915,12 @@ export class Tabbrowser {
+   }
+ 
+   getAllDuplicateTabsToClose() {
+-    let lastSeenTabs = this.tabs.toSorted(
++    let tabs = this.openTabs;
++    const personalGroups = this.documentGlobal.PersonalTabGroups;
++    if (personalGroups?.activeGroup?.isConnected) {
++      tabs = personalGroups.activeGroup.tabs;
++    }
++    let lastSeenTabs = tabs.toSorted(
+       (a, b) => b.lastSeenActive - a.lastSeenActive
+     );
+     let duplicateTabs = [];
+@@ -5890,7 +5941,11 @@ export class Tabbrowser {
+         () => new Set()
+       );
+       let userContextId = tab.userContextId;
+-      if (!tab.pinned && userContextIds.has(userContextId)) {
++      if (
++        !tab.pinned &&
++        !this.#isPersonalPinnedTab(tab) &&
++        userContextIds.has(userContextId)
++      ) {
+         duplicateTabs.push(tab);
+       }
+       userContextIds.add(userContextId);
+@@ -6013,16 +6068,24 @@ export class Tabbrowser {
+     // If enabled also filter by selected or pinned state.
+     if (skipPinnedOrSelectedTabs) {
+       if (aTab?.multiselected) {
+-        filterFn = tab => !tab.multiselected && !tab.pinned && !tab.hidden;
++        filterFn = tab =>
++          !tab.multiselected &&
++          !tab.pinned &&
++          !this.#isPersonalPinnedTab(tab) &&
++          !tab.hidden;
+       } else {
+-        filterFn = tab => tab != aTab && !tab.pinned && !tab.hidden;
++        filterFn = tab =>
++          tab != aTab &&
++          !tab.pinned &&
++          !this.#isPersonalPinnedTab(tab) &&
++          !tab.hidden;
+       }
+     } else {
+       // Exclude just aTab from being removed.
+       filterFn = tab => tab != aTab;
+     }
+ 
+-    let tabsToRemove = this.openTabs.filter(filterFn);
++    let tabsToRemove = this.#getContextGroupTabs(aTab).filter(filterFn);
+ 
+     // If enabled show the tab close warning.
+     if (
+@@ -6374,6 +6437,10 @@ export class Tabbrowser {
+             skipSessionStore,
+             skipPermitUnload,
+             metricsContext: this.TabMetrics.decomposedContext(metricsContext),
++            // Closing the whole group via removeTabs (e.g. multiselect close)
++            // must close the tabs of the protected main group too, while
++            // explicit group deletion still keeps it protected.
++            allowProtectedGroup: true,
+           });
+         });
+         tabs = leftoverTabs;
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index 99ef42160c53..bcc4d4806df7 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -1079,14 +1079,12 @@ var TabContextMenu = {
+     let noTabsToEnd = !gBrowser._getTabsToTheEndFrom(this.contextTab).length;
+     closeTabsToTheEndItem.disabled = noTabsToEnd;
+ 
+-    // Disable "Close other Tabs" if there are no unpinned tabs.
+-    let unpinnedTabsToClose = this.multiselected
+-      ? gBrowser.openTabs.filter(
+-          t => !t.multiselected && !t.pinned && !t.hidden
+-        ).length
+-      : gBrowser.openTabs.filter(
+-          t => t != this.contextTab && !t.pinned && !t.hidden
+-        ).length;
++    // Disable "Close other Tabs" if there are no closable tabs in the
++    // current context (in personal mode — only within the active group).
++    let unpinnedTabsToClose = gBrowser._getTabsToCloseOther(
++      this.contextTab,
++      this.multiselected
++    ).length;
+     let closeOtherTabsItem = document.getElementById("context_closeOtherTabs");
+     document.l10n.setAttributes(
+       closeOtherTabsItem,

@@ -1,0 +1,445 @@
+From 6f5a849c21eaa21303289fb3d90a9c18bb357826 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 17:28:15 +0300
+Subject: [PATCH 131/158] Fix mouse gesture trail lag with incremental drawing
+ and hook filtering
+
+---
+ .../content/personal-mouse-gestures.mjs       | 228 ++++++++++++++----
+ .../personal/win/personal-gesture-hook.c      |  37 ++-
+ 2 files changed, 218 insertions(+), 47 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-mouse-gestures.mjs b/browser/components/personal/content/personal-mouse-gestures.mjs
+index d07edde2a79d..b004f17f1aef 100644
+--- a/browser/components/personal/content/personal-mouse-gestures.mjs
++++ b/browser/components/personal/content/personal-mouse-gestures.mjs
+@@ -42,6 +42,8 @@ const HINT_OFFSET_Y = 18;
+ const CANCEL_ZONE_L10N_ID = "personal-gesture-cancel-zone";
+ const NO_ACTION_L10N_ID = "personal-gesture-hint-no-action";
+ const NATIVE_START_THRESHOLD_PX = 6;
++const TRAIL_HISTORY_LIMIT = 4096;
++const NATIVE_POLL_MAX_EVENTS = 8192;
+ 
+ export class PersonalMouseGesturesManager {
+   constructor(win) {
+@@ -203,9 +205,27 @@ export class PersonalMouseGesturesManager {
+     if (!this._nativeActive || !this._nativeHook) {
+       return;
+     }
+-    this._nativeHook.poll((type, x, y) =>
+-      this._handleNativeEvent(type, x, y)
+-    );
++    let processed = 0;
++    while (this._nativeActive && processed < NATIVE_POLL_MAX_EVENTS) {
++      const count = this._nativeHook.poll((type, x, y) =>
++        this._handleNativeEvent(type, x, y)
++      );
++      if (!count) {
++        break;
++      }
++      processed += count;
++    }
++    if (this._gesture && !this._gesture.cancelled) {
++      if (this._gesture.showTrail) {
++        this._flushTrail();
++      }
++      if (this._gesture.showHint) {
++        this._updateHint(
++          this._gesture.currentPoint,
++          this._gesture.recognizer.sequence
++        );
++      }
++    }
+     if (this._nativeActive) {
+       this._nativeRaf = this.win.requestAnimationFrame(this._onNativeFrame);
+     }
+@@ -313,7 +333,9 @@ export class PersonalMouseGesturesManager {
+     return {
+       active: !!this._gesture,
+       cancelled: !!this._gesture?.cancelled,
+-      points: this._gesture?.points.length || 0,
++      points: this._gesture?.pointCount || 0,
++      trailHistory: this._gesture?.trailPoints.length || 0,
++      trailPending: this._gesture?.pendingTrailPoints.length || 0,
+       sequence: this._gesture?.recognizer.sequence || "",
+       trailActive: !!this._canvas?.hasAttribute("active"),
+       thickness: this._gesture?.thickness ?? null,
+@@ -407,7 +429,10 @@ export class PersonalMouseGesturesManager {
+     recognizer.start(point.x, point.y);
+     this._gesture = {
+       recognizer,
+-      points: [point],
++      trailPoints: [point],
++      pendingTrailPoints: [],
++      pointCount: 1,
++      lastDrawnPoint: point,
+       currentPoint: point,
+       showTrail,
+       showHint,
+@@ -423,7 +448,7 @@ export class PersonalMouseGesturesManager {
+     };
+     if (showTrail) {
+       this._canvas.setAttribute("active", "true");
+-      this._drawTrail();
++      this._startTrail(point);
+     }
+     this._hint.removeAttribute("active");
+     if (showCancelZone) {
+@@ -440,6 +465,17 @@ export class PersonalMouseGesturesManager {
+       return;
+     }
+     this._moveGesture(data);
++    if (this._gesture && !this._gesture.cancelled) {
++      if (this._gesture.showTrail) {
++        this._flushTrail();
++      }
++      if (this._gesture.showHint) {
++        this._updateHint(
++          this._gesture.currentPoint,
++          this._gesture.recognizer.sequence
++        );
++      }
++    }
+   }
+ 
+   _moveGesture(data) {
+@@ -447,6 +483,10 @@ export class PersonalMouseGesturesManager {
+       return;
+     }
+     const point = this._toClientPoint(data.screenX, data.screenY);
++    const previous = this._gesture.currentPoint;
++    if (previous && point.x === previous.x && point.y === previous.y) {
++      return;
++    }
+     this._gesture.currentPoint = point;
+     if (
+       this._gesture.showCancelZone &&
+@@ -457,13 +497,7 @@ export class PersonalMouseGesturesManager {
+       return;
+     }
+     this._gesture.recognizer.move(point.x, point.y);
+-    this._gesture.points.push(point);
+-    if (this._gesture.showTrail) {
+-      this._drawTrail();
+-    }
+-    if (this._gesture.showHint) {
+-      this._updateHint(point, this._gesture.recognizer.sequence);
+-    }
++    this._recordTrailPoint(point);
+   }
+ 
+   handleEnd(data) {
+@@ -491,11 +525,14 @@ export class PersonalMouseGesturesManager {
+       ) {
+         gesture.cancelled = true;
+       } else {
++        const previous = gesture.currentPoint;
+         gesture.currentPoint = point;
+         gesture.recognizer.move(point.x, point.y);
+-        gesture.points.push(point);
++        if (!previous || point.x !== previous.x || point.y !== previous.y) {
++          this._recordTrailPoint(point);
++        }
+         if (gesture.showTrail) {
+-          this._drawTrail();
++          this._flushTrail();
+         }
+       }
+     }
+@@ -524,9 +561,12 @@ export class PersonalMouseGesturesManager {
+     this._cancelZone?.setAttribute("over", "true");
+     this._hint?.removeAttribute("active");
+     this._cancelClearTimer();
++    if (this._gesture) {
++      this._gesture.pendingTrailPoints.length = 0;
++    }
+     if (this._canvas && this._ctx) {
+       this._canvas.removeAttribute("active");
+-      this._ctx.clearRect(0, 0, this._canvas.width, this._canvas.height);
++      this._clearTrailCanvas();
+     }
+   }
+ 
+@@ -653,49 +693,159 @@ export class PersonalMouseGesturesManager {
+     this._hint.style.top = `${Math.round(top)}px`;
+   }
+ 
+-  _drawTrail() {
+-    if (!this._gesture || !this._canvas || !this._ctx) {
+-      return;
+-    }
++  _syncTrailCanvas() {
+     const canvas = this._canvas;
+     const ctx = this._ctx;
++    if (!canvas || !ctx) {
++      return false;
++    }
+     const win = this.win;
+     const dpr = win.devicePixelRatio || 1;
+     const width = Math.max(1, win.innerWidth);
+     const height = Math.max(1, win.innerHeight);
+     const pixelWidth = Math.round(width * dpr);
+     const pixelHeight = Math.round(height * dpr);
++    let resized = false;
+     if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+       canvas.width = pixelWidth;
+       canvas.height = pixelHeight;
+       canvas.style.width = `${width}px`;
+       canvas.style.height = `${height}px`;
++      resized = true;
+     }
+     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+-    ctx.clearRect(0, 0, width, height);
+-    const points = this._gesture.points;
+-    if (!points.length) {
++    return resized;
++  }
++
++  _clearTrailCanvas() {
++    const canvas = this._canvas;
++    const ctx = this._ctx;
++    if (!canvas || !ctx) {
++      return;
++    }
++    ctx.save();
++    ctx.setTransform(1, 0, 0, 1, 0, 0);
++    ctx.clearRect(0, 0, canvas.width, canvas.height);
++    ctx.restore();
++  }
++
++  _applyTrailStyle(gesture) {
++    const ctx = this._ctx;
++    if (!ctx || !gesture) {
+       return;
+     }
+-    const thickness = this._gesture.thickness;
+-    const color = this._gesture.color;
+-    ctx.strokeStyle = color;
+-    ctx.fillStyle = color;
+-    ctx.lineWidth = thickness;
++    ctx.strokeStyle = gesture.color;
++    ctx.fillStyle = gesture.color;
++    ctx.lineWidth = gesture.thickness;
+     ctx.lineCap = "round";
+     ctx.lineJoin = "round";
+-    if (points.length === 1) {
+-      ctx.beginPath();
+-      ctx.arc(points[0].x, points[0].y, Math.max(1.5, thickness / 2), 0, Math.PI * 2);
+-      ctx.fill();
++  }
++
++  _startTrail(point) {
++    const gesture = this._gesture;
++    if (!gesture || !this._canvas || !this._ctx) {
+       return;
+     }
++    this._syncTrailCanvas();
++    this._clearTrailCanvas();
++    this._applyTrailStyle(gesture);
++    const ctx = this._ctx;
++    ctx.beginPath();
++    ctx.arc(
++      point.x,
++      point.y,
++      Math.max(1.5, gesture.thickness / 2),
++      0,
++      Math.PI * 2
++    );
++    ctx.fill();
++    gesture.lastDrawnPoint = point;
++  }
++
++  _recordTrailPoint(point) {
++    const gesture = this._gesture;
++    if (!gesture) {
++      return;
++    }
++    gesture.pointCount++;
++    const history = gesture.trailPoints;
++    history.push(point);
++    if (history.length >= TRAIL_HISTORY_LIMIT * 2) {
++      history.splice(0, history.length - TRAIL_HISTORY_LIMIT);
++    }
++    if (gesture.showTrail && !gesture.cancelled) {
++      gesture.pendingTrailPoints.push(point);
++    }
++  }
++
++  _flushTrail() {
++    const gesture = this._gesture;
++    if (
++      !gesture ||
++      !gesture.showTrail ||
++      gesture.cancelled ||
++      !this._canvas ||
++      !this._ctx
++    ) {
++      return;
++    }
++    const resized = this._syncTrailCanvas();
++    if (resized) {
++      this._redrawTrail(gesture);
++      return;
++    }
++    const pending = gesture.pendingTrailPoints;
++    if (!pending.length) {
++      return;
++    }
++    const ctx = this._ctx;
++    this._applyTrailStyle(gesture);
++    const last = gesture.lastDrawnPoint || gesture.trailPoints[0] || pending[0];
++    let previous = last;
+     ctx.beginPath();
+-    ctx.moveTo(points[0].x, points[0].y);
+-    for (let i = 1; i < points.length; i++) {
+-      ctx.lineTo(points[i].x, points[i].y);
++    ctx.moveTo(last.x, last.y);
++    for (let i = 0; i < pending.length; i++) {
++      const point = pending[i];
++      ctx.lineTo(point.x, point.y);
++      previous = point;
+     }
+     ctx.stroke();
++    gesture.lastDrawnPoint = previous;
++    pending.length = 0;
++  }
++
++  _redrawTrail(gesture) {
++    const ctx = this._ctx;
++    if (!ctx || !gesture) {
++      return;
++    }
++    const points = gesture.trailPoints;
++    this._syncTrailCanvas();
++    this._clearTrailCanvas();
++    this._applyTrailStyle(gesture);
++    if (!points.length) {
++      return;
++    }
++    if (points.length === 1) {
++      ctx.beginPath();
++      ctx.arc(
++        points[0].x,
++        points[0].y,
++        Math.max(1.5, gesture.thickness / 2),
++        0,
++        Math.PI * 2
++      );
++      ctx.fill();
++    } else {
++      ctx.beginPath();
++      ctx.moveTo(points[0].x, points[0].y);
++      for (let i = 1; i < points.length; i++) {
++        ctx.lineTo(points[i].x, points[i].y);
++      }
++      ctx.stroke();
++    }
++    gesture.lastDrawnPoint = points[points.length - 1];
++    gesture.pendingTrailPoints.length = 0;
+   }
+ 
+   _hideOverlays(fadeTrail) {
+@@ -710,9 +860,7 @@ export class PersonalMouseGesturesManager {
+     } else {
+       this._cancelClearTimer();
+       this._canvas.removeAttribute("active");
+-      if (this._ctx) {
+-        this._ctx.clearRect(0, 0, this._canvas.width, this._canvas.height);
+-      }
++      this._clearTrailCanvas();
+     }
+   }
+ 
+@@ -725,9 +873,7 @@ export class PersonalMouseGesturesManager {
+     this._clearTimer = this.win.setTimeout(() => {
+       this._clearTimer = 0;
+       canvas.removeAttribute("active");
+-      if (this._ctx) {
+-        this._ctx.clearRect(0, 0, canvas.width, canvas.height);
+-      }
++      this._clearTrailCanvas();
+     }, TRAIL_HIDE_DELAY_MS);
+   }
+ 
+diff --git a/browser/components/personal/win/personal-gesture-hook.c b/browser/components/personal/win/personal-gesture-hook.c
+index d23906caecc9..c84f93105d7f 100644
+--- a/browser/components/personal/win/personal-gesture-hook.c
++++ b/browser/components/personal/win/personal-gesture-hook.c
+@@ -15,7 +15,7 @@
+ #include <windows.h>
+ #include <stdint.h>
+ 
+-#define EVENT_BUFFER_SIZE 2048
++#define EVENT_BUFFER_SIZE 8192
+ 
+ /* Event types shared with personal-gesture-hook.mjs. */
+ #define GESTURE_EVENT_RDOWN 1
+@@ -45,6 +45,9 @@ static volatile HWND gTarget = NULL;
+ static volatile LONG gCallbackCount = 0;
+ static volatile LONG gForegroundMatchCount = 0;
+ static volatile LONG gPushedCount = 0;
++static LONG gRightDown = 0;
++static LONG gLastMoveX = 0;
++static LONG gLastMoveY = 0;
+ 
+ static void PushEvent(uint32_t aType, LONG aX, LONG aY) {
+   AcquireSRWLockExclusive(&gLock);
+@@ -94,17 +97,33 @@ static LRESULT CALLBACK PersonalGestureHookProc(int aCode, WPARAM aWParam,
+             !(GetKeyState(VK_MENU) & 0x8000) &&
+             !(GetKeyState(VK_LWIN) & 0x8000) &&
+             !(GetKeyState(VK_RWIN) & 0x8000)) {
++          gRightDown = 1;
++          gLastMoveX = info->pt.x;
++          gLastMoveY = info->pt.y;
+           PushEvent(GESTURE_EVENT_RDOWN, info->pt.x, info->pt.y);
+           InterlockedIncrement(&gPushedCount);
++        } else {
++          gRightDown = 0;
+         }
+       } else if (aWParam == WM_MOUSEMOVE) {
+-        if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) {
+-          PushEvent(GESTURE_EVENT_MOVE, info->pt.x, info->pt.y);
+-          InterlockedIncrement(&gPushedCount);
++        if (gRightDown) {
++          if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) {
++            if (info->pt.x != gLastMoveX || info->pt.y != gLastMoveY) {
++              gLastMoveX = info->pt.x;
++              gLastMoveY = info->pt.y;
++              PushEvent(GESTURE_EVENT_MOVE, info->pt.x, info->pt.y);
++              InterlockedIncrement(&gPushedCount);
++            }
++          } else {
++            gRightDown = 0;
++          }
+         }
+       } else if (aWParam == WM_RBUTTONUP) {
+-        PushEvent(GESTURE_EVENT_RUP, info->pt.x, info->pt.y);
+-        InterlockedIncrement(&gPushedCount);
++        if (gRightDown) {
++          gRightDown = 0;
++          PushEvent(GESTURE_EVENT_RUP, info->pt.x, info->pt.y);
++          InterlockedIncrement(&gPushedCount);
++        }
+       }
+     }
+   }
+@@ -115,6 +134,9 @@ static LRESULT CALLBACK PersonalGestureHookProc(int aCode, WPARAM aWParam,
+ static DWORD WINAPI PersonalGestureHookThread(LPVOID aUnused) {
+   (void)aUnused;
+   gThreadId = GetCurrentThreadId();
++  gRightDown = 0;
++  gLastMoveX = 0;
++  gLastMoveY = 0;
+   MSG msg;
+   // Make sure the thread queue exists before signalling readiness.
+   PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+@@ -194,6 +216,9 @@ __declspec(dllexport) void WINAPI StopPersonalGestureHook(HWND aTarget) {
+   gThreadId = 0;
+   gHook = NULL;
+   gHookOk = 0;
++  gRightDown = 0;
++  gLastMoveX = 0;
++  gLastMoveY = 0;
+   ClearEvents();
+ }
+ 

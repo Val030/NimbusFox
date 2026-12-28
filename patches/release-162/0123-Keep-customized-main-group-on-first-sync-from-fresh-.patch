@@ -1,0 +1,60 @@
+From c75bb39ec1d318d5038400df948be2f85ceee078 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 26 Dec 2026 20:40:23 +0300
+Subject: [PATCH 123/158] Keep customized main group on first sync from fresh
+ profile
+
+---
+ .../personal/content/personal-sync-engine.mjs | 29 ++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/browser/components/personal/content/personal-sync-engine.mjs b/browser/components/personal/content/personal-sync-engine.mjs
+index d26643bc9581..eef1657bdb27 100644
+--- a/browser/components/personal/content/personal-sync-engine.mjs
++++ b/browser/components/personal/content/personal-sync-engine.mjs
+@@ -367,6 +367,22 @@ function pickNewer(local, remote) {
+   return clockCompare(local, remote) >= 0 ? local : remote;
+ }
+ 
++function isPristineDefaultMainGroup(group) {
++  return (
++    Boolean(group) &&
++    !group.deleted &&
++    Boolean(group.defaultLabel) &&
++    String(group.label || "") === "" &&
++    String(group.color || "blue") === "blue" &&
++    String(group.icon || "") === "" &&
++    group.pinnedToPanel !== false &&
++    !group.noSuspend &&
++    !String(group.downloadDir || "").trim() &&
++    !String(group.bookmarksToolbarFolder || "").trim() &&
++    !String(group.containerId || "")
++  );
++}
++
+ /**
+  * Merge one group record using per-entity LWW clocks and tombstones.
+  *
+@@ -381,10 +397,21 @@ export function mergeGroupRecord(local, remote) {
+   const cloudId = (local || remote).cloudId;
+   const localRecord = local ? cloneGroupRecord(local) : null;
+   const remoteRecord = remote ? cloneGroupRecord(remote) : null;
+-  const groupWinner = pickNewer(
++  let groupWinner = pickNewer(
+     localRecord?.group || null,
+     remoteRecord?.group || null
+   );
++  // A fresh profile starts with a pristine default main group whose local
++  // shadow clock is created at first sync, i.e. newer than the remote record.
++  // Do not let that placeholder overwrite a customized remote main group.
++  if (
++    cloudId === "main" &&
++    remoteRecord?.group &&
++    !remoteRecord.group.deleted &&
++    isPristineDefaultMainGroup(localRecord?.group)
++  ) {
++    groupWinner = remoteRecord.group;
++  }
+   const tabs = {};
+   const tabKeys = new Set([
+     ...Object.keys(localRecord?.tabs || {}),

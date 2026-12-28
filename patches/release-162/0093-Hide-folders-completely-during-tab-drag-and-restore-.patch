@@ -1,0 +1,145 @@
+From e0761c19d3df59765cb7ffff0bd3553fb42d7b8b Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 23 Dec 2026 20:34:39 +0300
+Subject: [PATCH 093/158] Hide folders completely during tab drag and restore
+ after drop
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 42 ++++++++++++-------
+ .../personal/content/personal-groups.css      |  4 ++
+ .../tabbrowser/content/drag-and-drop.mjs      |  2 +-
+ 3 files changed, 32 insertions(+), 16 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index fc7baeb6b72a..f408d1bb1d3a 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -119,6 +119,7 @@ export class PersonalGroupsUI {
+     this._stackHeaders = new Map();
+     this._stackMemberTabs = new Set();
+     this._dragCollapsedStacks = new Set();
++    this._dragHiddenStacks = new Set();
+     this._stackPress = null;
+     this._stackDropIndicator = null;
+     this._suppressStackClick = null;
+@@ -2745,6 +2746,7 @@ export class PersonalGroupsUI {
+     const memberTabs = new Set();
+     const expectedHeaders = new Set();
+     const tempCollapsed = this._dragCollapsedStacks;
++    const tempHidden = this._dragHiddenStacks;
+     for (const group of gBrowser.tabGroups || []) {
+       if (!group?.isConnected) {
+         continue;
+@@ -2765,8 +2767,11 @@ export class PersonalGroupsUI {
+           header = this.#createStackHeader();
+           this._stackHeaders.set(key, header);
+         }
++        const hiddenDuringTabDrag = Boolean(tempHidden?.has(key));
+         const collapsed =
+-          Boolean(stack.collapsed) || Boolean(tempCollapsed?.has(key));
++          Boolean(stack.collapsed) ||
++          Boolean(tempCollapsed?.has(key)) ||
++          hiddenDuringTabDrag;
+         const label =
+           stack.label || this.manager.defaultStackLabel || "Folder";
+         const color = stack.color || "blue";
+@@ -2782,7 +2787,9 @@ export class PersonalGroupsUI {
+               : "personal-stack-header-expanded"
+           }${hasTabs ? "" : " personal-stack-header-empty"}${
+             unnamed ? " personal-stack-header-unnamed" : ""
+-          }${dragging ? " personal-stack-header-dragging" : ""}`;
++          }${dragging ? " personal-stack-header-dragging" : ""}${
++            hiddenDuringTabDrag ? " personal-stack-header-drag-hidden" : ""
++          }`;
+         header.dataset.groupId = group.id;
+         header.dataset.stackId = stack.id;
+         header.dataset.color = color;
+@@ -3279,7 +3286,18 @@ export class PersonalGroupsUI {
+ 
+   #onTabDragStart(event) {
+     const target = event.target;
+-    const tab = target?.closest?.(".tabbrowser-tab") || null;
++    const targetElement =
++      target?.nodeType === Node.ELEMENT_NODE ? target : target?.parentElement;
++    const tab =
++      targetElement?.closest?.(".tabbrowser-tab") ||
++      event
++        .composedPath?.()
++        .find(
++          element =>
++            element instanceof Element &&
++            element.matches?.(".tabbrowser-tab")
++        ) ||
++      null;
+     if (!tab || tab.pinned || tab.hasAttribute("personal-pinned")) {
+       return;
+     }
+@@ -3288,34 +3306,28 @@ export class PersonalGroupsUI {
+     const groupsToCollapse = sourceGroup?.isConnected
+       ? [sourceGroup]
+       : [this.manager.activeGroup].filter(group => group?.isConnected);
+-    const collapsed = new Set();
++    const hidden = new Set();
+     for (const group of groupsToCollapse) {
+       for (const stack of this.manager.getStacks?.(group) || []) {
+-        if (stack.collapsed) {
+-          continue;
+-        }
+         if (group === sourceGroup && stack.id === sourceStackId) {
+           continue;
+         }
+-        if (!(this.manager.getStackTabs?.(group, stack.id) || []).length) {
+-          continue;
+-        }
+-        collapsed.add(`${group.id}:${stack.id}`);
++        hidden.add(`${group.id}:${stack.id}`);
+       }
+     }
+-    if (!this._dragCollapsedStacks.size && !collapsed.size) {
++    if (!this._dragHiddenStacks.size && !hidden.size) {
+       return;
+     }
+-    this._dragCollapsedStacks = collapsed;
++    this._dragHiddenStacks = hidden;
+     this.#renderStackHeaders();
+     this.scheduleUpdate();
+   }
+ 
+   #endTabDragCollapse() {
+-    if (!this._dragCollapsedStacks?.size) {
++    if (!this._dragHiddenStacks?.size) {
+       return;
+     }
+-    this._dragCollapsedStacks.clear();
++    this._dragHiddenStacks.clear();
+     this.#renderStackHeaders();
+     this.scheduleUpdate();
+   }
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 679d28aceaba..b929c9c8ad80 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1664,6 +1664,10 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   opacity: 0.68;
+ }
+ 
++tab-group > .personal-stack-header.personal-stack-header-drag-hidden {
++  display: none !important;
++}
++
+ .personal-stack-drop-indicator {
+   position: fixed;
+   z-index: 2147483646;
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index d11b685081bf..f88a58a398c3 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -414,7 +414,7 @@ export class TabDragAndDrop {
+         dropEffect != "copy"
+           ? this.#personalDragContext(draggedTab, movingTabs)
+           : null;
+-      if (personalCtx) {
++      if (personalCtx?.stackId) {
+         this.finishAnimateTabMove();
+         const changed = this.#performPersonalTabDrop(
+           event,

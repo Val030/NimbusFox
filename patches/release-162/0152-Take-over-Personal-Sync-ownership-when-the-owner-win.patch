@@ -1,0 +1,120 @@
+From 82aa78c99712c35759cf82b3c41327d1827867e4 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 28 Dec 2026 17:44:49 +0300
+Subject: [PATCH 152/158] Take over Personal Sync ownership when the owner
+ window closes
+
+---
+ .../personal/content/personal-sync.mjs        | 59 ++++++++++++++++++-
+ 1 file changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index d8a4c04965c2..66980eb6c478 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -82,6 +82,7 @@ const { AddonManager } = ChromeUtils.importESModule(
+ );
+ 
+ const {
++  SYNC_CONTROLLER_CHANGED_TOPIC,
+   acquireSyncOwnership,
+   registerSyncController,
+   releaseSyncOwnership,
+@@ -227,6 +228,7 @@ export class PersonalSync {
+     this.groupsKey = null;
+     this._initPromise = null;
+     this._ownerToken = null;
++    this._ownershipObserver = null;
+     this._destroyed = false;
+     this._applying = false;
+     this._syncRunning = false;
+@@ -273,10 +275,17 @@ export class PersonalSync {
+     }
+     this.active = this.#acquireOwnership();
+     if (!this.active) {
++      // Another browser window currently owns Personal Sync. Wait for it to
++      // release ownership so this window can take over if the owner closes.
++      this.#watchForOwnership();
+       this._initPromise = Promise.resolve();
+       this.ready = this._initPromise;
+       return this._initPromise;
+     }
++    return this.#startActive();
++  }
++
++  #startActive() {
+     this._yandexFlow = new YandexOAuthFlow({
+       onCode: code => this.#handleYandexFlowCode(code),
+       onError: error => this.#handleYandexFlowError(error),
+@@ -288,6 +297,51 @@ export class PersonalSync {
+     return this._initPromise;
+   }
+ 
++  #watchForOwnership() {
++    if (this._ownershipObserver) {
++      return;
++    }
++    this._ownershipObserver = {
++      observe: () => this.#tryTakeOverOwnership(),
++    };
++    Services.obs.addObserver(
++      this._ownershipObserver,
++      SYNC_CONTROLLER_CHANGED_TOPIC
++    );
++  }
++
++  #stopWatchingOwnership() {
++    if (!this._ownershipObserver) {
++      return;
++    }
++    try {
++      Services.obs.removeObserver(
++        this._ownershipObserver,
++        SYNC_CONTROLLER_CHANGED_TOPIC
++      );
++    } catch (error) {
++      // Ignore observer cleanup failures.
++    }
++    this._ownershipObserver = null;
++  }
++
++  #tryTakeOverOwnership() {
++    if (
++      this.active ||
++      this._destroyed ||
++      Services.startup.shuttingDown ||
++      this._ownerWindow?.closed
++    ) {
++      return;
++    }
++    if (!this.#acquireOwnership()) {
++      return;
++    }
++    this.active = true;
++    this.#stopWatchingOwnership();
++    this.#startActive();
++  }
++
+   #acquireOwnership() {
+     const token = crypto.randomUUID();
+     if (!acquireSyncOwnership(token)) {
+@@ -596,6 +650,7 @@ export class PersonalSync {
+     }
+     this._destroyed = true;
+     this.active = false;
++    this.#stopWatchingOwnership();
+     this.#clearTimers();
+     this.#cancelYandexFlow();
+     this._yandexFlow?.destroy();
+@@ -603,8 +658,10 @@ export class PersonalSync {
+     this.#detachWindowListeners();
+     this.#detachDataObservers();
+     this._listeners.clear();
+-    unregisterSyncController(this);
++    // Release ownership before notifying observers so another window can take
++    // over synchronously when the controller-changed notification fires.
+     this.#releaseOwnership();
++    unregisterSyncController(this);
+   }
+ 
+   #clearTimers() {

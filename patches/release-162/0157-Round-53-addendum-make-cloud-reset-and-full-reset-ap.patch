@@ -1,0 +1,369 @@
+From 53b49b7587dac3927a6b8554586abbccd5ad3d2c Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 28 Dec 2026 19:18:51 +0300
+Subject: [PATCH 157/158] Round 53 addendum: make cloud reset and full reset
+ apply to all connected clouds
+
+---
+ .../content/personal-sync-settings.css        |  14 ---
+ .../content/personal-sync-settings.mjs        | 114 +-----------------
+ .../personal/content/personal-sync.mjs        |  45 +++----
+ browser/locales/en-US/browser/personal.ftl    |  12 +-
+ 4 files changed, 29 insertions(+), 156 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-sync-settings.css b/browser/components/personal/content/personal-sync-settings.css
+index cbe1f74678cc..32ba49133468 100644
+--- a/browser/components/personal/content/personal-sync-settings.css
++++ b/browser/components/personal/content/personal-sync-settings.css
+@@ -306,17 +306,3 @@ button.sync-button:focus-visible {
+   background: color-mix(in srgb, light-dark(#a45d00, #ffc46b) 16%, transparent);
+   color: light-dark(#7a4500, #ffd79a);
+ }
+-
+-.sync-reset-accounts {
+-  display: flex;
+-  flex-direction: column;
+-  gap: 4px;
+-  padding: 10px 12px;
+-  border: 1px solid var(--border-color, light-dark(#d7d7db, #52525e));
+-  border-radius: 8px;
+-}
+-
+-.sync-reset-account-id {
+-  font-size: 0.85em;
+-  color: var(--text-color-deemphasized, light-dark(#5b5b66, #bfbfc9));
+-}
+diff --git a/browser/components/personal/content/personal-sync-settings.mjs b/browser/components/personal/content/personal-sync-settings.mjs
+index 6d11be28e5b5..c26fcae3dd9a 100644
+--- a/browser/components/personal/content/personal-sync-settings.mjs
++++ b/browser/components/personal/content/personal-sync-settings.mjs
+@@ -146,7 +146,6 @@ export class PersonalSyncSettings extends MozLitElement {
+     _recoveryCode: { state: true },
+     _revealRecoveryCode: { state: true },
+     _resetMode: { state: true },
+-    _resetSelection: { state: true },
+     _confirmSyncToggle: { state: true },
+     _showRecovery: { state: true },
+     _syncAvailable: { state: true },
+@@ -166,7 +165,6 @@ export class PersonalSyncSettings extends MozLitElement {
+     this._recoveryCode = null;
+     this._revealRecoveryCode = false;
+     this._resetMode = null;
+-    this._resetSelection = [];
+     this._confirmSyncToggle = null;
+     this._showRecovery = false;
+     this._syncAvailable = false;
+@@ -228,7 +226,6 @@ export class PersonalSyncSettings extends MozLitElement {
+     this._recoveryCode = null;
+     this._revealRecoveryCode = false;
+     this._resetMode = null;
+-    this._resetSelection = [];
+     this._confirmSyncToggle = null;
+     this._showRecovery = false;
+     if (!sync) {
+@@ -458,7 +455,6 @@ export class PersonalSyncSettings extends MozLitElement {
+       this._recoveryCode = null;
+       this._showRecovery = false;
+       this._resetMode = null;
+-      this._resetSelection = [];
+       this._confirmSyncToggle = null;
+       this._notice = {
+         id:
+@@ -598,14 +594,7 @@ export class PersonalSyncSettings extends MozLitElement {
+     });
+   };
+ 
+-  _connectedProviderIds() {
+-    return (this._status?.providers || [])
+-      .filter(provider => provider.connected)
+-      .map(provider => provider.id);
+-  }
+-
+   _onResetCloudRequest = () => {
+-    this._resetSelection = this._connectedProviderIds();
+     this._resetMode = "cloud";
+     this._confirmSyncToggle = null;
+     this._error = null;
+@@ -613,7 +602,6 @@ export class PersonalSyncSettings extends MozLitElement {
+   };
+ 
+   _onResetFullRequest = () => {
+-    this._resetSelection = this._connectedProviderIds();
+     this._resetMode = "full";
+     this._confirmSyncToggle = null;
+     this._error = null;
+@@ -622,55 +610,29 @@ export class PersonalSyncSettings extends MozLitElement {
+ 
+   _onResetCancel = () => {
+     this._resetMode = null;
+-    this._resetSelection = [];
+-  };
+-
+-  _onResetAccountChange = event => {
+-    const id = event.target.getAttribute("data-sync-reset-account");
+-    const checked = Boolean(event.target.checked);
+-    const selected = new Set(this._resetSelection);
+-    if (checked) {
+-      selected.add(id);
+-    } else {
+-      selected.delete(id);
+-    }
+-    this._resetSelection = [...selected];
+-  };
+-
+-  _onResetSelectAllChange = event => {
+-    const checked = Boolean(event.target.checked);
+-    this._resetSelection = checked ? this._connectedProviderIds() : [];
+   };
+ 
+   _onResetCloudConfirm = () => {
+-    const accountIds = this._connectedProviderIds().filter(id =>
+-      this._resetSelection.includes(id)
+-    );
+     this._run(async () => {
+-      await this._sync.resetCloud({ accountIds });
++      await this._sync.resetCloud();
+       this._recoveryCode = null;
+       this._resetMode = null;
+-      this._resetSelection = [];
+       this._showRecovery = false;
+       this._remote = { exists: false };
+       this._error = null;
+       this._notice = {
+         id: "personal-sync-reset-done",
+         fallback:
+-          "Cloud data deleted on the selected drives. Local groups and tabs were not changed. Cloud drives stay connected.",
++          "Cloud data deleted on all connected cloud drives. Local groups and tabs were not changed. Cloud drives stay connected.",
+       };
+     });
+   };
+ 
+   _onResetFullConfirm = () => {
+-    const accountIds = this._connectedProviderIds().filter(id =>
+-      this._resetSelection.includes(id)
+-    );
+     this._run(async () => {
+-      const result = await this._sync.fullResetSync({ accountIds });
++      const result = await this._sync.fullResetSync();
+       this._recoveryCode = null;
+       this._resetMode = null;
+-      this._resetSelection = [];
+       this._confirmSyncToggle = null;
+       this._showRecovery = false;
+       this._remote = null;
+@@ -679,7 +641,7 @@ export class PersonalSyncSettings extends MozLitElement {
+         ? {
+             id: "personal-sync-full-reset-cloud-done",
+             fallback:
+-              "Sync reset completely. Cloud data deleted on the selected drives and all cloud drives disconnected. Local groups and tabs were not changed.",
++              "Sync reset completely. Cloud data deleted on all connected cloud drives and all cloud drives disconnected. Local groups and tabs were not changed.",
+           }
+         : {
+             id: "personal-sync-full-reset-local-done",
+@@ -1296,78 +1258,14 @@ export class PersonalSyncSettings extends MozLitElement {
+       resetMode === "cloud"
+         ? "personal-sync-reset-cloud-confirm-message"
+         : "personal-sync-reset-full-confirm-message";
+-    const definitions = new Map(
+-      (status.availableProviders || []).map(definition => [
+-        definition.id,
+-        definition,
+-      ])
+-    );
+-    const accounts = (status.providers || []).filter(
+-      provider => provider.connected
+-    );
+-    const selectedIds = new Set(
+-      accounts
+-        .map(account => account.id)
+-        .filter(id => this._resetSelection.includes(id))
+-    );
+-    const allSelected =
+-      accounts.length > 0 && selectedIds.size === accounts.length;
+-    const canConfirm = accounts.length === 0 || selectedIds.size > 0;
+     return html`
+       <section class="sync-section" data-sync-section="reset">
+         <h2 data-l10n-id="personal-sync-reset-title">Danger zone</h2>
+         <p class="sync-hint" data-l10n-id="personal-sync-reset-hint">
+-          Deletes cloud data or resets sync completely. Local groups and tabs stay untouched in both cases.
++          Deletes cloud data on all connected drives or resets sync completely. Local groups and tabs stay untouched in both cases.
+         </p>
+         ${confirming
+           ? html`
+-              ${accounts.length
+-                ? html`
+-                    <div class="sync-reset-accounts">
+-                      <div
+-                        class="sync-subheading"
+-                        data-l10n-id="personal-sync-reset-drives-title"
+-                      >
+-                        Drives to clean
+-                      </div>
+-                      <label class="sync-checkbox-row sync-reset-select-all">
+-                        <input
+-                          type="checkbox"
+-                          data-sync-field="reset-select-all"
+-                          .checked=${allSelected}
+-                          ?disabled=${this._busy}
+-                          @change=${this._onResetSelectAllChange}
+-                        />
+-                        <span data-l10n-id="personal-sync-reset-select-all"
+-                          >Select all</span
+-                        >
+-                      </label>
+-                      ${accounts.map(account => {
+-                        const definition = definitions.get(account.kind);
+-                        return html`
+-                          <label class="sync-checkbox-row sync-reset-account-row">
+-                            <input
+-                              type="checkbox"
+-                              data-sync-reset-account=${account.id}
+-                              .checked=${selectedIds.has(account.id)}
+-                              ?disabled=${this._busy}
+-                              @change=${this._onResetAccountChange}
+-                            />
+-                            <span
+-                              data-l10n-id=${definition?.labelL10nId ||
+-                              "personal-sync-provider-yandex"}
+-                            ></span>
+-                            ${account.id !== account.kind
+-                              ? html`<span class="sync-reset-account-id"
+-                                  >(${account.id})</span
+-                                >`
+-                              : nothing}
+-                          </label>
+-                        `;
+-                      })}
+-                    </div>
+-                  `
+-                : nothing}
+               <div
+                 class="sync-banner sync-banner-error"
+                 role="status"
+@@ -1380,7 +1278,7 @@ export class PersonalSyncSettings extends MozLitElement {
+                   class="sync-button danger"
+                   data-sync-action=${confirmAction}
+                   data-l10n-id=${confirmId}
+-                  ?disabled=${this._busy || !canConfirm}
++                  ?disabled=${this._busy}
+                   @click=${resetMode === "cloud"
+                     ? this._onResetCloudConfirm
+                     : this._onResetFullConfirm}
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index d2201d7ac50c..0e1b21a6263f 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -2230,20 +2230,18 @@ export class PersonalSync {
+     }
+   }
+ 
+-  async resetCloud(options = {}) {
++  async resetCloud() {
+     if (!this.active) {
+       throw makeError("inactive");
+     }
+     if (!this.store) {
+       await this.ready;
+     }
+-    const accountIds = Array.isArray(options)
+-      ? options
+-      : options?.accountIds ?? null;
+     this._resetting = true;
+     try {
+       await this.#waitForInFlightSync();
+-      const selected = this.#resolveAccounts(accountIds);
++      await this.#migrateLegacyAccounts();
++      const selected = getSyncAccounts();
+       if (!selected.length) {
+         throw makeError("provider-not-connected");
+       }
+@@ -2292,46 +2290,39 @@ export class PersonalSync {
+     }
+   }
+ 
+-  async fullResetSync(options = {}) {
++  async fullResetSync() {
+     if (!this.active) {
+       throw makeError("inactive");
+     }
+     if (!this.store) {
+       await this.ready;
+     }
+-    const accountIds = Array.isArray(options)
+-      ? options
+-      : options?.accountIds ?? null;
+     this._resetting = true;
+     try {
+       await this.#waitForInFlightSync();
+       await this.#migrateLegacyAccounts();
+       const prefs = getSyncPrefs();
+       const allAccounts = getSyncAccounts();
+-      const accountsToReset = accountIds === null ? allAccounts.slice() : this.#resolveAccounts(accountIds);
+       const contexts = await this.#getAccountContexts();
+-      const resetIds = new Set(accountsToReset.map(account => account.id));
+       let cloudDeleted = false;
+       let firstError = null;
+       await Promise.all(
+-        contexts
+-          .filter(context => resetIds.has(context.accountId))
+-          .map(async context => {
+-            if (!context.provider) {
+-              return;
+-            }
+-            try {
+-              await context.provider.reset();
+-              cloudDeleted = true;
+-            } catch (error) {
+-              const normalized = normalizeError(error, "cloud-reset-failed");
+-              if (!this.#isIgnoredResetErrorForKind(context.kind, normalized.code)) {
+-                if (!firstError) {
+-                  firstError = normalized;
+-                }
++        contexts.map(async context => {
++          if (!context.provider) {
++            return;
++          }
++          try {
++            await context.provider.reset();
++            cloudDeleted = true;
++          } catch (error) {
++            const normalized = normalizeError(error, "cloud-reset-failed");
++            if (!this.#isIgnoredResetErrorForKind(context.kind, normalized.code)) {
++              if (!firstError) {
++                firstError = normalized;
+               }
+             }
+-          })
++          }
++        })
+       );
+       if (firstError) {
+         throw firstError;
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 160d0021dc2b..ce4d4f58568c 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -540,18 +540,16 @@ personal-sync-recovery-reveal = Show code
+ personal-sync-recovery-conceal = Hide
+ personal-sync-recovery-copied = Copied to clipboard.
+ personal-sync-reset-title = Danger zone
+-personal-sync-reset-hint = Deletes cloud data on the selected drives or resets sync completely. Local groups and tabs stay untouched in both cases.
++personal-sync-reset-hint = Deletes cloud data on all connected drives or resets sync completely. Local groups and tabs stay untouched in both cases.
+ personal-sync-reset-cloud-button = Delete cloud data
+ personal-sync-reset-full-button = Full sync reset
+-personal-sync-reset-drives-title = Drives to clean
+-personal-sync-reset-select-all = Select all
+-personal-sync-reset-cloud-confirm-message = Delete the encrypted sync files from the selected cloud drives for good? No passphrase is needed. Local groups and tabs will stay, and cloud drives will stay connected.
++personal-sync-reset-cloud-confirm-message = Delete the encrypted sync files from all connected cloud drives for good? No passphrase is needed. Local groups and tabs will stay, and cloud drives will stay connected.
+ personal-sync-reset-cloud-confirm = Delete cloud data
+-personal-sync-reset-full-confirm-message = Reset sync completely? Cloud data will be deleted on the selected drives, the remembered key will be forgotten, all cloud drives will be disconnected and sync will be turned off. Local groups and tabs will stay.
++personal-sync-reset-full-confirm-message = Reset sync completely? Cloud data will be deleted on all connected cloud drives, the remembered key will be forgotten, all cloud drives will be disconnected and sync will be turned off. Local groups and tabs will stay.
+ personal-sync-reset-full-confirm = Reset sync completely
+ personal-sync-reset-cancel = Cancel
+-personal-sync-reset-done = Cloud data deleted on the selected drives. Local groups and tabs were not changed. Cloud drives stay connected.
+-personal-sync-full-reset-cloud-done = Sync reset completely. Cloud data deleted on the selected drives and all cloud drives disconnected. Local groups and tabs were not changed.
++personal-sync-reset-done = Cloud data deleted on all connected cloud drives. Local groups and tabs were not changed. Cloud drives stay connected.
++personal-sync-full-reset-cloud-done = Sync reset completely. Cloud data deleted on all connected cloud drives and all cloud drives disconnected. Local groups and tabs were not changed.
+ personal-sync-full-reset-local-done = Local sync data reset and all cloud drives disconnected. Cloud data was not deleted. Local groups and tabs were not changed.
+ personal-sync-error-general = Sync error. Check your connection and try again.
+ personal-sync-error-invalid-passphrase = Wrong passphrase.

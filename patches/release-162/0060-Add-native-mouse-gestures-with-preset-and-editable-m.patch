@@ -1,0 +1,1852 @@
+From d8739ea149c157201b6c09b3efb83fdd952ec097 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 15:44:18 +0300
+Subject: [PATCH 060/158] Add native mouse gestures with preset and editable
+ map
+
+---
+ browser/actors/ContextMenuParent.sys.mjs      |   9 +
+ browser/app/profile/firefox.js                |  11 +
+ browser/base/content/browser-main.js          |   1 +
+ browser/base/content/browser.xhtml            |   4 +
+ .../components/DesktopActorRegistry.sys.mjs   |  18 +
+ .../actors/PersonalMouseGesturesChild.sys.mjs | 219 +++++++++
+ .../PersonalMouseGesturesParent.sys.mjs       |  29 ++
+ .../content/personal-gestures-data.mjs        | 209 ++++++++
+ .../content/personal-mouse-gestures.css       |  15 +
+ .../content/personal-mouse-gestures.mjs       | 452 ++++++++++++++++++
+ browser/components/personal/jar.mn            |   3 +
+ browser/components/personal/moz.build         |   2 +
+ .../preferences/config/nimbus-fox.mjs         | 127 +++++
+ browser/components/preferences/jar.mn         |   2 +
+ browser/components/preferences/preferences.js |   1 +
+ .../nimbus-fox-gesture-editor.css             |  95 ++++
+ .../nimbus-fox-gesture-editor.mjs             | 349 ++++++++++++++
+ browser/locales/en-US/browser/personal.ftl    |  88 ++++
+ 18 files changed, 1634 insertions(+)
+ create mode 100644 browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+ create mode 100644 browser/components/personal/actors/PersonalMouseGesturesParent.sys.mjs
+ create mode 100644 browser/components/personal/content/personal-gestures-data.mjs
+ create mode 100644 browser/components/personal/content/personal-mouse-gestures.css
+ create mode 100644 browser/components/personal/content/personal-mouse-gestures.mjs
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+
+diff --git a/browser/actors/ContextMenuParent.sys.mjs b/browser/actors/ContextMenuParent.sys.mjs
+index 25127c74fbf2..32ea0cc20477 100644
+--- a/browser/actors/ContextMenuParent.sys.mjs
++++ b/browser/actors/ContextMenuParent.sys.mjs
+@@ -34,6 +34,15 @@ export class ContextMenuParent extends JSWindowActorParent {
+       win = topBrowser.documentGlobal;
+     }
+ 
++    // A mouse gesture in this chrome window already handled the right-button
++    // release; do not open the context menu if the gesture switched tabs.
++    if (
++      message.name === "contextmenu" &&
++      win._personalGestureSuppressContextMenuUntil > Date.now()
++    ) {
++      return;
++    }
++
+     message.data.context.showRelay &&= lazy.FirefoxRelay.isEnabled;
+ 
+     this.#openContextMenu(message.data, win, browser);
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 5a624a2f85c8..4845e67a4b02 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1227,6 +1227,17 @@ pref("browser.personal.tabs.style", "classic");
+ // Protect pinned tabs (native and personal-group pinned) from wheel/Ctrl+W.
+ pref("browser.personal.tabs.protectPinned", true);
+ 
++// Personal browser: native mouse gestures.
++pref("browser.personal.gestures.enabled", true);
++pref("browser.personal.gestures.showTrail", true);
++pref("browser.personal.gestures.sensitivity", 24);
++pref("browser.personal.gestures.closeTabTarget", "right");
++pref("browser.personal.gestures.blacklist", "");
++pref(
++  "browser.personal.gestures.map",
++  '[{"gesture":"L","action":"back"},{"gesture":"R","action":"forward"},{"gesture":"U","action":"scrollTop"},{"gesture":"D","action":"scrollBottom"},{"gesture":"DU","action":"reload"},{"gesture":"UD","action":"reloadBypassCache"},{"gesture":"DR","action":"closeTab"},{"gesture":"UR","action":"newTab"},{"gesture":"LR","action":"nextTab"},{"gesture":"RL","action":"prevTab"},{"gesture":"DL","action":"reopenClosedTab"}]'
++);
++
+ // Personal browser: smooth scrolling (MSD physics) enabled by default when
+ // the native "Use smooth scrolling" switch (general.smoothScroll) is on.
+ // Spring constants calibrated on a 180 Hz display: soft start and easing
+diff --git a/browser/base/content/browser-main.js b/browser/base/content/browser-main.js
+index feb839bc4585..51531e6d8d00 100644
+--- a/browser/base/content/browser-main.js
++++ b/browser/base/content/browser-main.js
+@@ -27,6 +27,7 @@
+   ChromeUtils.importESModule("chrome://browser/content/tabbrowser/tabs.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/tabbrowser/tabsplitview.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-tab-groups.mjs", { global: "current" });
++  ChromeUtils.importESModule("chrome://browser/content/personal/personal-mouse-gestures.mjs", { global: "current" });
+   Services.scriptloader.loadSubScript("chrome://browser/content/places/places-menupopup.js", this);
+   Services.scriptloader.loadSubScript("chrome://browser/content/search/autocomplete-popup.js", this);
+   Services.scriptloader.loadSubScript("chrome://browser/content/search/searchbar.js", this);
+diff --git a/browser/base/content/browser.xhtml b/browser/base/content/browser.xhtml
+index 2a9588e1c997..e5a59353c2e5 100644
+--- a/browser/base/content/browser.xhtml
++++ b/browser/base/content/browser.xhtml
+@@ -48,6 +48,10 @@
+     rel="stylesheet"
+     href="chrome://browser/content/personal/personal-tabs.css"
+   />
++  <link
++    rel="stylesheet"
++    href="chrome://browser/content/personal/personal-mouse-gestures.css"
++  />
+ 
+   <link rel="stylesheet" href="chrome://browser/skin/controlcenter/panel.css" />
+   <link
+diff --git a/browser/components/DesktopActorRegistry.sys.mjs b/browser/components/DesktopActorRegistry.sys.mjs
+index d95ee2655b56..5110a6f7bcb1 100644
+--- a/browser/components/DesktopActorRegistry.sys.mjs
++++ b/browser/components/DesktopActorRegistry.sys.mjs
+@@ -514,6 +514,24 @@ let JSWINDOWACTORS = {
+     remoteTypes: ["privilegedabout"],
+   },
+ 
++  PersonalMouseGestures: {
++    parent: {
++      esModuleURI:
++        "moz-src:///browser/components/personal/actors/PersonalMouseGesturesParent.sys.mjs",
++    },
++    child: {
++      esModuleURI:
++        "moz-src:///browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs",
++      events: {
++        mousedown: { capture: true, mozSystemGroup: true },
++        mousemove: { capture: true, mozSystemGroup: true },
++        mouseup: { capture: true, mozSystemGroup: true },
++      },
++    },
++    allFrames: true,
++    safeForUntrustedWebProcess: true,
++  },
++
+   ContextMenu: {
+     parent: {
+       esModuleURI: "resource:///actors/ContextMenuParent.sys.mjs",
+diff --git a/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs b/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+new file mode 100644
+index 000000000000..7f5e38aac495
+--- /dev/null
++++ b/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+@@ -0,0 +1,219 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* global Services */
++
++const PREF_GESTURES_ENABLED = "browser.personal.gestures.enabled";
++const PREF_GESTURES_BLACKLIST = "browser.personal.gestures.blacklist";
++
++const START_THRESHOLD_PX = 6;
++const SUPPRESS_CONTEXT_MENU_MS = 700;
++
++export class PersonalMouseGesturesChild extends JSWindowActorChild {
++  #tracking = false;
++  #active = false;
++  #startX = 0;
++  #startY = 0;
++  #linkUrl = null;
++  #pageUrl = "";
++  #suppressContextMenuUntil = 0;
++  #contextMenuListener = null;
++
++  handleEvent(event) {
++    if (!event.isTrusted) {
++      return;
++    }
++    switch (event.type) {
++      case "mousedown":
++        this.#onMouseDown(event);
++        break;
++      case "mousemove":
++        this.#onMouseMove(event);
++        break;
++      case "mouseup":
++        this.#onMouseUp(event);
++        break;
++    }
++  }
++
++  receiveMessage(message) {
++    if (message.name === "PersonalMouseGestures:Scroll") {
++      const { top = false } = message.data || {};
++      const smooth =
++        Services.prefs.getBoolPref("general.smoothScroll", true) &&
++        !this.contentWindow.matchMedia("(prefers-reduced-motion: reduce)")
++          .matches;
++      this.contentWindow.scrollTo({
++        top: top
++          ? 0
++          : Math.max(
++              0,
++              (this.contentWindow.document.scrollingElement?.scrollHeight ||
++                this.contentWindow.document.documentElement?.scrollHeight ||
++                0) - this.contentWindow.innerHeight
++            ),
++        behavior: smooth ? "smooth" : "instant",
++      });
++      return true;
++    }
++    return null;
++  }
++
++  didDestroy() {
++    this.#removeContextMenuListener();
++    this.#reset();
++  }
++
++  #onMouseDown(event) {
++    if (event.button !== 2) {
++      return;
++    }
++    if (event.ctrlKey || event.altKey || event.metaKey) {
++      return;
++    }
++    if (!Services.prefs.getBoolPref(PREF_GESTURES_ENABLED, true)) {
++      return;
++    }
++    this.#pageUrl = this.contentWindow.location.href;
++    if (this.#isBlacklisted()) {
++      return;
++    }
++    this.#tracking = true;
++    this.#active = false;
++    this.#startX = event.screenX;
++    this.#startY = event.screenY;
++    this.#linkUrl = this.#getLinkUrl(event);
++    this.#ensureContextMenuListener();
++  }
++
++  #onMouseMove(event) {
++    if (!this.#tracking) {
++      return;
++    }
++    if (!this.#active) {
++      const dx = event.screenX - this.#startX;
++      const dy = event.screenY - this.#startY;
++      if (Math.hypot(dx, dy) < START_THRESHOLD_PX) {
++        return;
++      }
++      this.#active = true;
++      this.sendAsyncMessage("PersonalMouseGestures:Start", {
++        screenX: this.#startX,
++        screenY: this.#startY,
++        linkUrl: this.#linkUrl,
++        pageUrl: this.#pageUrl,
++      });
++    }
++    this.sendAsyncMessage("PersonalMouseGestures:Move", {
++      screenX: event.screenX,
++      screenY: event.screenY,
++    });
++  }
++
++  #onMouseUp(event) {
++    if (!this.#tracking || event.button !== 2) {
++      return;
++    }
++    const wasActive = this.#active;
++    if (wasActive) {
++      this.sendAsyncMessage("PersonalMouseGestures:End", {
++        screenX: event.screenX,
++        screenY: event.screenY,
++      });
++      this.#suppressContextMenuUntil =
++        Date.now() + SUPPRESS_CONTEXT_MENU_MS;
++      try {
++        event.preventDefault();
++      } catch {}
++    }
++    this.#reset();
++  }
++
++  #reset() {
++    this.#tracking = false;
++    this.#active = false;
++    this.#linkUrl = null;
++  }
++
++  #getLinkUrl(event) {
++    try {
++      const target = event.composedTarget || event.target;
++      const link = target?.closest?.("a[href]");
++      if (!link) {
++        return null;
++      }
++      const url = new URL(link.href, this.contentWindow.location.href);
++      if (url.protocol === "http:" || url.protocol === "https:") {
++        return url.href;
++      }
++    } catch {}
++    return null;
++  }
++
++  #isBlacklisted() {
++    let blacklist = "";
++    try {
++      blacklist = Services.prefs.getStringPref(PREF_GESTURES_BLACKLIST, "");
++    } catch {}
++    if (!blacklist) {
++      return false;
++    }
++    const href = String(this.#pageUrl || "").toLowerCase();
++    let host = "";
++    try {
++      host = new URL(href).hostname.toLowerCase();
++    } catch {}
++    for (const rawLine of blacklist.split(/\r?\n|,/)) {
++      const entry = rawLine.trim().toLowerCase();
++      if (!entry) {
++        continue;
++      }
++      if (
++        (host && (host === entry || host.endsWith(`.${entry}`))) ||
++        href.includes(entry)
++      ) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  #ensureContextMenuListener() {
++    if (this.#contextMenuListener) {
++      return;
++    }
++    this.#contextMenuListener = event => {
++      if (
++        this.#active ||
++        (this.#suppressContextMenuUntil &&
++          Date.now() < this.#suppressContextMenuUntil)
++      ) {
++        event.preventDefault();
++        event.stopImmediatePropagation();
++        if (!this.#active) {
++          this.#suppressContextMenuUntil = 0;
++        }
++      }
++    };
++    this.contentWindow.addEventListener(
++      "contextmenu",
++      this.#contextMenuListener,
++      true
++    );
++  }
++
++  #removeContextMenuListener() {
++    if (!this.#contextMenuListener) {
++      return;
++    }
++    try {
++      this.contentWindow.removeEventListener(
++        "contextmenu",
++        this.#contextMenuListener,
++        true
++      );
++    } catch {}
++    this.#contextMenuListener = null;
++  }
++}
+diff --git a/browser/components/personal/actors/PersonalMouseGesturesParent.sys.mjs b/browser/components/personal/actors/PersonalMouseGesturesParent.sys.mjs
+new file mode 100644
+index 000000000000..1ce1d1ba536a
+--- /dev/null
++++ b/browser/components/personal/actors/PersonalMouseGesturesParent.sys.mjs
+@@ -0,0 +1,29 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export class PersonalMouseGesturesParent extends JSWindowActorParent {
++  receiveMessage(message) {
++    let browser = this.manager.rootFrameLoader?.ownerElement;
++    let win = browser?.documentGlobal;
++    let manager = win?.PersonalMouseGestures;
++    if (!manager) {
++      return null;
++    }
++    switch (message.name) {
++      case "PersonalMouseGestures:Start":
++        manager.handleStart(message.data);
++        break;
++      case "PersonalMouseGestures:Move":
++        manager.handleMove(message.data);
++        break;
++      case "PersonalMouseGestures:End":
++        manager.handleEnd(message.data);
++        break;
++      case "PersonalMouseGestures:Cancel":
++        manager.handleCancel();
++        break;
++    }
++    return null;
++  }
++}
+diff --git a/browser/components/personal/content/personal-gestures-data.mjs b/browser/components/personal/content/personal-gestures-data.mjs
+new file mode 100644
+index 000000000000..bcd4633ffb77
+--- /dev/null
++++ b/browser/components/personal/content/personal-gestures-data.mjs
+@@ -0,0 +1,209 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export const PREF_GESTURES_ENABLED = "browser.personal.gestures.enabled";
++export const PREF_GESTURES_SHOW_TRAIL =
++  "browser.personal.gestures.showTrail";
++export const PREF_GESTURES_SENSITIVITY =
++  "browser.personal.gestures.sensitivity";
++export const PREF_GESTURES_CLOSE_TARGET =
++  "browser.personal.gestures.closeTabTarget";
++export const PREF_GESTURES_MAP = "browser.personal.gestures.map";
++export const PREF_GESTURES_BLACKLIST =
++  "browser.personal.gestures.blacklist";
++
++export const DEFAULT_GESTURE_THRESHOLD = 24;
++export const MIN_GESTURE_THRESHOLD = 12;
++export const MAX_GESTURE_THRESHOLD = 48;
++export const MAX_GESTURE_DIRECTIONS = 8;
++
++export const DIRECTION_ARROWS = {
++  L: "←",
++  R: "→",
++  U: "↑",
++  D: "↓",
++};
++
++export const GESTURE_ACTIONS = [
++  { id: "back", l10nId: "personal-gesture-action-back" },
++  { id: "forward", l10nId: "personal-gesture-action-forward" },
++  { id: "reload", l10nId: "personal-gesture-action-reload" },
++  {
++    id: "reloadBypassCache",
++    l10nId: "personal-gesture-action-reload-bypass-cache",
++  },
++  { id: "scrollTop", l10nId: "personal-gesture-action-scroll-top" },
++  { id: "scrollBottom", l10nId: "personal-gesture-action-scroll-bottom" },
++  { id: "closeTab", l10nId: "personal-gesture-action-close-tab" },
++  { id: "newTab", l10nId: "personal-gesture-action-new-tab" },
++  { id: "duplicateTab", l10nId: "personal-gesture-action-duplicate-tab" },
++  {
++    id: "reopenClosedTab",
++    l10nId: "personal-gesture-action-reopen-closed-tab",
++  },
++  { id: "nextTab", l10nId: "personal-gesture-action-next-tab" },
++  { id: "prevTab", l10nId: "personal-gesture-action-prev-tab" },
++  { id: "firstTab", l10nId: "personal-gesture-action-first-tab" },
++  { id: "lastTab", l10nId: "personal-gesture-action-last-tab" },
++  { id: "stop", l10nId: "personal-gesture-action-stop" },
++  { id: "zoomIn", l10nId: "personal-gesture-action-zoom-in" },
++  { id: "zoomOut", l10nId: "personal-gesture-action-zoom-out" },
++  { id: "zoomReset", l10nId: "personal-gesture-action-zoom-reset" },
++  { id: "fullscreen", l10nId: "personal-gesture-action-fullscreen" },
++  { id: "find", l10nId: "personal-gesture-action-find" },
++  { id: "muteTab", l10nId: "personal-gesture-action-mute-tab" },
++  { id: "pinTab", l10nId: "personal-gesture-action-pin-tab" },
++  {
++    id: "openLinkNewTab",
++    l10nId: "personal-gesture-action-open-link-new-tab",
++  },
++];
++
++export const ACTION_BY_ID = new Map(
++  GESTURE_ACTIONS.map(action => [action.id, action])
++);
++
++export const DEFAULT_GESTURES = [
++  { gesture: "L", action: "back" },
++  { gesture: "R", action: "forward" },
++  { gesture: "U", action: "scrollTop" },
++  { gesture: "D", action: "scrollBottom" },
++  { gesture: "DU", action: "reload" },
++  { gesture: "UD", action: "reloadBypassCache" },
++  { gesture: "DR", action: "closeTab" },
++  { gesture: "UR", action: "newTab" },
++  { gesture: "LR", action: "nextTab" },
++  { gesture: "RL", action: "prevTab" },
++  { gesture: "DL", action: "reopenClosedTab" },
++];
++
++export function cloneDefaultGestures() {
++  return DEFAULT_GESTURES.map(item => ({ ...item }));
++}
++
++export function formatGesture(sequence) {
++  return [...(sequence || "")]
++    .map(direction => DIRECTION_ARROWS[direction] || "")
++    .join("");
++}
++
++export function normalizeGestureMap(value) {
++  let raw = value;
++  if (typeof raw === "string") {
++    if (!raw.trim()) {
++      return cloneDefaultGestures();
++    }
++    try {
++      raw = JSON.parse(raw);
++    } catch {
++      return cloneDefaultGestures();
++    }
++  }
++  if (!Array.isArray(raw)) {
++    return cloneDefaultGestures();
++  }
++  const result = [];
++  const seen = new Set();
++  for (const item of raw) {
++    if (!item || typeof item !== "object") {
++      continue;
++    }
++    const gesture = String(item.gesture || "").toUpperCase();
++    const action = String(item.action || "");
++    if (
++      !/^[LRUD]{1,8}$/.test(gesture) ||
++      !ACTION_BY_ID.has(action) ||
++      seen.has(gesture)
++    ) {
++      continue;
++    }
++    seen.add(gesture);
++    result.push({ gesture, action });
++  }
++  return result;
++}
++
++export function serializeGestureMap(value) {
++  return JSON.stringify(normalizeGestureMap(value));
++}
++
++export function clampGestureThreshold(value) {
++  const number = Number.parseInt(value, 10);
++  if (!Number.isFinite(number)) {
++    return DEFAULT_GESTURE_THRESHOLD;
++  }
++  return Math.min(
++    MAX_GESTURE_THRESHOLD,
++    Math.max(MIN_GESTURE_THRESHOLD, number)
++  );
++}
++
++export function isUrlBlacklisted(url, blacklistText) {
++  if (!blacklistText) {
++    return false;
++  }
++  const href = String(url || "").toLowerCase();
++  let host = "";
++  try {
++    host = new URL(href).hostname.toLowerCase();
++  } catch {}
++  for (const rawLine of String(blacklistText).split(/\r?\n/)) {
++    const entry = rawLine.trim().toLowerCase();
++    if (!entry) {
++      continue;
++    }
++    if (
++      (host && (host === entry || host.endsWith(`.${entry}`))) ||
++      href.includes(entry)
++    ) {
++      return true;
++    }
++  }
++  return false;
++}
++
++/**
++ * Tracks pointer movement and turns it into a sequence of L/R/U/D
++ * directions. Every direction needs a full threshold of movement from the
++ * previous anchor point, which keeps small jitter from adding directions.
++ */
++export class GestureRecognizer {
++  constructor(threshold = DEFAULT_GESTURE_THRESHOLD) {
++    this.threshold = clampGestureThreshold(threshold);
++    this.directions = [];
++    this.anchor = null;
++  }
++
++  start(x, y) {
++    this.directions = [];
++    this.anchor = { x, y };
++    return this;
++  }
++
++  move(x, y) {
++    if (!this.anchor) {
++      return false;
++    }
++    const dx = x - this.anchor.x;
++    const dy = y - this.anchor.y;
++    if (Math.hypot(dx, dy) < this.threshold) {
++      return false;
++    }
++    const direction =
++      Math.abs(dx) >= Math.abs(dy) ? (dx > 0 ? "R" : "L") : dy > 0 ? "D" : "U";
++    this.anchor = { x, y };
++    if (this.directions.at(-1) === direction) {
++      return false;
++    }
++    if (this.directions.length >= MAX_GESTURE_DIRECTIONS) {
++      return false;
++    }
++    this.directions.push(direction);
++    return true;
++  }
++
++  get sequence() {
++    return this.directions.join("");
++  }
++}
+diff --git a/browser/components/personal/content/personal-mouse-gestures.css b/browser/components/personal/content/personal-mouse-gestures.css
+new file mode 100644
+index 000000000000..cca0136065c6
+--- /dev/null
++++ b/browser/components/personal/content/personal-mouse-gestures.css
+@@ -0,0 +1,15 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#personal-gesture-trail {
++  position: fixed;
++  inset: 0;
++  z-index: 2147483647;
++  display: none;
++  pointer-events: none;
++}
++
++#personal-gesture-trail[active] {
++  display: block;
++}
+diff --git a/browser/components/personal/content/personal-mouse-gestures.mjs b/browser/components/personal/content/personal-mouse-gestures.mjs
+new file mode 100644
+index 000000000000..4fb616246e28
+--- /dev/null
++++ b/browser/components/personal/content/personal-mouse-gestures.mjs
+@@ -0,0 +1,452 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* global Ci, Services */
++
++import {
++  clampGestureThreshold,
++  GestureRecognizer,
++  normalizeGestureMap,
++  PREF_GESTURES_CLOSE_TARGET,
++  PREF_GESTURES_ENABLED,
++  PREF_GESTURES_MAP,
++  PREF_GESTURES_SENSITIVITY,
++  PREF_GESTURES_SHOW_TRAIL,
++} from "chrome://browser/content/personal/personal-gestures-data.mjs";
++
++const TRAIL_COLOR_FALLBACK = "#0a84ff";
++const TRAIL_WIDTH_PX = 4;
++const TRAIL_HIDE_DELAY_MS = 120;
++
++export class PersonalMouseGesturesManager {
++  constructor(win) {
++    this.win = win;
++    this._gesture = null;
++    this._canvas = null;
++    this._ctx = null;
++    this._clearTimer = 0;
++    this._onUnload = () => this.destroy();
++    this.win.addEventListener("unload", this._onUnload, { once: true });
++  }
++
++  destroy() {
++    this._cancelClearTimer();
++    this._gesture = null;
++    if (this._canvas) {
++      this._canvas.remove();
++      this._canvas = null;
++      this._ctx = null;
++    }
++    try {
++      this.win.removeEventListener("unload", this._onUnload);
++    } catch {}
++  }
++
++  get gBrowser() {
++    return this.win.gBrowser;
++  }
++
++  get debugState() {
++    return {
++      active: !!this._gesture,
++      points: this._gesture?.points.length || 0,
++      sequence: this._gesture?.recognizer.sequence || "",
++      trailActive: !!this._canvas?.hasAttribute("active"),
++    };
++  }
++
++  handleStart(data) {
++    if (!Services.prefs.getBoolPref(PREF_GESTURES_ENABLED, true)) {
++      return;
++    }
++    const threshold = clampGestureThreshold(
++      Services.prefs.getIntPref(
++        PREF_GESTURES_SENSITIVITY,
++        24
++      )
++    );
++    const showTrail = Services.prefs.getBoolPref(
++      PREF_GESTURES_SHOW_TRAIL,
++      true
++    );
++    this._cancelClearTimer();
++    const point = this._toClientPoint(data.screenX, data.screenY);
++    const recognizer = new GestureRecognizer(threshold);
++    recognizer.start(point.x, point.y);
++    this._gesture = {
++      recognizer,
++      points: [point],
++      showTrail,
++      linkUrl: data.linkUrl || null,
++    };
++    if (showTrail) {
++      this._ensureCanvas();
++      this._canvas.setAttribute("active", "true");
++      this._drawTrail();
++    }
++  }
++
++  handleMove(data) {
++    if (!this._gesture) {
++      return;
++    }
++    const point = this._toClientPoint(data.screenX, data.screenY);
++    this._gesture.recognizer.move(point.x, point.y);
++    this._gesture.points.push(point);
++    if (this._gesture.showTrail) {
++      this._drawTrail();
++    }
++  }
++
++  handleEnd(data) {
++    if (!this._gesture) {
++      return;
++    }
++    const gesture = this._gesture;
++    if (Number.isFinite(data?.screenX) && Number.isFinite(data?.screenY)) {
++      const point = this._toClientPoint(data.screenX, data.screenY);
++      gesture.recognizer.move(point.x, point.y);
++      gesture.points.push(point);
++      if (gesture.showTrail) {
++        this._drawTrail();
++      }
++    }
++    const sequence = gesture.recognizer.sequence;
++    this._gesture = null;
++    this._finishTrail();
++    if (sequence) {
++      this._executeSequence(sequence, gesture.linkUrl);
++    }
++  }
++
++  handleCancel() {
++    this._gesture = null;
++    this._finishTrail();
++  }
++
++  _toClientPoint(screenX, screenY) {
++    let originX = Number(this.win.mozInnerScreenX);
++    let originY = Number(this.win.mozInnerScreenY);
++    if (!Number.isFinite(originX)) {
++      originX = this.win.screenX;
++    }
++    if (!Number.isFinite(originY)) {
++      originY = this.win.screenY;
++    }
++    return {
++      x: Math.round((screenX - originX) * 100) / 100,
++      y: Math.round((screenY - originY) * 100) / 100,
++    };
++  }
++
++  _ensureCanvas() {
++    if (this._canvas?.isConnected) {
++      return;
++    }
++    const doc = this.win.document;
++    const canvas = doc.createElementNS(
++      "http://www.w3.org/1999/xhtml",
++      "canvas"
++    );
++    canvas.id = "personal-gesture-trail";
++    canvas.setAttribute("aria-hidden", "true");
++    doc.documentElement.appendChild(canvas);
++    this._canvas = canvas;
++    this._ctx = canvas.getContext("2d");
++  }
++
++  _drawTrail() {
++    if (!this._gesture || !this._canvas || !this._ctx) {
++      return;
++    }
++    const canvas = this._canvas;
++    const ctx = this._ctx;
++    const win = this.win;
++    const dpr = win.devicePixelRatio || 1;
++    const width = Math.max(1, win.innerWidth);
++    const height = Math.max(1, win.innerHeight);
++    const pixelWidth = Math.round(width * dpr);
++    const pixelHeight = Math.round(height * dpr);
++    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
++      canvas.width = pixelWidth;
++      canvas.height = pixelHeight;
++      canvas.style.width = `${width}px`;
++      canvas.style.height = `${height}px`;
++    }
++    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
++    ctx.clearRect(0, 0, width, height);
++    const points = this._gesture.points;
++    if (!points.length) {
++      return;
++    }
++    const accent =
++      win
++        .getComputedStyle(win.document.documentElement)
++        .getPropertyValue("--color-accent-primary")
++        .trim() || TRAIL_COLOR_FALLBACK;
++    ctx.strokeStyle = accent;
++    ctx.fillStyle = accent;
++    ctx.lineWidth = TRAIL_WIDTH_PX;
++    ctx.lineCap = "round";
++    ctx.lineJoin = "round";
++    if (points.length === 1) {
++      ctx.beginPath();
++      ctx.arc(points[0].x, points[0].y, TRAIL_WIDTH_PX / 2, 0, Math.PI * 2);
++      ctx.fill();
++      return;
++    }
++    ctx.beginPath();
++    ctx.moveTo(points[0].x, points[0].y);
++    for (let i = 1; i < points.length; i++) {
++      ctx.lineTo(points[i].x, points[i].y);
++    }
++    ctx.stroke();
++  }
++
++  _finishTrail() {
++    if (!this._canvas) {
++      return;
++    }
++    const canvas = this._canvas;
++    this._cancelClearTimer();
++    this._clearTimer = this.win.setTimeout(() => {
++      this._clearTimer = 0;
++      canvas.removeAttribute("active");
++      if (this._ctx) {
++        this._ctx.clearRect(0, 0, canvas.width, canvas.height);
++      }
++    }, TRAIL_HIDE_DELAY_MS);
++  }
++
++  _cancelClearTimer() {
++    if (this._clearTimer) {
++      this.win.clearTimeout(this._clearTimer);
++      this._clearTimer = 0;
++    }
++  }
++
++  _executeSequence(sequence, linkUrl) {
++    const map = normalizeGestureMap(
++      Services.prefs.getStringPref(PREF_GESTURES_MAP, "")
++    );
++    const entry = map.find(item => item.gesture === sequence);
++    if (!entry) {
++      return;
++    }
++    this.win._personalGestureSuppressContextMenuUntil = Date.now() + 600;
++    this.executeAction(entry.action, { linkUrl });
++  }
++
++  executeAction(actionId, { linkUrl = null } = {}) {
++    const win = this.win;
++    const gBrowser = this.gBrowser;
++    if (!gBrowser || win.closed) {
++      return;
++    }
++    const tab = gBrowser.selectedTab;
++    try {
++      switch (actionId) {
++        case "back":
++          if (gBrowser.canGoBack) {
++            gBrowser.goBack();
++          }
++          break;
++        case "forward":
++          if (gBrowser.canGoForward) {
++            gBrowser.goForward();
++          }
++          break;
++        case "reload":
++          if (win.BrowserCommands?.reload) {
++            win.BrowserCommands.reload();
++          } else {
++            gBrowser.reload();
++          }
++          break;
++        case "reloadBypassCache":
++          if (win.BrowserCommands?.reloadSkipCache) {
++            win.BrowserCommands.reloadSkipCache();
++          } else {
++            gBrowser.reloadWithFlags(
++              Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_CACHE |
++                Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_PROXY
++            );
++          }
++          break;
++        case "scrollTop":
++          this._scrollContent(true);
++          break;
++        case "scrollBottom":
++          this._scrollContent(false);
++          break;
++        case "closeTab":
++          this._closeTab(tab);
++          break;
++        case "newTab": {
++          const newTab = gBrowser.addTrustedTab("about:newtab", {
++            triggeringPrincipal:
++              Services.scriptSecurityManager.getSystemPrincipal(),
++          });
++          gBrowser.selectedTab = newTab;
++          break;
++        }
++        case "duplicateTab":
++          if (win.BrowserCommands?.duplicateTab) {
++            win.BrowserCommands.duplicateTab();
++          } else if (typeof win.duplicateTabIn === "function") {
++            win.duplicateTabIn(tab, "tab");
++          }
++          break;
++        case "reopenClosedTab": {
++          const { SessionWindowUI } = ChromeUtils.importESModule(
++            "moz-src:///browser/components/sessionstore/SessionWindowUI.sys.mjs"
++          );
++          SessionWindowUI.undoCloseTab(win);
++          break;
++        }
++        case "nextTab":
++          gBrowser.tabContainer.advanceSelectedTab(1, true, null);
++          break;
++        case "prevTab":
++          gBrowser.tabContainer.advanceSelectedTab(-1, true, null);
++          break;
++        case "firstTab": {
++          const tabs = gBrowser.visibleTabs.filter(t => !t.closing);
++          if (tabs.length) {
++            gBrowser.selectedTab = tabs[0];
++          }
++          break;
++        }
++        case "lastTab": {
++          const tabs = gBrowser.visibleTabs.filter(t => !t.closing);
++          if (tabs.length) {
++            gBrowser.selectedTab = tabs.at(-1);
++          }
++          break;
++        }
++        case "stop":
++          gBrowser.stop();
++          break;
++        case "zoomIn":
++          win.FullZoom?.enlarge();
++          break;
++        case "zoomOut":
++          win.FullZoom?.reduce();
++          break;
++        case "zoomReset":
++          win.FullZoom?.reset();
++          win.FullZoom?.resetScalingZoom?.();
++          break;
++        case "fullscreen":
++          if (win.BrowserCommands?.fullScreen) {
++            win.BrowserCommands.fullScreen();
++          } else {
++            win.document.getElementById("View:FullScreen")?.doCommand();
++          }
++          break;
++        case "find":
++          if (typeof win.gLazyFindCommand === "function") {
++            win.gLazyFindCommand("onFindCommand");
++          } else {
++            win.document.getElementById("cmd_find")?.doCommand();
++          }
++          break;
++        case "muteTab":
++          tab?.toggleMuteAudio?.();
++          break;
++        case "pinTab":
++          this._togglePin(tab);
++          break;
++        case "openLinkNewTab":
++          if (linkUrl && /^https?:/i.test(linkUrl)) {
++            win.openTrustedLinkIn(linkUrl, "tab", {
++              inBackground: false,
++              triggeringPrincipal:
++                Services.scriptSecurityManager.getSystemPrincipal(),
++            });
++          }
++          break;
++      }
++    } catch (error) {
++      console.error("PersonalMouseGestures: action failed", actionId, error);
++    }
++  }
++
++  _scrollContent(top) {
++    const gBrowser = this.gBrowser;
++    const actor = gBrowser.selectedBrowser?.browsingContext?.currentWindowGlobal
++      ?.getActor?.("PersonalMouseGestures");
++    if (actor) {
++      actor.sendAsyncMessage("PersonalMouseGestures:Scroll", { top });
++      return;
++    }
++    // Fallback if the actor is not available: use the chrome command.
++    if (top) {
++      this.win.goDoCommand?.("cmd_scrollTop");
++    } else {
++      this.win.goDoCommand?.("cmd_scrollBottom");
++    }
++  }
++
++  _closeTab(tab) {
++    const gBrowser = this.gBrowser;
++    if (!tab || tab.closing) {
++      return;
++    }
++    const closeTarget = Services.prefs.getStringPref(
++      PREF_GESTURES_CLOSE_TARGET,
++      "right"
++    );
++    const visible = gBrowser.visibleTabs.filter(t => t !== tab && !t.closing);
++    let next = null;
++    if (closeTarget === "left") {
++      next = gBrowser.tabContainer.findNextTab(tab, {
++        direction: -1,
++        filter: candidate => visible.includes(candidate),
++      });
++    } else if (closeTarget === "lastActive") {
++      next = visible.reduce(
++        (best, candidate) =>
++          !best || candidate.lastAccessed > best.lastAccessed ? candidate : best,
++        null
++      );
++    }
++    if (next) {
++      gBrowser.selectedTab = next;
++      gBrowser.removeTab(tab);
++    } else {
++      gBrowser.removeTab(tab);
++    }
++  }
++
++  _togglePin(tab) {
++    if (!tab) {
++      return;
++    }
++    const personal = this.win.PersonalTabGroups;
++    if (tab.group && personal?.setTabsPinned) {
++      personal.setTabsPinned([tab], !tab.hasAttribute("personal-pinned"));
++      return;
++    }
++    const gBrowser = this.gBrowser;
++    if (tab.pinned) {
++      gBrowser.unpinTab(tab);
++    } else {
++      gBrowser.pinTab(tab);
++    }
++  }
++}
++
++function initPersonalMouseGestures() {
++  if (window.PersonalMouseGestures || window.closed || !window.gBrowser) {
++    return;
++  }
++  window.PersonalMouseGestures = new PersonalMouseGesturesManager(window);
++}
++
++if (document.readyState === "complete") {
++  initPersonalMouseGestures();
++} else {
++  window.addEventListener("load", initPersonalMouseGestures, { once: true });
++}
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 47cd3144b95d..3da26dd134da 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -9,6 +9,9 @@ browser.jar:
+   content/browser/personal/personal-groups-ui.mjs        (content/personal-groups-ui.mjs)
+   content/browser/personal/personal-groups.css           (content/personal-groups.css)
+   content/browser/personal/personal-tabs.css             (content/personal-tabs.css)
++  content/browser/personal/personal-gestures-data.mjs    (content/personal-gestures-data.mjs)
++  content/browser/personal/personal-mouse-gestures.mjs   (content/personal-mouse-gestures.mjs)
++  content/browser/personal/personal-mouse-gestures.css   (content/personal-mouse-gestures.css)
+   content/browser/personal/personal-tab-style-nova.svg   (content/personal-tab-style-nova.svg)
+   content/browser/personal/personal-tab-style-classic.svg (content/personal-tab-style-classic.svg)
+   content/browser/personal/personal-tab-style-square.svg (content/personal-tab-style-square.svg)
+diff --git a/browser/components/personal/moz.build b/browser/components/personal/moz.build
+index 4468f87a0bc3..ff5adc329fe1 100644
+--- a/browser/components/personal/moz.build
++++ b/browser/components/personal/moz.build
+@@ -8,6 +8,8 @@ with Files("**"):
+ JAR_MANIFESTS += ["jar.mn"]
+ 
+ MOZ_SRC_FILES += [
++    "actors/PersonalMouseGesturesChild.sys.mjs",
++    "actors/PersonalMouseGesturesParent.sys.mjs",
+     "actors/PersonalYandexAuthChild.sys.mjs",
+     "actors/PersonalYandexAuthParent.sys.mjs",
+ ]
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 3a0381cac400..eb714c9fd637 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -7,8 +7,21 @@
+ 
+ import { Preferences } from "chrome://global/content/preferences/Preferences.mjs";
+ import { SettingGroupManager } from "chrome://browser/content/preferences/config/SettingGroupManager.mjs";
++import {
++  clampGestureThreshold,
++  DEFAULT_GESTURE_THRESHOLD,
++  PREF_GESTURES_BLACKLIST,
++  PREF_GESTURES_CLOSE_TARGET,
++  PREF_GESTURES_ENABLED,
++  PREF_GESTURES_MAP,
++  PREF_GESTURES_SENSITIVITY,
++  PREF_GESTURES_SHOW_TRAIL,
++  serializeGestureMap,
++} from "chrome://browser/content/personal/personal-gestures-data.mjs";
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-width-slider.mjs";
++// eslint-disable-next-line import-x/no-unassigned-import
++import "chrome://browser/content/preferences/widgets/nimbus-fox-gesture-editor.mjs";
+ 
+ const PERSONAL_UI_FONT_SIZES = [10, 11, 12, 13, 14, 15, 16];
+ 
+@@ -26,6 +39,12 @@ Preferences.addAll([
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+   { id: "browser.tabs.selectMRUOnClose", type: "bool" },
+   { id: "browser.personal.ui.fontSize", type: "int" },
++  { id: PREF_GESTURES_ENABLED, type: "bool" },
++  { id: PREF_GESTURES_SHOW_TRAIL, type: "bool" },
++  { id: PREF_GESTURES_SENSITIVITY, type: "int" },
++  { id: PREF_GESTURES_CLOSE_TARGET, type: "string" },
++  { id: PREF_GESTURES_BLACKLIST, type: "string" },
++  { id: PREF_GESTURES_MAP, type: "string" },
+ ]);
+ 
+ // The Privacy pane registers this pref too; allow either pane to load first.
+@@ -69,6 +88,50 @@ Preferences.addSetting({
+   },
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxGesturesEnabled",
++  pref: PREF_GESTURES_ENABLED,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxGesturesTrail",
++  pref: PREF_GESTURES_SHOW_TRAIL,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxGesturesSensitivity",
++  pref: PREF_GESTURES_SENSITIVITY,
++  get(value) {
++    return String(
++      clampGestureThreshold(value ?? DEFAULT_GESTURE_THRESHOLD)
++    );
++  },
++  set(value) {
++    return clampGestureThreshold(value);
++  },
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxGesturesCloseTarget",
++  pref: PREF_GESTURES_CLOSE_TARGET,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxGesturesBlacklist",
++  pref: PREF_GESTURES_BLACKLIST,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxGestureMap",
++  pref: PREF_GESTURES_MAP,
++  get(value) {
++    return serializeGestureMap(value);
++  },
++  set(value) {
++    return serializeGestureMap(value);
++  },
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabMinWidth",
+   pref: TAB_MIN_WIDTH_PREF,
+@@ -249,4 +312,68 @@ SettingGroupManager.registerGroups({
+       },
+     ],
+   },
++  nimbusFoxGestures: {
++    l10nId: "personal-nimbusfox-gestures-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxGesturesEnabled",
++        l10nId: "personal-nimbusfox-gestures-enabled",
++        control: "moz-toggle",
++      },
++      {
++        id: "nimbusFoxGesturesTrail",
++        l10nId: "personal-nimbusfox-gestures-trail",
++        control: "moz-toggle",
++      },
++      {
++        id: "nimbusFoxGesturesSensitivity",
++        l10nId: "personal-nimbusfox-gestures-sensitivity",
++        control: "moz-select",
++        options: [
++          {
++            value: "16",
++            l10nId: "personal-gesture-sensitivity-high",
++          },
++          {
++            value: "24",
++            l10nId: "personal-gesture-sensitivity-medium",
++          },
++          {
++            value: "32",
++            l10nId: "personal-gesture-sensitivity-low",
++          },
++        ],
++      },
++      {
++        id: "nimbusFoxGesturesCloseTarget",
++        l10nId: "personal-nimbusfox-gestures-close-target",
++        control: "moz-select",
++        options: [
++          {
++            value: "right",
++            l10nId: "personal-gesture-close-right",
++          },
++          {
++            value: "left",
++            l10nId: "personal-gesture-close-left",
++          },
++          {
++            value: "lastActive",
++            l10nId: "personal-gesture-close-last",
++          },
++        ],
++      },
++      {
++        id: "nimbusFoxGesturesBlacklist",
++        l10nId: "personal-nimbusfox-gestures-blacklist",
++        control: "moz-input-text",
++      },
++      {
++        id: "nimbusFoxGestureMap",
++        l10nId: "personal-nimbusfox-gestures-map",
++        control: "nimbus-fox-gesture-editor",
++      },
++    ],
++  },
+ });
+diff --git a/browser/components/preferences/jar.mn b/browser/components/preferences/jar.mn
+index 67372d4b2837..24f25e250289 100644
+--- a/browser/components/preferences/jar.mn
++++ b/browser/components/preferences/jar.mn
+@@ -59,6 +59,8 @@ browser.jar:
+    content/browser/preferences/widgets/nav-notice.css                   (widgets/nav-notice/nav-notice.css)
+    content/browser/preferences/widgets/nimbus-fox-width-slider.mjs      (widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.mjs)
+    content/browser/preferences/widgets/nimbus-fox-width-slider.css      (widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css)
++   content/browser/preferences/widgets/nimbus-fox-gesture-editor.mjs    (widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs)
++   content/browser/preferences/widgets/nimbus-fox-gesture-editor.css    (widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css)
+    content/browser/preferences/widgets/setting-control.css              (widgets/setting-control/setting-control.css)
+    content/browser/preferences/widgets/setting-control.mjs              (widgets/setting-control/setting-control.mjs)
+    content/browser/preferences/widgets/setting-group.mjs                (widgets/setting-group/setting-group.mjs)
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index 58fc81c0415b..f87bb80df588 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -405,6 +405,7 @@ const CONFIG_PANES = Object.freeze({
+       "nimbusFoxTabBehavior",
+       "nimbusFoxTopBar",
+       "nimbusFoxVideo",
++      "nimbusFoxGestures",
+     ],
+     module: "chrome://browser/content/preferences/config/nimbus-fox.mjs",
+   },
+diff --git a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+new file mode 100644
+index 000000000000..4ec050aa0a87
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+@@ -0,0 +1,95 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++.gesture-editor {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-medium, 8px);
++  margin-block-start: var(--space-small, 4px);
++}
++
++.gesture-rows {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-xsmall, 4px);
++}
++
++.gesture-row {
++  display: flex;
++  align-items: center;
++  gap: var(--space-small, 4px);
++  min-block-size: 32px;
++}
++
++.gesture-sequence {
++  flex: 0 0 auto;
++  min-inline-size: 4.5em;
++  font-size: 1.15em;
++  letter-spacing: 0.08em;
++  font-weight: 600;
++}
++
++.gesture-action-select {
++  flex: 1 1 auto;
++  min-inline-size: 0;
++}
++
++.gesture-empty {
++  color: var(--text-color-deemphasized, inherit);
++  padding-block: var(--space-small, 4px);
++}
++
++.gesture-record {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-small, 4px);
++  padding: var(--space-medium, 8px);
++  border: 1px solid var(--input-border-color, color-mix(in srgb, currentColor 25%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background-color: var(--background-color-box, transparent);
++}
++
++.gesture-record-title {
++  font-weight: 600;
++}
++
++.gesture-record-hint {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.92em;
++}
++
++#gesture-capture {
++  inline-size: 100%;
++  block-size: 120px;
++  border: 1px dashed var(--input-border-color, color-mix(in srgb, currentColor 30%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background-color: color-mix(in srgb, currentColor 4%, transparent);
++  cursor: crosshair;
++  touch-action: none;
++}
++
++.gesture-record-controls {
++  display: flex;
++  align-items: center;
++  gap: var(--space-small, 4px);
++  flex-wrap: wrap;
++}
++
++.capture-sequence {
++  flex: 0 0 auto;
++  min-inline-size: 4.5em;
++  font-size: 1.15em;
++  letter-spacing: 0.08em;
++  font-weight: 600;
++}
++
++.gesture-capture-action {
++  flex: 1 1 180px;
++  min-inline-size: 0;
++}
++
++.gesture-footer {
++  display: flex;
++  justify-content: flex-start;
++}
+diff --git a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+new file mode 100644
+index 000000000000..f1aa07b2e1c0
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+@@ -0,0 +1,349 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* global Services */
++
++import { html } from "chrome://global/content/vendor/lit.all.mjs";
++import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
++import {
++  clampGestureThreshold,
++  cloneDefaultGestures,
++  DEFAULT_GESTURE_THRESHOLD,
++  formatGesture,
++  GestureRecognizer,
++  GESTURE_ACTIONS,
++  normalizeGestureMap,
++  PREF_GESTURES_SENSITIVITY,
++} from "chrome://browser/content/personal/personal-gestures-data.mjs";
++
++/**
++ * Editor for the NimbusFox mouse gesture map. Shows one row per gesture
++ * (arrow sequence + action select + remove button) and a recording area where
++ * a right-button drag is recognized into a gesture sequence.
++ *
++ * @tagname nimbus-fox-gesture-editor
++ */
++export class NimbusFoxGestureEditor extends MozBaseInputElement {
++  static inputLayout = "block";
++
++  constructor() {
++    super();
++    this.value = "";
++    this._captureSequence = "";
++    this._captureAction = "back";
++    this._capturing = false;
++    this._capturePoints = [];
++    this._captureRecognizer = null;
++  }
++
++  inputStylesTemplate() {
++    return html`<link
++      rel="stylesheet"
++      href="chrome://browser/content/preferences/widgets/nimbus-fox-gesture-editor.css"
++    />`;
++  }
++
++  get gestures() {
++    let parsed = null;
++    try {
++      parsed = JSON.parse(this.value || "[]");
++    } catch {
++      parsed = null;
++    }
++    return normalizeGestureMap(parsed ?? this.value ?? "");
++  }
++
++  #commit(map) {
++    const normalized = normalizeGestureMap(map);
++    this.value = JSON.stringify(normalized);
++    this.redispatchEvent(
++      new Event("change", { bubbles: true, composed: true })
++    );
++    this.requestUpdate();
++  }
++
++  #changeAction(index, action) {
++    const map = this.gestures.map(item => ({ ...item }));
++    if (!map[index]) {
++      return;
++    }
++    map[index] = { ...map[index], action };
++    this.#commit(map);
++  }
++
++  #remove(index) {
++    const map = this.gestures.map(item => ({ ...item }));
++    if (index < 0 || index >= map.length) {
++      return;
++    }
++    map.splice(index, 1);
++    this.#commit(map);
++  }
++
++  #resetDefaults() {
++    this.#clearCapture();
++    this.#commit(cloneDefaultGestures());
++  }
++
++  #clearCapture() {
++    this._capturing = false;
++    this._captureSequence = "";
++    this._capturePoints = [];
++    this._captureRecognizer = null;
++    const canvas = this.renderRoot?.querySelector("#gesture-capture");
++    if (canvas) {
++      const ctx = canvas.getContext("2d");
++      ctx?.clearRect(0, 0, canvas.width, canvas.height);
++    }
++    this.#updateCaptureUI();
++  }
++
++  #updateCaptureUI() {
++    const root = this.renderRoot;
++    if (!root) {
++      return;
++    }
++    const sequenceEl = root.querySelector(".capture-sequence");
++    if (sequenceEl) {
++      sequenceEl.textContent = formatGesture(this._captureSequence) || "—";
++    }
++    const addButton = root.querySelector("#gesture-add");
++    if (addButton) {
++      addButton.disabled = !this._captureSequence;
++    }
++  }
++
++  #canvasPoint(event, canvas) {
++    const rect = canvas.getBoundingClientRect();
++    return {
++      x: event.clientX - rect.left,
++      y: event.clientY - rect.top,
++    };
++  }
++
++  #drawCapture(canvas, points) {
++    if (!canvas) {
++      return;
++    }
++    const rect = canvas.getBoundingClientRect();
++    const width = Math.max(1, Math.round(rect.width || 360));
++    const height = Math.max(1, Math.round(rect.height || 120));
++    const dpr = window.devicePixelRatio || 1;
++    const pixelWidth = Math.round(width * dpr);
++    const pixelHeight = Math.round(height * dpr);
++    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
++      canvas.width = pixelWidth;
++      canvas.height = pixelHeight;
++    }
++    const ctx = canvas.getContext("2d");
++    if (!ctx) {
++      return;
++    }
++    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
++    ctx.clearRect(0, 0, width, height);
++    if (!points.length) {
++      return;
++    }
++    const styles = window.getComputedStyle(canvas);
++    const accent =
++      styles.getPropertyValue("--color-accent-primary").trim() || "#0a84ff";
++    ctx.strokeStyle = accent;
++    ctx.fillStyle = accent;
++    ctx.lineWidth = 3;
++    ctx.lineCap = "round";
++    ctx.lineJoin = "round";
++    if (points.length === 1) {
++      ctx.beginPath();
++      ctx.arc(points[0].x, points[0].y, 2, 0, Math.PI * 2);
++      ctx.fill();
++      return;
++    }
++    ctx.beginPath();
++    ctx.moveTo(points[0].x, points[0].y);
++    for (let i = 1; i < points.length; i++) {
++      ctx.lineTo(points[i].x, points[i].y);
++    }
++    ctx.stroke();
++  }
++
++  #onPointerDown(event) {
++    if (event.button !== 2) {
++      return;
++    }
++    event.stopPropagation();
++    const canvas = event.currentTarget;
++    const point = this.#canvasPoint(event, canvas);
++    let threshold = DEFAULT_GESTURE_THRESHOLD;
++    try {
++      threshold = clampGestureThreshold(
++        Services.prefs.getIntPref(
++          PREF_GESTURES_SENSITIVITY,
++          DEFAULT_GESTURE_THRESHOLD
++        )
++      );
++    } catch {}
++    this._capturing = true;
++    this._captureSequence = "";
++    this._capturePoints = [point];
++    this._captureRecognizer = new GestureRecognizer(threshold);
++    this._captureRecognizer.start(point.x, point.y);
++    try {
++      canvas.setPointerCapture(event.pointerId);
++    } catch {}
++    this.#drawCapture(canvas, this._capturePoints);
++    this.#updateCaptureUI();
++  }
++
++  #onPointerMove(event) {
++    if (!this._capturing || !this._captureRecognizer) {
++      return;
++    }
++    const canvas = event.currentTarget;
++    const point = this.#canvasPoint(event, canvas);
++    this._captureRecognizer.move(point.x, point.y);
++    this._captureSequence = this._captureRecognizer.sequence;
++    this._capturePoints.push(point);
++    this.#drawCapture(canvas, this._capturePoints);
++    this.#updateCaptureUI();
++  }
++
++  #onPointerUp(event) {
++    if (!this._capturing) {
++      return;
++    }
++    this._capturing = false;
++    this._captureSequence = this._captureRecognizer?.sequence || "";
++    try {
++      event.currentTarget.releasePointerCapture(event.pointerId);
++    } catch {}
++    this.#updateCaptureUI();
++  }
++
++  #onPointerCancel() {
++    if (!this._capturing) {
++      return;
++    }
++    this._capturing = false;
++    this._captureSequence = this._captureRecognizer?.sequence || "";
++    this.#updateCaptureUI();
++  }
++
++  #addCapture() {
++    const sequence = this._captureSequence;
++    if (!sequence) {
++      return;
++    }
++    const map = this.gestures.map(item => ({ ...item }));
++    const existing = map.findIndex(item => item.gesture === sequence);
++    if (existing >= 0) {
++      map[existing] = { gesture: sequence, action: this._captureAction };
++    } else {
++      map.push({ gesture: sequence, action: this._captureAction });
++    }
++    this._capturing = false;
++    this._captureSequence = "";
++    this._capturePoints = [];
++    this._captureRecognizer = null;
++    this.#commit(map);
++  }
++
++  inputTemplate() {
++    const gestures = this.gestures;
++    const actionOptions = () =>
++      GESTURE_ACTIONS.map(
++        action =>
++          html`<moz-option
++            value=${action.id}
++            data-l10n-id=${action.l10nId}
++          ></moz-option>`
++      );
++    return html`
++      <div class="gesture-editor">
++        <div class="gesture-rows">
++          ${gestures.length
++            ? gestures.map(
++                (item, index) => html`
++                  <div class="gesture-row" data-gesture=${item.gesture}>
++                    <span class="gesture-sequence"
++                      >${formatGesture(item.gesture)}</span
++                    >
++                    <moz-select
++                      class="gesture-action-select"
++                      .value=${item.action}
++                      @change=${event =>
++                        this.#changeAction(index, event.target.value)}
++                    >
++                      ${actionOptions()}
++                    </moz-select>
++                    <moz-button
++                      class="gesture-remove"
++                      data-l10n-id="personal-gesture-editor-remove"
++                      @click=${() => this.#remove(index)}
++                    ></moz-button>
++                  </div>
++                `
++              )
++            : html`<div
++                class="gesture-empty"
++                data-l10n-id="personal-gesture-editor-empty"
++              ></div>`}
++        </div>
++
++        <div class="gesture-record">
++          <div
++            class="gesture-record-title"
++            data-l10n-id="personal-gesture-editor-capture-title"
++          ></div>
++          <div
++            class="gesture-record-hint"
++            data-l10n-id="personal-gesture-editor-hint"
++          ></div>
++          <canvas
++            id="gesture-capture"
++            width="360"
++            height="120"
++            @pointerdown=${event => this.#onPointerDown(event)}
++            @pointermove=${event => this.#onPointerMove(event)}
++            @pointerup=${event => this.#onPointerUp(event)}
++            @pointercancel=${event => this.#onPointerCancel(event)}
++            @contextmenu=${event => {
++              event.preventDefault();
++              event.stopPropagation();
++            }}
++          ></canvas>
++          <div class="gesture-record-controls">
++            <span class="capture-sequence"
++              >${formatGesture(this._captureSequence) || "—"}</span
++            >
++            <moz-select
++              class="gesture-capture-action"
++              .value=${this._captureAction}
++              @change=${event => {
++                this._captureAction = event.target.value;
++              }}
++            >
++              ${actionOptions()}
++            </moz-select>
++            <moz-button
++              id="gesture-add"
++              data-l10n-id="personal-gesture-editor-add"
++              ?disabled=${!this._captureSequence}
++              @click=${() => this.#addCapture()}
++            ></moz-button>
++          </div>
++        </div>
++
++        <div class="gesture-footer">
++          <moz-button
++            class="gesture-reset"
++            data-l10n-id="personal-gesture-editor-reset"
++            @click=${() => this.#resetDefaults()}
++          ></moz-button>
++        </div>
++      </div>
++    `;
++  }
++}
++
++customElements.define("nimbus-fox-gesture-editor", NimbusFoxGestureEditor);
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 8b5ac5dc0c56..22f3752e3a29 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -144,6 +144,94 @@ personal-nimbusfox-video-group =
+ personal-nimbusfox-autoplay =
+     .label = Allow video autoplay with sound
+     .description = Websites (including YouTube) can start videos with sound automatically. When off, videos wait for the Play button.
++personal-nimbusfox-gestures-group =
++    .label = Mouse gestures
++    .description = Right-button mouse gestures on pages. Changes apply immediately.
++personal-nimbusfox-gestures-enabled =
++    .label = Enable mouse gestures
++    .description = Hold the right mouse button and draw a gesture on a page.
++personal-nimbusfox-gestures-trail =
++    .label = Show gesture trail
++    .description = Draw a line behind the pointer while a gesture is in progress.
++personal-nimbusfox-gestures-sensitivity =
++    .label = Gesture sensitivity
++    .description = How far the pointer must move to recognize a direction.
++personal-gesture-sensitivity-high =
++    .label = High (16 px)
++personal-gesture-sensitivity-medium =
++    .label = Medium (24 px)
++personal-gesture-sensitivity-low =
++    .label = Low (32 px)
++personal-nimbusfox-gestures-close-target =
++    .label = Tab to activate after closing a tab with a gesture
++    .description = Choose which tab becomes active after the current tab is closed by a gesture.
++personal-gesture-close-right =
++    .label = Right (default)
++personal-gesture-close-left =
++    .label = Left
++personal-gesture-close-last =
++    .label = Last active
++personal-nimbusfox-gestures-blacklist =
++    .label = Sites without gestures
++    .description = Domains separated by commas, for example: youtube.com, example.com. Gestures are disabled on these sites.
++personal-nimbusfox-gestures-map =
++    .label = Gesture assignments
++    .description = Pick an action for each gesture, remove it, or record a new gesture with the right mouse button.
++personal-gesture-editor-capture-title = Record a new gesture
++personal-gesture-editor-hint = Hold the right mouse button in the area below and draw a gesture, then choose an action and press Add.
++personal-gesture-editor-add =
++    .label = Add
++personal-gesture-editor-reset =
++    .label = Reset to preset
++personal-gesture-editor-remove =
++    .label = Remove
++personal-gesture-editor-empty = No gestures yet — record one below.
++personal-gesture-action-back =
++    .label = Back
++personal-gesture-action-forward =
++    .label = Forward
++personal-gesture-action-reload =
++    .label = Reload
++personal-gesture-action-reload-bypass-cache =
++    .label = Reload bypassing cache
++personal-gesture-action-scroll-top =
++    .label = Scroll to top
++personal-gesture-action-scroll-bottom =
++    .label = Scroll to bottom
++personal-gesture-action-close-tab =
++    .label = Close tab
++personal-gesture-action-new-tab =
++    .label = New tab
++personal-gesture-action-duplicate-tab =
++    .label = Duplicate tab
++personal-gesture-action-reopen-closed-tab =
++    .label = Reopen closed tab
++personal-gesture-action-next-tab =
++    .label = Next tab
++personal-gesture-action-prev-tab =
++    .label = Previous tab
++personal-gesture-action-first-tab =
++    .label = First tab
++personal-gesture-action-last-tab =
++    .label = Last tab
++personal-gesture-action-stop =
++    .label = Stop loading
++personal-gesture-action-zoom-in =
++    .label = Zoom in
++personal-gesture-action-zoom-out =
++    .label = Zoom out
++personal-gesture-action-zoom-reset =
++    .label = Reset zoom
++personal-gesture-action-fullscreen =
++    .label = Toggle full screen
++personal-gesture-action-find =
++    .label = Find on page
++personal-gesture-action-mute-tab =
++    .label = Toggle tab mute
++personal-gesture-action-pin-tab =
++    .label = Pin or unpin tab
++personal-gesture-action-open-link-new-tab =
++    .label = Open link under pointer in a new tab
+ 
+ ## Personal browser: end-to-end encrypted sync
+ 

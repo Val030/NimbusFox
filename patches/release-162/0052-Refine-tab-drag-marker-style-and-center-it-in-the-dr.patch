@@ -1,0 +1,253 @@
+From c23c7261490492ab84d7d2858f36c619ca7e6b09 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 02:38:21 +0300
+Subject: [PATCH 052/158] Refine tab drag marker style and center it in the
+ drop gap
+
+Use a thinner 2 px translucent accent bar without glow, and anchor the marker to the center of the canonical insertion gap (computed from non-dragged neighbours around the drop index) instead of dropElement/dropBefore. This fixes the marker jumping between opposite edges of the same gap on small pointer movements, while still tracking the final gap boundary during CSS transitions and handling start/end/group drops.
+---
+ .../tabbrowser/content/drag-and-drop.mjs      | 167 ++++++++++++------
+ browser/themes/shared/tabbrowser/tabs.css     |  11 +-
+ 2 files changed, 116 insertions(+), 62 deletions(-)
+
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index 59347037c258..41fa8f974aa0 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -2645,7 +2645,7 @@ export class TabDragAndDrop {
+       dropBefore == dragData.dropBefore &&
+       dropElement == dragData.dropElement
+     ) {
+-      this.#updateDropMarker(dropElement, dropBefore);
++      this.#updateDropMarker(newDropElementIndex, movingTabs, movingTabsSet);
+       return;
+     }
+ 
+@@ -2665,7 +2665,7 @@ export class TabDragAndDrop {
+       item.style.transform = transform;
+     }
+ 
+-    this.#updateDropMarker(dropElement, dropBefore);
++    this.#updateDropMarker(newDropElementIndex, movingTabs, movingTabsSet);
+   }
+ 
+   _checkWithinPinnedContainerBounds({
+@@ -2749,30 +2749,111 @@ export class TabDragAndDrop {
+     }
+   }
+ 
+-  #updateDropMarker(dropElement, dropBefore) {
+-    let target = null;
+-    if (
+-      dropElement &&
+-      (isTab(dropElement) ||
+-        isSplitViewWrapper(dropElement) ||
+-        isTabGroupLabel(dropElement))
+-    ) {
+-      target = dropElement;
+-    } else if (dropElement?.tabs) {
+-      // Dropping before/after a whole tab group: anchor the marker to the
+-      // nearest visible, non-dragged tab of that group.
+-      let groupTabs = dropElement.tabs.filter(
+-        tab => tab.visible && !tab._dragData && !tab.hasAttribute("dragtarget")
+-      );
+-      if (groupTabs.length) {
+-        target = dropBefore ? groupTabs[0] : groupTabs[groupTabs.length - 1];
++  /**
++   * @param {Element} item
++   * @returns {{ left: number, right: number, top: number, bottom: number, width: number, height: number } | null}
++   */
++  #getFinalDragRect(item) {
++    const el = elementToMove(item);
++    const rect = el.getBoundingClientRect();
++    if (!rect.width && !rect.height) {
++      return null;
++    }
++    // Background tabs animate toward their new transform over a transition.
++    // Use the final transform position so the marker is anchored to where the
++    // gap will settle rather than lagging behind the animation.
++    const currentShift = getTransformTranslation(
++      window.getComputedStyle(el).transform
++    );
++    const finalShift = getTransformTranslation(el.style.transform);
++    const dx = finalShift.x - currentShift.x;
++    const dy = finalShift.y - currentShift.y;
++    return {
++      left: rect.left + dx,
++      right: rect.right + dx,
++      top: rect.top + dy,
++      bottom: rect.bottom + dy,
++      width: rect.width,
++      height: rect.height,
++    };
++  }
++
++  /**
++   * Show the insertion marker centered in the gap for a drop index. Anchoring
++   * to the gap (rather than dropElement/dropBefore) keeps the marker in one
++   * place when the "after previous tab" and "before next tab" targets describe
++   * the same insertion point.
++   *
++   * @param {number} dropIndex
++   * @param {Array} movingTabs
++   * @param {Set} movingTabsSet
++   */
++  #updateDropMarker(dropIndex, movingTabs, movingTabsSet) {
++    if (!Number.isInteger(dropIndex)) {
++      this.#hideDropMarker();
++      return;
++    }
++    let leftItem = null;
++    let rightItem = null;
++    for (const item of this._tabbrowserTabs.dragAndDropElements) {
++      if (movingTabsSet.has(item)) {
++        continue;
++      }
++      if (item.elementIndex < dropIndex) {
++        leftItem = item;
++      } else {
++        rightItem = item;
++        break;
+       }
+     }
+-    if (target) {
+-      this.#showDropMarker(target, dropBefore);
+-    } else {
++    const leftRect = leftItem ? this.#getFinalDragRect(leftItem) : null;
++    const rightRect = rightItem ? this.#getFinalDragRect(rightItem) : null;
++    if (!leftRect && !rightRect) {
+       this.#hideDropMarker();
++      return;
+     }
++    const vertical = this._tabbrowserTabs.verticalMode;
++    const rtl = this._rtlMode;
++    let gapSize = 0;
++    for (const tab of movingTabs) {
++      const rect = elementToMove(tab).getBoundingClientRect();
++      gapSize += vertical ? rect.height : rect.width;
++    }
++    let axisCenter;
++    let crossStart;
++    let crossSize;
++    if (vertical) {
++      const ref = rightRect || leftRect;
++      crossStart = ref.left;
++      crossSize = ref.width;
++      if (leftRect && rightRect) {
++        axisCenter = (leftRect.bottom + rightRect.top) / 2;
++      } else if (rightRect) {
++        axisCenter = rightRect.top - gapSize / 2;
++      } else {
++        axisCenter = leftRect.bottom + gapSize / 2;
++      }
++    } else {
++      const ref = rightRect || leftRect;
++      crossStart = ref.top;
++      crossSize = ref.height;
++      if (rtl) {
++        if (leftRect && rightRect) {
++          axisCenter = (rightRect.right + leftRect.left) / 2;
++        } else if (rightRect) {
++          axisCenter = rightRect.right + gapSize / 2;
++        } else {
++          axisCenter = leftRect.left - gapSize / 2;
++        }
++      } else if (leftRect && rightRect) {
++        axisCenter = (leftRect.right + rightRect.left) / 2;
++      } else if (rightRect) {
++        axisCenter = rightRect.left - gapSize / 2;
++      } else {
++        axisCenter = leftRect.right + gapSize / 2;
++      }
++    }
++    this.#showDropMarkerAt(axisCenter, crossStart, crossSize, vertical);
+   }
+ 
+   #ensureDropMarker() {
+@@ -2790,47 +2871,21 @@ export class TabDragAndDrop {
+     return marker;
+   }
+ 
+-  /**
+-   * Show the accent insertion marker at the boundary before/after a tab.
+-   *
+-   * @param {Element} target
+-   * @param {boolean} before
+-   */
+-  #showDropMarker(target, before) {
+-    const marker = target ? this.#ensureDropMarker() : null;
+-    if (!marker || !target) {
+-      this.#hideDropMarker();
+-      return;
+-    }
+-    const targetEl = elementToMove(target);
+-    const rect = targetEl.getBoundingClientRect();
+-    if (!rect.width && !rect.height) {
+-      this.#hideDropMarker();
+-      return;
+-    }
+-    // Background tabs animate toward their new transform over a transition.
+-    // Anchor the marker at the final boundary so it doesn't lag behind the gap
+-    // when the pointer pauses right after crossing a drop threshold.
+-    const currentShift = getTransformTranslation(
+-      window.getComputedStyle(targetEl).transform
+-    );
+-    const finalShift = getTransformTranslation(targetEl.style.transform);
+-    const shiftX = finalShift.x - currentShift.x;
+-    const shiftY = finalShift.y - currentShift.y;
++  #showDropMarkerAt(axisCenter, crossStart, crossSize, vertical) {
++    const marker = this.#ensureDropMarker();
+     const containerRect = this._tabbrowserTabs.getBoundingClientRect();
+-    const vertical = this._tabbrowserTabs.verticalMode;
+     marker.classList.toggle("vertical", vertical);
+     marker.hidden = false;
+     if (vertical) {
+-      marker.style.left = `${rect.left - containerRect.left}px`;
+-      marker.style.top = `${(before ? rect.top : rect.bottom) + shiftY - containerRect.top}px`;
+-      marker.style.width = `${rect.width}px`;
++      marker.style.left = `${crossStart - containerRect.left}px`;
++      marker.style.top = `${axisCenter - containerRect.top}px`;
++      marker.style.width = `${crossSize}px`;
+       marker.style.height = "";
+     } else {
+-      marker.style.left = `${(before ? rect.left : rect.right) + shiftX - containerRect.left}px`;
+-      marker.style.top = `${rect.top + shiftY - containerRect.top}px`;
++      marker.style.left = `${axisCenter - containerRect.left}px`;
++      marker.style.top = `${crossStart - containerRect.top}px`;
+       marker.style.width = "";
+-      marker.style.height = `${rect.height}px`;
++      marker.style.height = `${crossSize}px`;
+     }
+   }
+ 
+diff --git a/browser/themes/shared/tabbrowser/tabs.css b/browser/themes/shared/tabbrowser/tabs.css
+index 23a9fb781ca0..2f9e941182ea 100644
+--- a/browser/themes/shared/tabbrowser/tabs.css
++++ b/browser/themes/shared/tabbrowser/tabs.css
+@@ -3259,11 +3259,10 @@ tab-group {
+ .nimbus-tab-drop-marker {
+   position: absolute;
+   z-index: 10;
+-  width: 3px;
+-  margin-left: -1.5px;
++  width: 2px;
++  margin-left: -1px;
+   border-radius: 999px;
+-  background-color: var(--color-accent-primary, #b58cff);
+-  box-shadow: 0 0 7px 1px color-mix(in srgb, var(--color-accent-primary, #b58cff) 65%, transparent);
++  background-color: color-mix(in srgb, var(--color-accent-primary, #b58cff) 68%, transparent);
+   pointer-events: none;
+   transition:
+     left 80ms ease-out,
+@@ -3276,9 +3275,9 @@ tab-group {
+ 
+ .nimbus-tab-drop-marker.vertical {
+   width: auto;
+-  height: 3px;
++  height: 2px;
+   margin-left: 0;
+-  margin-top: -1.5px;
++  margin-top: -1px;
+ }
+ 
+ .dragfeedback-tab {

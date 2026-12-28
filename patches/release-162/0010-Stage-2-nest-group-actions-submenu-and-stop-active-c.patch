@@ -1,0 +1,180 @@
+From 693f79668b48163a4a046fa74ccb51f0154d4fd7 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 17:25:53 +0300
+Subject: [PATCH 010/158] Stage 2: nest group actions submenu and stop active
+ chip opening dropdown
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 91 ++++++++++++++++---
+ 1 file changed, 80 insertions(+), 11 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 0458b9cf8026..aecd3d1f0e94 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -62,6 +62,7 @@ export class PersonalGroupsUI {
+     this._menuAnchor = null;
+     this._menuRect = null;
+     this._menuGroup = null;
++    this._menuAsSubmenu = false;
+     this._updateScheduled = false;
+     this._handlers = null;
+   }
+@@ -180,7 +181,10 @@ export class PersonalGroupsUI {
+     if (this.dialogBackdrop) {
+       event.preventDefault();
+       this.closeDialogs();
+-    } else if (!this.dropdownPopup?.hidden || !this.groupMenuPopup?.hidden) {
++    } else if (!this.groupMenuPopup?.hidden) {
++      event.preventDefault();
++      this.#closeGroupMenu();
++    } else if (!this.dropdownPopup?.hidden) {
+       event.preventDefault();
+       this.closePopups();
+     }
+@@ -264,10 +268,8 @@ export class PersonalGroupsUI {
+       }
+       event.preventDefault();
+       event.stopPropagation();
+-      if (active) {
+-        this.toggleDropdown(chip);
+-      } else {
+-        this.closePopups();
++      this.closePopups();
++      if (!active) {
+         this.manager.switchToGroup(group);
+       }
+     });
+@@ -360,6 +362,9 @@ export class PersonalGroupsUI {
+     }
+     this.#populateDropdown();
+     this.#positionPopup(this.dropdownPopup, this._dropdownRect);
++    if (!this.groupMenuPopup.hidden && this._menuAsSubmenu) {
++      this.#positionGroupMenu();
++    }
+   }
+ 
+   toggleDropdown(anchor) {
+@@ -469,7 +474,15 @@ export class PersonalGroupsUI {
+     menuButton.addEventListener("click", event => {
+       event.preventDefault();
+       event.stopPropagation();
+-      this.openGroupMenu(group, menuButton);
++      if (
++        this._menuAsSubmenu &&
++        !this.groupMenuPopup.hidden &&
++        this._menuGroup === group
++      ) {
++        this.#closeGroupMenu();
++        return;
++      }
++      this.openGroupMenu(group, menuButton, { keepDropdown: true });
+     });
+     row.append(menuButton);
+     row.addEventListener("click", event => {
+@@ -492,7 +505,7 @@ export class PersonalGroupsUI {
+     return row;
+   }
+ 
+-  openGroupMenu(group, anchor) {
++  openGroupMenu(group, anchor, { keepDropdown = false } = {}) {
+     if (!group?.isConnected) {
+       return;
+     }
+@@ -500,13 +513,65 @@ export class PersonalGroupsUI {
+       this.#rectOf(anchor) ||
+       this.#rectOf(this.rail) ||
+       DOMRect.fromRect({ x: 8, y: 48, width: 1, height: 1 });
+-    this.dropdownPopup.hidden = true;
++    const asSubmenu = keepDropdown && !this.dropdownPopup.hidden;
++    if (!asSubmenu) {
++      this.dropdownPopup.hidden = true;
++    }
+     this.groupMenuPopup.hidden = true;
+     this._menuAnchor = anchor;
+     this._menuRect = rect;
+     this._menuGroup = group;
++    this._menuAsSubmenu = asSubmenu;
+     this.#populateGroupMenu(group, "main");
+-    this.#positionPopup(this.groupMenuPopup, rect);
++    this.#positionGroupMenu();
++  }
++
++  #closeGroupMenu() {
++    if (this.groupMenuPopup) {
++      this.groupMenuPopup.hidden = true;
++    }
++    this._menuAnchor = null;
++    this._menuRect = null;
++    this._menuGroup = null;
++    this._menuAsSubmenu = false;
++  }
++
++  #positionGroupMenu() {
++    const popup = this.groupMenuPopup;
++    if (!popup) {
++      return;
++    }
++    popup.hidden = false;
++    popup.style.left = "0px";
++    popup.style.top = "0px";
++    if (!this._menuAsSubmenu || this.dropdownPopup.hidden) {
++      this.#positionPopup(popup, this._menuRect);
++      return;
++    }
++    const popupRect = popup.getBoundingClientRect();
++    const dropdownRect = this.dropdownPopup.getBoundingClientRect();
++    const row = this._menuGroup
++      ? [...this.dropdownPopup.querySelectorAll(".personal-group-row")].find(
++          item => item.dataset.groupId === this._menuGroup.id
++        )
++      : null;
++    const rowRect = row?.getBoundingClientRect() || this._menuRect;
++    const margin = 6;
++    let left = dropdownRect.right + 4;
++    if (left + popupRect.width > window.innerWidth - margin) {
++      left = dropdownRect.left - popupRect.width - 4;
++    }
++    left = Math.max(
++      margin,
++      Math.min(left, window.innerWidth - popupRect.width - margin)
++    );
++    let top = (rowRect?.top ?? dropdownRect.top) - 4;
++    top = Math.max(
++      margin,
++      Math.min(top, window.innerHeight - popupRect.height - margin)
++    );
++    popup.style.left = `${left}px`;
++    popup.style.top = `${top}px`;
+   }
+ 
+   #populateGroupMenu(group, mode, moveTargets = null) {
+@@ -544,7 +609,10 @@ export class PersonalGroupsUI {
+       const back = this.#createMenuItem(
+         "personal-groups-move-cancel",
+         "Cancel",
+-        () => this.#populateGroupMenu(group, "main")
++        () => {
++          this.#populateGroupMenu(group, "main");
++          this.#positionGroupMenu();
++        }
+       );
+       popup.append(back);
+       return;
+@@ -562,7 +630,7 @@ export class PersonalGroupsUI {
+           item => item !== group && item.isConnected
+         );
+         this.#populateGroupMenu(group, "move", targets);
+-        this.#positionPopup(this.groupMenuPopup, this._menuRect);
++        this.#positionGroupMenu();
+       })
+     );
+     if (this.manager.isCloudGroup(group)) {
+@@ -673,6 +741,7 @@ export class PersonalGroupsUI {
+     this._menuAnchor = null;
+     this._menuRect = null;
+     this._menuGroup = null;
++    this._menuAsSubmenu = false;
+   }
+ 
+   closeDialogs() {

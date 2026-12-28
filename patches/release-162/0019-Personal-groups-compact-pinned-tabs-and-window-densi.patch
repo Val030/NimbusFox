@@ -1,0 +1,497 @@
+From c96c2dc04170c073fa5a37ec9e2b5f56c47f0f41 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 00:29:14 +0300
+Subject: [PATCH 019/158] Personal groups: compact pinned tabs and window
+ density adaptation
+
+---
+ .../personal/content/personal-groups-ui.mjs   |  36 ++-
+ .../personal/content/personal-groups.css      | 222 ++++++++++++++----
+ 2 files changed, 200 insertions(+), 58 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index c2898f1756da..28e477d2a16d 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -287,6 +287,15 @@ export class PersonalGroupsUI {
+         this.closePopups();
+         this.scheduleUpdate();
+       },
++      uidensitychanged: () => {
++        this.#updateRailMaxWidth();
++        if (!this._railPress) {
++          this.#applyRailCap();
++        }
++        this.#renderPinnedRail();
++        this.#queueScrollButtonsUpdate();
++        this.scheduleUpdate();
++      },
+       blur: event => {
+         // Only react to the window losing focus, not to focus moving between
+         // elements inside the window (blur in capture phase catches both).
+@@ -983,14 +992,27 @@ export class PersonalGroupsUI {
+     rail.replaceChildren(...buttons);
+     rail.hidden = !pinnedTabs.length;
+ 
+-    const collapsedWidth =
+-      parseFloat(
+-        getComputedStyle(document.documentElement).getPropertyValue(
+-          "--tab-collapsed-width"
+-        )
+-      ) || 48;
++    const railStyle = getComputedStyle(rail);
++    const rootStyle = getComputedStyle(document.documentElement);
++    let backgroundWidth = parseFloat(
++      rootStyle.getPropertyValue("--tab-collapsed-background-width")
++    );
++    if (!Number.isFinite(backgroundWidth) || !backgroundWidth) {
++      backgroundWidth =
++        parseFloat(rootStyle.getPropertyValue("--tab-min-height")) || 32;
++    }
++    const cellExtra =
++      parseFloat(railStyle.getPropertyValue("--personal-pinned-cell-extra")) ||
++      8;
++    const cellGap = parseFloat(railStyle.columnGap || railStyle.gap) || 0;
++    const railPadding =
++      (parseFloat(railStyle.paddingLeft) || 0) +
++      (parseFloat(railStyle.paddingRight) || 0);
++    const cellWidth = backgroundWidth + cellExtra;
+     const pinnedWidth = pinnedTabs.length
+-      ? pinnedTabs.length * collapsedWidth + (pinnedTabs.length - 1) * 4 + 4
++      ? pinnedTabs.length * cellWidth +
++        (pinnedTabs.length - 1) * cellGap +
++        railPadding
+       : 0;
+     const target = document.getElementById(
+       "TabsToolbar-customization-target"
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 5723348ed2dc..99ea33f8ee2b 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -4,6 +4,119 @@
+ 
+ /* Personal browser: horizontal Yandex-style tab groups. */
+ 
++/* Density tokens: follow Firefox's resolved uidensity attribute on :root. */
++:root {
++  --personal-chip-height: 28px;
++  --personal-chip-padding-inline: 9px;
++  --personal-chip-gap: 6px;
++  --personal-chip-radius: 14px;
++  --personal-chip-max-width: max(184px, 14em);
++  --personal-rail-gap: 5px;
++  --personal-menu-size: 28px;
++  --personal-menu-font-size: 15px;
++  --personal-count-min-height: 18px;
++  --personal-count-min-width: 18px;
++  --personal-scroll-arrow-width: 16px;
++  --personal-scroll-icon-size: 12px;
++  --personal-fade-gap: 14px;
++  --personal-fade-size: 24px;
++  --personal-tab-arrow-width: 18px;
++  --personal-tab-fade-gap: 14px;
++  --personal-tab-fade-size: 22px;
++  --personal-resizer-width: 10px;
++  --personal-pinned-cell-extra: 8px;
++  --personal-pinned-rail-gap: 2px;
++  --personal-pinned-rail-padding: 2px;
++  --personal-pinned-icon-size: 16px;
++  --personal-popup-padding: 6px;
++  --personal-popup-header-padding: 6px 9px 5px;
++  --personal-group-row-height: 32px;
++  --personal-group-row-padding: 3px 5px 3px 9px;
++  --personal-popup-item-height: 30px;
++  --personal-popup-item-padding: 5px 10px;
++  --personal-row-icon-button-size: 26px;
++  --personal-row-icon-size: 14px;
++  --personal-dialog-gap: 12px;
++  --personal-dialog-padding: 18px;
++  --personal-dialog-control-height: 30px;
++  --personal-dialog-input-padding: 7px 9px;
++  --personal-dialog-button-padding: 6px 14px;
++  --personal-dialog-button-min-width: 74px;
++  --personal-swatch-size: 26px;
++}
++
++:root[uidensity="compact"] {
++  --personal-chip-height: 24px;
++  --personal-chip-padding-inline: 8px;
++  --personal-chip-gap: 5px;
++  --personal-chip-radius: 12px;
++  --personal-chip-max-width: max(176px, 14em);
++  --personal-rail-gap: 4px;
++  --personal-menu-size: 24px;
++  --personal-menu-font-size: 14px;
++  --personal-count-min-height: 16px;
++  --personal-count-min-width: 16px;
++  --personal-pinned-cell-extra: 8px;
++  --personal-pinned-rail-gap: 2px;
++  --personal-pinned-rail-padding: 2px;
++  --personal-pinned-icon-size: 16px;
++  --personal-popup-padding: 5px;
++  --personal-popup-header-padding: 5px 8px 4px;
++  --personal-group-row-height: 28px;
++  --personal-group-row-padding: 2px 4px 2px 8px;
++  --personal-popup-item-height: 26px;
++  --personal-popup-item-padding: 4px 9px;
++  --personal-row-icon-button-size: 24px;
++  --personal-row-icon-size: 13px;
++  --personal-dialog-gap: 10px;
++  --personal-dialog-padding: 14px;
++  --personal-dialog-control-height: 26px;
++  --personal-dialog-input-padding: 5px 8px;
++  --personal-dialog-button-padding: 4px 12px;
++  --personal-dialog-button-min-width: 66px;
++  --personal-swatch-size: 24px;
++}
++
++:root[uidensity="touch"] {
++  --personal-chip-height: 36px;
++  --personal-chip-padding-inline: 12px;
++  --personal-chip-gap: 7px;
++  --personal-chip-radius: 18px;
++  --personal-chip-max-width: max(200px, 14em);
++  --personal-rail-gap: 6px;
++  --personal-menu-size: 36px;
++  --personal-menu-font-size: 18px;
++  --personal-count-min-height: 22px;
++  --personal-count-min-width: 22px;
++  --personal-scroll-arrow-width: 20px;
++  --personal-scroll-icon-size: 14px;
++  --personal-fade-gap: 16px;
++  --personal-fade-size: 26px;
++  --personal-tab-arrow-width: 20px;
++  --personal-tab-fade-gap: 16px;
++  --personal-tab-fade-size: 24px;
++  --personal-resizer-width: 14px;
++  --personal-pinned-cell-extra: 12px;
++  --personal-pinned-rail-gap: 4px;
++  --personal-pinned-rail-padding: 3px;
++  --personal-pinned-icon-size: 20px;
++  --personal-popup-padding: 8px;
++  --personal-popup-header-padding: 8px 11px 6px;
++  --personal-group-row-height: 40px;
++  --personal-group-row-padding: 5px 7px 5px 11px;
++  --personal-popup-item-height: 38px;
++  --personal-popup-item-padding: 8px 12px;
++  --personal-row-icon-button-size: 34px;
++  --personal-row-icon-size: 17px;
++  --personal-dialog-gap: 14px;
++  --personal-dialog-padding: 20px;
++  --personal-dialog-control-height: 40px;
++  --personal-dialog-input-padding: 10px 12px;
++  --personal-dialog-button-padding: 9px 16px;
++  --personal-dialog-button-min-width: 88px;
++  --personal-swatch-size: 32px;
++}
++
+ #personal-groups-rail,
+ #personal-pinned-rail,
+ .personal-groups-popup,
+@@ -61,7 +174,7 @@
+   align-items: center;
+   align-self: stretch;
+   flex: 0 1 auto;
+-  gap: 4px;
++  gap: var(--personal-rail-gap);
+   min-width: 0;
+   max-width: var(--personal-groups-rail-cap, var(--personal-groups-rail-max, 50vw));
+   margin-inline: 4px 6px;
+@@ -85,7 +198,7 @@
+ .personal-groups-chips {
+   display: flex;
+   align-items: center;
+-  gap: 4px;
++  gap: var(--personal-rail-gap);
+   flex: 1 1 auto;
+   min-width: 0;
+   padding: 2px 1px;
+@@ -122,26 +235,26 @@
+ }
+ 
+ .personal-groups-chips[data-fade-start] {
+-  --personal-chips-fade-start-gap: 14px;
+-  --personal-chips-fade-start-size: 24px;
++  --personal-chips-fade-start-gap: var(--personal-fade-gap);
++  --personal-chips-fade-start-size: var(--personal-fade-size);
+ }
+ 
+ .personal-groups-chips[data-fade-end] {
+-  --personal-chips-fade-end-gap: 14px;
+-  --personal-chips-fade-end-size: 24px;
++  --personal-chips-fade-end-gap: var(--personal-fade-gap);
++  --personal-chips-fade-end-size: var(--personal-fade-size);
+ }
+ 
+ .personal-group-chip {
+   display: inline-flex;
+   align-items: center;
+-  gap: 6px;
++  gap: var(--personal-chip-gap);
+   flex: 0 0 auto;
+   min-width: 56px;
+-  max-width: max(176px, 14em);
+-  height: 26px;
+-  padding: 0 9px;
++  max-width: var(--personal-chip-max-width);
++  height: var(--personal-chip-height);
++  padding: 0 var(--personal-chip-padding-inline);
+   border: 1px solid color-mix(in srgb, var(--personal-group-color) 48%, transparent);
+-  border-radius: 13px;
++  border-radius: var(--personal-chip-radius);
+   background: color-mix(in srgb, var(--personal-group-color) 13%, transparent);
+   color: inherit;
+   font: inherit;
+@@ -154,7 +267,7 @@
+ .personal-group-chip-unnamed {
+   justify-content: center;
+   min-width: 42px;
+-  gap: 6px;
++  gap: var(--personal-chip-gap);
+ }
+ 
+ .personal-group-chip-default:not(:has(.personal-group-chip-count)),
+@@ -185,8 +298,8 @@
+   align-items: center;
+   justify-content: center;
+   flex: 0 0 auto;
+-  width: 16px;
+-  height: 26px;
++  width: var(--personal-scroll-arrow-width);
++  height: var(--personal-chip-height);
+   padding: 0;
+   border: 0;
+   border-radius: 0;
+@@ -209,8 +322,8 @@
+ }
+ 
+ .personal-groups-scroll-icon {
+-  width: 12px;
+-  height: 12px;
++  width: var(--personal-scroll-icon-size);
++  height: var(--personal-scroll-icon-size);
+   -moz-context-properties: fill, fill-opacity;
+   fill: currentColor;
+   pointer-events: none;
+@@ -236,9 +349,9 @@
+ .personal-groups-resizer {
+   position: absolute;
+   inset-block: 0;
+-  inset-inline-end: -5px;
++  inset-inline-end: calc(var(--personal-resizer-width) / -2);
+   z-index: 5;
+-  width: 10px;
++  width: var(--personal-resizer-width);
+   cursor: col-resize;
+   outline: none;
+   user-select: none;
+@@ -324,13 +437,13 @@
+ }
+ 
+ #tabbrowser-arrowscrollbox[orient="horizontal"][overflowing]:not([scrolledtostart])::part(scrollbox) {
+-  --personal-tab-fade-start-gap: 14px;
+-  --personal-tab-fade-start-size: 22px;
++  --personal-tab-fade-start-gap: var(--personal-tab-fade-gap);
++  --personal-tab-fade-start-size: var(--personal-tab-fade-size);
+ }
+ 
+ #tabbrowser-arrowscrollbox[orient="horizontal"][overflowing]:not([scrolledtoend])::part(scrollbox) {
+-  --personal-tab-fade-end-gap: 14px;
+-  --personal-tab-fade-end-size: 22px;
++  --personal-tab-fade-end-gap: var(--personal-tab-fade-gap);
++  --personal-tab-fade-end-size: var(--personal-tab-fade-size);
+ }
+ 
+ #tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-up),
+@@ -342,7 +455,7 @@
+   align-items: center;
+   justify-content: center;
+   box-sizing: border-box;
+-  width: 18px;
++  width: var(--personal-tab-arrow-width);
+   height: 100%;
+   padding: 0;
+   margin: 0;
+@@ -420,8 +533,8 @@
+   justify-content: center;
+   flex: 0 0 auto;
+   box-sizing: border-box;
+-  min-width: max(18px, calc(2ch + 6px));
+-  height: max(18px, 1.35em);
++  min-width: max(var(--personal-count-min-width), calc(2ch + 6px));
++  height: max(var(--personal-count-min-height), 1.35em);
+   padding: 0 3px;
+   border-radius: 999px;
+   background: color-mix(in srgb, currentColor 14%, transparent);
+@@ -467,15 +580,15 @@
+   align-items: center;
+   justify-content: center;
+   flex: 0 0 auto;
+-  width: 26px;
+-  height: 26px;
++  width: var(--personal-menu-size);
++  height: var(--personal-menu-size);
+   padding: 0;
+   border: 0;
+   border-radius: 6px;
+   background: transparent;
+   color: inherit;
+   font: inherit;
+-  font-size: 15px;
++  font-size: var(--personal-menu-font-size);
+   line-height: 1;
+   cursor: pointer;
+   appearance: none;
+@@ -492,8 +605,8 @@
+   align-items: center;
+   align-self: stretch;
+   flex: 0 0 auto;
+-  gap: 4px;
+-  padding-inline: 2px;
++  gap: var(--personal-pinned-rail-gap);
++  padding-inline: var(--personal-pinned-rail-padding);
+   color: inherit;
+   -moz-window-dragging: no-drag;
+ }
+@@ -508,7 +621,11 @@
+   align-items: center;
+   justify-content: center;
+   flex: 0 0 auto;
+-  width: var(--tab-collapsed-width);
++  box-sizing: border-box;
++  width: calc(
++    var(--tab-collapsed-background-width, var(--tab-min-height)) +
++      var(--personal-pinned-cell-extra)
++  );
+   height: var(--tab-min-height);
+   padding: 0;
+   border: 0;
+@@ -528,7 +645,7 @@
+   height: var(--tab-collapsed-background-width, var(--tab-min-height));
+   border: 1px solid transparent;
+   border-radius: var(--tab-border-radius, 8px);
+-  background: transparent;
++  background: color-mix(in srgb, currentColor 7%, transparent);
+   pointer-events: none;
+ }
+ 
+@@ -553,8 +670,8 @@
+ .personal-pinned-tab-icon {
+   position: relative;
+   z-index: 1;
+-  width: 16px;
+-  height: 16px;
++  width: var(--personal-pinned-icon-size);
++  height: var(--personal-pinned-icon-size);
+   object-fit: contain;
+   pointer-events: none;
+ }
+@@ -638,7 +755,7 @@ tab-group[personal-inactive] {
+   min-width: 272px;
+   max-width: min(380px, calc(100vw - 12px));
+   max-height: min(70vh, 560px);
+-  padding: 6px;
++  padding: var(--personal-popup-padding);
+   overflow-y: auto;
+   border: 1px solid var(--personal-border);
+   border-radius: 10px;
+@@ -666,7 +783,7 @@ tab-group[personal-inactive] {
+ }
+ 
+ .personal-popup-header {
+-  padding: 6px 9px 5px;
++  padding: var(--personal-popup-header-padding);
+   color: var(--personal-text-muted);
+   font-size: 0.85em;
+   font-weight: var(--font-weight-semibold, 600);
+@@ -684,8 +801,8 @@ tab-group[personal-inactive] {
+   display: flex;
+   align-items: center;
+   gap: 8px;
+-  min-height: 32px;
+-  padding: 3px 5px 3px 9px;
++  min-height: var(--personal-group-row-height);
++  padding: var(--personal-group-row-padding);
+   border-radius: 6px;
+   cursor: pointer;
+   outline: none;
+@@ -736,8 +853,8 @@ tab-group[personal-inactive] {
+   align-items: center;
+   justify-content: center;
+   flex: 0 0 auto;
+-  width: 26px;
+-  height: 26px;
++  width: var(--personal-row-icon-button-size);
++  height: var(--personal-row-icon-button-size);
+   padding: 0;
+   border: 0;
+   border-radius: 5px;
+@@ -758,8 +875,8 @@ tab-group[personal-inactive] {
+ }
+ 
+ .personal-row-icon {
+-  width: 14px;
+-  height: 14px;
++  width: var(--personal-row-icon-size);
++  height: var(--personal-row-icon-size);
+   -moz-context-properties: fill;
+   fill: currentColor;
+   opacity: 0.85;
+@@ -778,8 +895,8 @@ tab-group[personal-inactive] {
+   align-items: center;
+   width: 100%;
+   box-sizing: border-box;
+-  min-height: 30px;
+-  padding: 5px 10px;
++  min-height: var(--personal-popup-item-height);
++  padding: var(--personal-popup-item-padding);
+   border: 0;
+   border-radius: 6px;
+   background: transparent;
+@@ -816,10 +933,10 @@ tab-group[personal-inactive] {
+ .personal-groups-dialog {
+   display: flex;
+   flex-direction: column;
+-  gap: 12px;
++  gap: var(--personal-dialog-gap);
+   box-sizing: border-box;
+   width: min(400px, calc(100vw - 32px));
+-  padding: 18px;
++  padding: var(--personal-dialog-padding);
+   border: 1px solid var(--personal-border);
+   border-radius: 12px;
+   background: var(--personal-surface);
+@@ -845,7 +962,8 @@ tab-group[personal-inactive] {
+ .personal-dialog-input {
+   box-sizing: border-box;
+   width: 100%;
+-  padding: 7px 9px;
++  min-height: var(--personal-dialog-control-height);
++  padding: var(--personal-dialog-input-padding);
+   border: 1px solid var(--input-border-color, var(--personal-border));
+   border-radius: 6px;
+   background: var(--personal-surface-soft);
+@@ -865,8 +983,8 @@ tab-group[personal-inactive] {
+ }
+ 
+ .personal-swatch {
+-  width: 26px;
+-  height: 26px;
++  width: var(--personal-swatch-size);
++  height: var(--personal-swatch-size);
+   padding: 0;
+   border: 2px solid transparent;
+   border-radius: 50%;
+@@ -897,8 +1015,10 @@ tab-group[personal-inactive] {
+ }
+ 
+ .personal-dialog-button {
+-  min-width: 74px;
+-  padding: 6px 14px;
++  box-sizing: border-box;
++  min-width: var(--personal-dialog-button-min-width);
++  min-height: var(--personal-dialog-control-height);
++  padding: var(--personal-dialog-button-padding);
+   border: 1px solid var(--personal-border);
+   border-radius: 6px;
+   background: var(--personal-surface-soft);

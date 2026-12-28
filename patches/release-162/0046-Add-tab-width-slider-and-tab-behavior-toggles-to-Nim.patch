@@ -1,0 +1,340 @@
+From a68cae0111a3fd230b36dbe7717005e39e5fce18 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 19 Dec 2026 23:31:51 +0300
+Subject: [PATCH 046/158] Add tab width slider and tab behavior toggles to
+ NimbusFox settings
+
+---
+ .../preferences/config/nimbus-fox.mjs         | 37 +++++++-
+ browser/components/preferences/jar.mn         |  2 +
+ browser/components/preferences/preferences.js |  2 +-
+ .../nimbus-fox-width-slider.css               | 90 +++++++++++++++++++
+ .../nimbus-fox-width-slider.mjs               | 69 ++++++++++++++
+ .../components/tabbrowser/Tabbrowser.sys.mjs  | 18 ++--
+ browser/locales/en-US/browser/personal.ftl    |  9 ++
+ 7 files changed, 217 insertions(+), 10 deletions(-)
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.mjs
+
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 27478265dbaa..1893e3d4b5ab 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -7,6 +7,8 @@
+ 
+ import { Preferences } from "chrome://global/content/preferences/Preferences.mjs";
+ import { SettingGroupManager } from "chrome://browser/content/preferences/config/SettingGroupManager.mjs";
++// eslint-disable-next-line import-x/no-unassigned-import
++import "chrome://browser/content/preferences/widgets/nimbus-fox-width-slider.mjs";
+ 
+ const PERSONAL_UI_FONT_SIZES = [10, 11, 12, 13, 14, 15, 16];
+ 
+@@ -19,6 +21,8 @@ const TAB_MIN_WIDTH_MAX = 225;
+ Preferences.addAll([
+   { id: "browser.personal.tabs.style", type: "string" },
+   { id: TAB_MIN_WIDTH_PREF, type: "int" },
++  { id: "browser.tabs.insertAfterCurrent", type: "bool" },
++  { id: "browser.tabs.selectMRUOnClose", type: "bool" },
+   { id: "browser.personal.ui.fontSize", type: "int" },
+ ]);
+ 
+@@ -27,6 +31,16 @@ Preferences.addSetting({
+   pref: "browser.personal.tabs.style",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabInsertAfterCurrent",
++  pref: "browser.tabs.insertAfterCurrent",
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSelectLastActiveOnClose",
++  pref: "browser.tabs.selectMRUOnClose",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabMinWidth",
+   pref: TAB_MIN_WIDTH_PREF,
+@@ -150,7 +164,28 @@ SettingGroupManager.registerGroups({
+       {
+         id: "nimbusFoxTabMinWidth",
+         l10nId: "personal-nimbusfox-tabs-min-width",
+-        control: "moz-input-number",
++        control: "nimbus-fox-width-slider",
++        controlAttrs: {
++          min: TAB_MIN_WIDTH_MIN,
++          max: TAB_MIN_WIDTH_MAX,
++          step: 1,
++        },
++      },
++    ],
++  },
++  nimbusFoxTabBehavior: {
++    l10nId: "personal-nimbusfox-tab-behavior-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxTabInsertAfterCurrent",
++        l10nId: "personal-nimbusfox-tabs-insert-after-current",
++        control: "moz-toggle",
++      },
++      {
++        id: "nimbusFoxTabSelectLastActiveOnClose",
++        l10nId: "personal-nimbusfox-tabs-select-last-active",
++        control: "moz-toggle",
+       },
+     ],
+   },
+diff --git a/browser/components/preferences/jar.mn b/browser/components/preferences/jar.mn
+index 903b8cfee135..67372d4b2837 100644
+--- a/browser/components/preferences/jar.mn
++++ b/browser/components/preferences/jar.mn
+@@ -57,6 +57,8 @@ browser.jar:
+    content/browser/preferences/widgets/placeholder-message.css          (widgets/placeholder-message/placeholder-message.css)
+    content/browser/preferences/widgets/nav-notice.mjs                   (widgets/nav-notice/nav-notice.mjs)
+    content/browser/preferences/widgets/nav-notice.css                   (widgets/nav-notice/nav-notice.css)
++   content/browser/preferences/widgets/nimbus-fox-width-slider.mjs      (widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.mjs)
++   content/browser/preferences/widgets/nimbus-fox-width-slider.css      (widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css)
+    content/browser/preferences/widgets/setting-control.css              (widgets/setting-control/setting-control.css)
+    content/browser/preferences/widgets/setting-control.mjs              (widgets/setting-control/setting-control.mjs)
+    content/browser/preferences/widgets/setting-group.mjs                (widgets/setting-group/setting-group.mjs)
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index e312479c0423..f046e1ac2477 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -400,7 +400,7 @@ const CONFIG_PANES = Object.freeze({
+   nimbusFox: {
+     l10nId: "personal-nimbusfox-settings-header",
+     iconSrc: "chrome://global/skin/icons/settings.svg",
+-    groupIds: ["nimbusFoxTabs", "nimbusFoxTopBar"],
++    groupIds: ["nimbusFoxTabs", "nimbusFoxTabBehavior", "nimbusFoxTopBar"],
+     module: "chrome://browser/content/preferences/config/nimbus-fox.mjs",
+   },
+   notifications: {
+diff --git a/browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css b/browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css
+new file mode 100644
+index 000000000000..7e07e11854f8
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css
+@@ -0,0 +1,90 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++.slider-row {
++  display: flex;
++  align-items: center;
++  gap: var(--space-medium);
++  margin-block-start: var(--space-small);
++  min-block-size: var(--input-height);
++}
++
++#input {
++  flex: 1 1 auto;
++  width: auto;
++  min-width: 0;
++  min-height: 0;
++  block-size: 24px;
++  margin: 0;
++  cursor: pointer;
++  appearance: none;
++  background: transparent;
++}
++
++#input::-moz-range-track {
++  block-size: 4px;
++  border-radius: 999px;
++  background-color: color-mix(in srgb, currentColor 22%, transparent);
++}
++
++#input::-moz-range-progress {
++  block-size: 4px;
++  border-radius: 999px;
++  background-color: var(--color-accent-primary);
++}
++
++#input::-moz-range-thumb {
++  inline-size: 18px;
++  block-size: 18px;
++  border: 2px solid var(--color-accent-primary);
++  border-radius: 50%;
++  background-color: var(--background-color-box);
++  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
++}
++
++#input:hover::-moz-range-thumb {
++  background-color: color-mix(
++    in srgb,
++    var(--color-accent-primary) 18%,
++    var(--background-color-box)
++  );
++}
++
++#input:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: 4px;
++  border-radius: 999px;
++}
++
++#input:disabled {
++  cursor: default;
++  opacity: var(--button-opacity-disabled);
++}
++
++.slider-value {
++  flex: 0 0 auto;
++  min-inline-size: 4.5em;
++  text-align: end;
++  font-variant-numeric: tabular-nums;
++  color: var(--text-color-deemphasized, inherit);
++}
++
++@media (forced-colors) {
++  #input::-moz-range-track {
++    background-color: CanvasText;
++  }
++
++  #input::-moz-range-progress {
++    background-color: Highlight;
++  }
++
++  #input::-moz-range-thumb {
++    border-color: Highlight;
++    background-color: Canvas;
++  }
++
++  .slider-value {
++    color: inherit;
++  }
++}
+diff --git a/browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.mjs b/browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.mjs
+new file mode 100644
+index 000000000000..faab50088497
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.mjs
+@@ -0,0 +1,69 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { html } from "chrome://global/content/vendor/lit.all.mjs";
++import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
++
++/**
++ * A range slider used by the NimbusFox tab width setting.
++ *
++ * @tagname nimbus-fox-width-slider
++ * @property {string} value - The current value as a string.
++ * @property {number} min - The minimum value.
++ * @property {number} max - The maximum value.
++ * @property {number} step - The step size.
++ */
++export class NimbusFoxWidthSlider extends MozBaseInputElement {
++  static properties = {
++    min: { type: Number },
++    max: { type: Number },
++    step: { type: Number },
++  };
++  static inputLayout = "block";
++
++  constructor() {
++    super();
++    this.value = "76";
++    this.min = 50;
++    this.max = 225;
++    this.step = 1;
++  }
++
++  inputStylesTemplate() {
++    return html`<link
++      rel="stylesheet"
++      href="chrome://browser/content/preferences/widgets/nimbus-fox-width-slider.css"
++    />`;
++  }
++
++  handleInput(event) {
++    this.value = event.target.value;
++    this.redispatchEvent(
++      new Event("change", { bubbles: true, composed: true })
++    );
++  }
++
++  inputTemplate() {
++    const value = Number.parseInt(this.value, 10);
++    const displayValue = Number.isFinite(value) ? value : this.min;
++    return html`
++      <div class="slider-row">
++        <input
++          id="input"
++          type="range"
++          min=${this.min}
++          max=${this.max}
++          step=${this.step}
++          .value=${String(displayValue)}
++          ?disabled=${this.disabled || this.parentDisabled}
++          aria-describedby="description"
++          aria-valuetext=${`${displayValue} px`}
++          @input=${this.handleInput}
++        />
++        <output class="slider-value" for="input">${displayValue} px</output>
++      </div>
++    `;
++  }
++}
++customElements.define("nimbus-fox-width-slider", NimbusFoxWidthSlider);
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 9c7d4375cd46..f80156103f78 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -7416,14 +7416,6 @@ export class Tabbrowser {
+       return successor;
+     }
+ 
+-    if (
+-      aTab.owner?.visible &&
+-      !excludeTabs.has(aTab.owner) &&
+-      Services.prefs.getBoolPref("browser.tabs.selectOwnerOnClose")
+-    ) {
+-      return aTab.owner;
+-    }
+-
+     // Try to find a remaining tab that comes after the given tab
+     let remainingTabs = Array.prototype.filter.call(
+       this.visibleTabs,
+@@ -7452,6 +7444,16 @@ export class Tabbrowser {
+       }
+     }
+ 
++    // Owner selection applies when MRU selection is disabled or has no
++    // candidates.
++    if (
++      aTab.owner?.visible &&
++      !excludeTabs.has(aTab.owner) &&
++      Services.prefs.getBoolPref("browser.tabs.selectOwnerOnClose")
++    ) {
++      return aTab.owner;
++    }
++
+     let tab = this.tabContainer.findNextTab(aTab, {
+       direction: 1,
+       filter: _tab => remainingTabs.includes(_tab),
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 8ff7dcfb9ec7..cb73ca04fdbf 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -120,6 +120,15 @@ personal-nimbusfox-tabs-width-no-shrink =
+ personal-nimbusfox-tabs-min-width =
+     .label = Custom tab width
+     .description = Minimum tab width in pixels (50–225)
++personal-nimbusfox-tab-behavior-group =
++    .label = Tab behavior
++    .description = Opening and closing tabs. Changes apply immediately.
++personal-nimbusfox-tabs-insert-after-current =
++    .label = Open new tabs next to the active tab
++    .description = Ctrl+T and the + button insert a tab right after the current one instead of at the end of the tab strip.
++personal-nimbusfox-tabs-select-last-active =
++    .label = Switch to the last active tab on close
++    .description = Return to the tab you were on before the closed one instead of the adjacent tab.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips.

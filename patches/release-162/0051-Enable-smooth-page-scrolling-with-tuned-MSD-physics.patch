@@ -1,0 +1,113 @@
+From 6b25bd5c25b3f62f47596cafc802d010179432b5 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 01:44:57 +0300
+Subject: [PATCH 051/158] Enable smooth page scrolling with tuned MSD physics
+
+Turn on general.smoothScroll.msdPhysics by default and set spring constants calibrated on a 180 Hz display (continuousMotionMaxDeltaMS 220, motionBegin 600, regular 450, slowdown 1400, slowdownMinDeltaMS 50, slowdownMinDeltaRatio 0.5). Add the NimbusFox Scrolling group with a single smooth scrolling toggle and localized strings.
+---
+ browser/app/profile/firefox.js                  | 12 ++++++++++++
+ .../preferences/config/nimbus-fox.mjs           | 17 +++++++++++++++++
+ browser/components/preferences/preferences.js   |  7 ++++++-
+ browser/locales/en-US/browser/personal.ftl      |  6 ++++++
+ 4 files changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index b33077cdb5f2..20e570fe164b 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1227,6 +1227,18 @@ pref("browser.personal.tabs.style", "classic");
+ // Protect pinned tabs (native and personal-group pinned) from wheel/Ctrl+W.
+ pref("browser.personal.tabs.protectPinned", true);
+ 
++// Personal browser: smooth scrolling (MSD physics) enabled by default.
++// Spring constants calibrated on a 180 Hz display: soft start and easing
++// (~0.4 s per wheel notch) while a moderate slowdown spring avoids sudden
++// jumps during continuous wheel scrolling.
++pref("general.smoothScroll.msdPhysics.enabled", true);
++pref("general.smoothScroll.msdPhysics.continuousMotionMaxDeltaMS", 220);
++pref("general.smoothScroll.msdPhysics.motionBeginSpringConstant", 600);
++pref("general.smoothScroll.msdPhysics.regularSpringConstant", 450);
++pref("general.smoothScroll.msdPhysics.slowdownSpringConstant", 1400);
++pref("general.smoothScroll.msdPhysics.slowdownMinDeltaMS", 50);
++pref("general.smoothScroll.msdPhysics.slowdownMinDeltaRatio", "0.5");
++
+ // Personal browser: Stage 4 end-to-end encrypted sync (groups, tabs, pinned).
+ pref("browser.personal.sync.enabled", false);
+ pref("browser.personal.sync.rememberKey", true);
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index b0f9357ea37b..1d2abf40542a 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -25,6 +25,7 @@ Preferences.addAll([
+   { id: "browser.tabs.insertAfterCurrent", type: "bool" },
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+   { id: "browser.tabs.selectMRUOnClose", type: "bool" },
++  { id: "general.smoothScroll.msdPhysics.enabled", type: "bool" },
+   { id: "browser.personal.ui.fontSize", type: "int" },
+ ]);
+ 
+@@ -53,6 +54,11 @@ Preferences.addSetting({
+   pref: "browser.personal.tabs.protectPinned",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxSmoothScroll",
++  pref: "general.smoothScroll.msdPhysics.enabled",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabMinWidth",
+   pref: TAB_MIN_WIDTH_PREF,
+@@ -211,6 +217,17 @@ SettingGroupManager.registerGroups({
+       },
+     ],
+   },
++  nimbusFoxScrolling: {
++    l10nId: "personal-nimbusfox-scrolling-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxSmoothScroll",
++        l10nId: "personal-nimbusfox-smooth-scroll",
++        control: "moz-toggle",
++      },
++    ],
++  },
+   nimbusFoxTopBar: {
+     l10nId: "personal-nimbusfox-topbar-group",
+     headingLevel: 2,
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index f046e1ac2477..a1bdbb08b25e 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -400,7 +400,12 @@ const CONFIG_PANES = Object.freeze({
+   nimbusFox: {
+     l10nId: "personal-nimbusfox-settings-header",
+     iconSrc: "chrome://global/skin/icons/settings.svg",
+-    groupIds: ["nimbusFoxTabs", "nimbusFoxTabBehavior", "nimbusFoxTopBar"],
++    groupIds: [
++      "nimbusFoxTabs",
++      "nimbusFoxTabBehavior",
++      "nimbusFoxScrolling",
++      "nimbusFoxTopBar",
++    ],
+     module: "chrome://browser/content/preferences/config/nimbus-fox.mjs",
+   },
+   notifications: {
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 35154b840e8f..0001e2faf270 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -135,6 +135,12 @@ personal-nimbusfox-tabs-select-last-active =
+ personal-nimbusfox-tabs-protect-pinned =
+     .label = Protect pinned tabs from closing
+     .description = Do not close pinned tabs (regular and in groups) with the mouse wheel or Ctrl+W. Unpin them to close.
++personal-nimbusfox-scrolling-group =
++    .label = Scrolling
++    .description = Page scrolling smoothness. Changes apply immediately.
++personal-nimbusfox-smooth-scroll =
++    .label = Smooth scrolling (Chrome/Yandex-like)
++    .description = Use inertial MSD physics for wheel and keyboard scrolling.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips.

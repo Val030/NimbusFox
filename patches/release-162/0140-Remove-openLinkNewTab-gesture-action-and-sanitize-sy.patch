@@ -1,0 +1,303 @@
+From 7e54ca96672fadb460862671cdd9b596a6569c9e Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 22:27:29 +0300
+Subject: [PATCH 140/158] Remove openLinkNewTab gesture action and sanitize
+ synced gesture map
+
+---
+ .../actors/PersonalMouseGesturesChild.sys.mjs | 19 -----------
+ .../content/personal-gestures-data.mjs        | 20 ++++++++---
+ .../content/personal-mouse-gestures.mjs       | 33 ++++++++++---------
+ .../personal/content/personal-sync-prefs.mjs  | 33 ++++++++++++++++++-
+ .../personal/content/personal-sync.mjs        |  6 ++++
+ browser/locales/en-US/browser/personal.ftl    |  2 --
+ 6 files changed, 72 insertions(+), 41 deletions(-)
+
+diff --git a/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs b/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+index 71dd1015c108..5b7a2dfd0156 100644
+--- a/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
++++ b/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+@@ -16,7 +16,6 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+   #cancelled = false;
+   #startX = 0;
+   #startY = 0;
+-  #linkUrl = null;
+   #pageUrl = "";
+   #suppressContextMenuUntil = 0;
+   #contextMenuListener = null;
+@@ -110,7 +109,6 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+     this.#cancelled = false;
+     this.#startX = event.screenX;
+     this.#startY = event.screenY;
+-    this.#linkUrl = this.#getLinkUrl(event);
+     this.#ensureListeners();
+   }
+ 
+@@ -128,7 +126,6 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+       this.sendAsyncMessage("PersonalMouseGestures:Start", {
+         screenX: this.#startX,
+         screenY: this.#startY,
+-        linkUrl: this.#linkUrl,
+         pageUrl: this.#pageUrl,
+       });
+     }
+@@ -163,22 +160,6 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+     this.#tracking = false;
+     this.#active = false;
+     this.#cancelled = false;
+-    this.#linkUrl = null;
+-  }
+-
+-  #getLinkUrl(event) {
+-    try {
+-      const target = event.composedTarget || event.target;
+-      const link = target?.closest?.("a[href]");
+-      if (!link) {
+-        return null;
+-      }
+-      const url = new URL(link.href, this.contentWindow.location.href);
+-      if (url.protocol === "http:" || url.protocol === "https:") {
+-        return url.href;
+-      }
+-    } catch {}
+-    return null;
+   }
+ 
+   #isDisabledPage() {
+diff --git a/browser/components/personal/content/personal-gestures-data.mjs b/browser/components/personal/content/personal-gestures-data.mjs
+index f99c12e4e81d..b7371c52a761 100644
+--- a/browser/components/personal/content/personal-gestures-data.mjs
++++ b/browser/components/personal/content/personal-gestures-data.mjs
+@@ -67,10 +67,6 @@ export const GESTURE_ACTIONS = [
+   { id: "find", l10nId: "personal-gesture-action-find" },
+   { id: "muteTab", l10nId: "personal-gesture-action-mute-tab" },
+   { id: "pinTab", l10nId: "personal-gesture-action-pin-tab" },
+-  {
+-    id: "openLinkNewTab",
+-    l10nId: "personal-gesture-action-open-link-new-tab",
+-  },
+ ];
+ 
+ export const ACTION_BY_ID = new Map(
+@@ -185,6 +181,22 @@ export function serializeGestureMap(value) {
+   return JSON.stringify(normalizeGestureMap(value));
+ }
+ 
++export function sanitizeGestureMapValue(raw) {
++  if (typeof raw !== "string" || !raw.trim()) {
++    return raw;
++  }
++  let parsed;
++  try {
++    parsed = JSON.parse(raw);
++  } catch {
++    return raw;
++  }
++  if (!Array.isArray(parsed)) {
++    return raw;
++  }
++  return JSON.stringify(normalizeGestureMap(parsed));
++}
++
+ export function clampGestureThreshold(value) {
+   const number = Number.parseInt(value, 10);
+   if (!Number.isFinite(number)) {
+diff --git a/browser/components/personal/content/personal-mouse-gestures.mjs b/browser/components/personal/content/personal-mouse-gestures.mjs
+index 58c496dd922b..effa9f7aa653 100644
+--- a/browser/components/personal/content/personal-mouse-gestures.mjs
++++ b/browser/components/personal/content/personal-mouse-gestures.mjs
+@@ -17,6 +17,7 @@ import {
+   isUrlBlacklisted,
+   normalizeGestureMap,
+   normalizeTrailColor,
++  sanitizeGestureMapValue,
+   PREF_GESTURES_BLACKLIST,
+   PREF_GESTURES_ENABLED,
+   PREF_GESTURES_MAP,
+@@ -309,7 +310,6 @@ export class PersonalMouseGesturesManager {
+       this._startGesture({
+         screenX: state.startX,
+         screenY: state.startY,
+-        linkUrl: null,
+       });
+     }
+     if (this._gesture) {
+@@ -445,7 +445,6 @@ export class PersonalMouseGesturesManager {
+       showCancelZone,
+       thickness,
+       color,
+-      linkUrl: data.linkUrl || null,
+       cancelled: false,
+       cancelRect: null,
+       map: normalizeGestureMap(
+@@ -544,7 +543,7 @@ export class PersonalMouseGesturesManager {
+     this._gesture = null;
+     this._hideOverlays(true);
+     if (sequence) {
+-      this._executeSequence(sequence, gesture.linkUrl);
++      this._executeSequence(sequence);
+     }
+   }
+ 
+@@ -1069,7 +1068,7 @@ export class PersonalMouseGesturesManager {
+     }
+   }
+ 
+-  _executeSequence(sequence, linkUrl) {
++  _executeSequence(sequence) {
+     const map = normalizeGestureMap(
+       Services.prefs.getStringPref(PREF_GESTURES_MAP, "")
+     );
+@@ -1079,7 +1078,6 @@ export class PersonalMouseGesturesManager {
+     }
+     this.win._personalGestureSuppressContextMenuUntil = Date.now() + 600;
+     this.executeAction(entry.action, {
+-      linkUrl,
+       bypassCache: entry.bypassCache === true,
+       closeTarget: entry.closeTarget || "default",
+     });
+@@ -1087,7 +1085,7 @@ export class PersonalMouseGesturesManager {
+ 
+   executeAction(
+     actionId,
+-    { linkUrl = null, bypassCache = false, closeTarget = "default" } = {}
++    { bypassCache = false, closeTarget = "default" } = {}
+   ) {
+     const win = this.win;
+     const gBrowser = this.gBrowser;
+@@ -1213,15 +1211,6 @@ export class PersonalMouseGesturesManager {
+         case "pinTab":
+           this._togglePin(tab);
+           break;
+-        case "openLinkNewTab":
+-          if (linkUrl && /^https?:/i.test(linkUrl)) {
+-            win.openTrustedLinkIn(linkUrl, "tab", {
+-              inBackground: false,
+-              triggeringPrincipal:
+-                Services.scriptSecurityManager.getSystemPrincipal(),
+-            });
+-          }
+-          break;
+       }
+     } catch (error) {
+       console.error("PersonalMouseGestures: action failed", actionId, error);
+@@ -1296,7 +1285,21 @@ export class PersonalMouseGesturesManager {
+   }
+ }
+ 
++function migrateGestureMapPref() {
++  try {
++    if (!Services.prefs.prefHasUserValue(PREF_GESTURES_MAP)) {
++      return;
++    }
++    const raw = Services.prefs.getStringPref(PREF_GESTURES_MAP, "");
++    const clean = sanitizeGestureMapValue(raw);
++    if (clean !== raw) {
++      Services.prefs.setStringPref(PREF_GESTURES_MAP, clean);
++    }
++  } catch {}
++}
++
+ function initPersonalMouseGestures() {
++  migrateGestureMapPref();
+   if (window.PersonalMouseGestures || window.closed || !window.gBrowser) {
+     return;
+   }
+diff --git a/browser/components/personal/content/personal-sync-prefs.mjs b/browser/components/personal/content/personal-sync-prefs.mjs
+index 7b20204829da..9e4aff368737 100644
+--- a/browser/components/personal/content/personal-sync-prefs.mjs
++++ b/browser/components/personal/content/personal-sync-prefs.mjs
+@@ -2,9 +2,18 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
++import { sanitizeGestureMapValue } from "chrome://browser/content/personal/personal-gestures-data.mjs";
+ import { sameFields } from "chrome://browser/content/personal/personal-sync-records.mjs";
+ 
+ const MOZILLA_SYNC_PREF_PREFIX = "services.sync.prefs.sync.";
++const PREF_GESTURES_MAP = "browser.personal.gestures.map";
++
++function normalizeSyncPrefValue(name, value) {
++  if (name === PREF_GESTURES_MAP && typeof value === "string") {
++    return sanitizeGestureMapValue(value);
++  }
++  return value;
++}
+ 
+ const EXTRA_PREFS = new Set([
+   "browser.uidensity",
+@@ -143,6 +152,7 @@ function normalizePrefFields(value) {
+ }
+ 
+ async function applyPref(name, value) {
++  value = normalizeSyncPrefValue(name, value);
+   const desiredType =
+     typeof value === "boolean"
+       ? Ci.nsIPrefBranch.PREF_BOOL
+@@ -200,6 +210,27 @@ export function createPrefsAdapter() {
+   return {
+     category: "prefs",
+ 
++    normalizeRemoteRecords(records) {
++      const changed = [];
++      for (const [id, record] of Object.entries(records || {})) {
++        if (
++          id !== PREF_GESTURES_MAP ||
++          !record ||
++          typeof record !== "object" ||
++          record.deleted ||
++          typeof record.value !== "string"
++        ) {
++          continue;
++        }
++        const clean = normalizeSyncPrefValue(id, record.value);
++        if (clean !== record.value) {
++          record.value = clean;
++          changed.push(id);
++        }
++      }
++      return changed;
++    },
++
+     async collect() {
+       const entries = [];
+       for (const name of collectSyncablePrefNames()) {
+@@ -212,7 +243,7 @@ export function createPrefsAdapter() {
+         if (isUnsyncableURLPref(name)) {
+           continue;
+         }
+-        const value = readPrefValue(name);
++        const value = normalizeSyncPrefValue(name, readPrefValue(name));
+         if (value === undefined) {
+           continue;
+         }
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 25b9703c75db..1e2b3004efb4 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -2058,6 +2058,12 @@ export class PersonalSync {
+       for (const records of downloadedShards.values()) {
+         Object.assign(remoteMerged, records);
+       }
++      if (typeof adapter.normalizeRemoteRecords === "function") {
++        const normalizedIds = adapter.normalizeRemoteRecords(remoteMerged);
++        for (const id of normalizedIds || []) {
++          dirtySet.add(shardForId(id, category));
++        }
++      }
+ 
+       const collectStartedAt = Date.now();
+       let localEntries;
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 56cc16c9ae22..ef25d257be9e 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -366,8 +366,6 @@ personal-gesture-action-mute-tab = Toggle tab mute
+     .label = Toggle tab mute
+ personal-gesture-action-pin-tab = Pin or unpin tab
+     .label = Pin or unpin tab
+-personal-gesture-action-open-link-new-tab = Open link under pointer in a new tab
+-    .label = Open link under pointer in a new tab
+ 
+ personal-nimbusfox-extensions-group =
+     .label = Local extensions

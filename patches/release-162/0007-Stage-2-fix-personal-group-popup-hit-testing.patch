@@ -1,0 +1,71 @@
+From ce0195a12ef82f98aedf907d45f10ece73c09d41 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 16:45:41 +0300
+Subject: [PATCH 007/158] Stage 2: fix personal group popup hit testing
+
+---
+ .../personal/content/personal-groups-ui.mjs        | 14 ++++++++++++--
+ .../personal/content/personal-groups.css           |  4 ++++
+ 2 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 0125df79efe6..6393be5df039 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -110,6 +110,16 @@ export class PersonalGroupsUI {
+     this.rail = rail;
+   }
+ 
++  #mountLayer(...nodes) {
++    // Panels must live inside the window's body (not as siblings of <html>),
++    // otherwise they paint but fail hit-testing for real pointer events.
++    const root =
++      document.getElementById("browser")?.parentNode ||
++      document.body ||
++      document.documentElement;
++    root.append(...nodes);
++  }
++
+   #createPopups() {
+     this.dropdownPopup = h("div", {
+       class: "personal-groups-popup personal-groups-dropdown",
+@@ -121,7 +131,7 @@ export class PersonalGroupsUI {
+       hidden: true,
+       role: "menu",
+     });
+-    document.documentElement.append(this.dropdownPopup, this.groupMenuPopup);
++    this.#mountLayer(this.dropdownPopup, this.groupMenuPopup);
+   }
+ 
+   #attachGlobalListeners() {
+@@ -691,7 +701,7 @@ export class PersonalGroupsUI {
+       titleFallback
+     );
+     dialog.append(title);
+-    document.documentElement.append(backdrop);
++    this.#mountLayer(backdrop);
+     return dialog;
+   }
+ 
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 91396e4a21d0..d2107b6f8e67 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -222,6 +222,8 @@ tab-group[personal-inactive] {
+   background: var(--personal-surface);
+   color: var(--personal-text);
+   box-shadow: var(--personal-shadow);
++  pointer-events: auto;
++  -moz-window-dragging: no-drag;
+   font: message-box;
+   font-size: 13px;
+   scrollbar-width: thin;
+@@ -384,6 +386,8 @@ tab-group[personal-inactive] {
+   align-items: center;
+   justify-content: center;
+   background: rgba(0, 0, 0, 0.42);
++  pointer-events: auto;
++  -moz-window-dragging: no-drag;
+ }
+ 
+ .personal-groups-dialog {

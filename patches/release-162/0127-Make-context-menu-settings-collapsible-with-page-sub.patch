@@ -1,0 +1,1194 @@
+From 8cfdf846cf9fec4bc7ac47443e2bec8207b4497e Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 14:48:21 +0300
+Subject: [PATCH 127/158] Make context menu settings collapsible with page
+ subcategories
+
+---
+ .../content/personal-context-menus-data.mjs   | 780 ++++++++++--------
+ .../nimbus-fox-context-menus.css              | 117 ++-
+ .../nimbus-fox-context-menus.mjs              | 131 ++-
+ browser/locales/en-US/browser/personal.ftl    |  17 +-
+ 4 files changed, 672 insertions(+), 373 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-context-menus-data.mjs b/browser/components/personal/content/personal-context-menus-data.mjs
+index 54a99152c19d..4f28a0b5db62 100644
+--- a/browser/components/personal/content/personal-context-menus-data.mjs
++++ b/browser/components/personal/content/personal-context-menus-data.mjs
+@@ -1,341 +1,439 @@
+-/* This Source Code Form is subject to the terms of the Mozilla Public
+- * License, v. 2.0. If a copy of the MPL was not distributed with this
+- * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+-
+-export const PREF_CONTEXT_MENUS_CONFIG = "browser.personal.contextMenus.config";
+-export const CONTEXT_MENU_MODE = Object.freeze({
+-  NORMAL: "normal",
+-  HIDDEN: "hidden",
+-  MARKED: "marked",
+-});
+-
+-export const CONTEXT_MENU_GROUPS = [
+-  {
+-    id: "page",
+-    l10nId: "personal-context-menus-group-" + "page",
+-    items: [
+-      { id: "context-back", l10nId: "main-context-menu-back-3", fallback: "Back" },
+-      { id: "context-forward", l10nId: "main-context-menu-forward-3", fallback: "Forward" },
+-      { id: "context-reload", l10nId: "main-context-menu-reload-2", fallback: "Reload" },
+-      { id: "context-stop", l10nId: "main-context-menu-stop-2", fallback: "Stop" },
+-      { id: "context-bookmarkpage", l10nId: "main-context-menu-bookmark-page-2", fallback: "Bookmark Page…" },
+-      { id: "context-viewsource-goToLine", l10nId: "view-source-context-go-to-line", fallback: "Go to Line…" },
+-      { id: "context-viewsource-wrapLongLines", l10nId: "view-source-context-wrap-long-lines-2", fallback: "Wrap Long Lines" },
+-      { id: "context-viewsource-highlightSyntax", l10nId: "view-source-context-highlight-syntax-2", fallback: "Syntax Highlighting" },
+-      { id: "spell-no-suggestions", l10nId: "text-action-spell-no-suggestions", fallback: "No Spelling Suggestions" },
+-      { id: "spell-add-to-dictionary", l10nId: "text-action-spell-add-to-dictionary", fallback: "Add to Dictionary" },
+-      { id: "spell-undo-add-to-dictionary", l10nId: "text-action-spell-undo-add-to-dictionary", fallback: "Undo Add To Dictionary" },
+-      { id: "context-openlinkincurrent", l10nId: "main-context-menu-open-link", fallback: "Open Link" },
+-      { id: "context-openlinkincontainertab", l10nId: "main-context-menu-open-link-in-container-tab", fallback: "Open Link in New Container Tab", args: {"containerName": "…"} },
+-      { id: "context-openlinkintab", l10nId: "main-context-menu-open-link-new-tab", fallback: "Open Link in New Tab" },
+-      { id: "openLinkInPrivateTab", l10nId: "personal-context-open-link-private-tab", fallback: "Open Link in New Private Tab" },
+-      { id: "context-openlinkinsplitview", l10nId: "main-context-menu-open-link-split-view", fallback: "Open Link in Split View" },
+-      { id: "context-openlinkinusercontext-menu", l10nId: "main-context-menu-open-link-container-tab", fallback: "Open Link in New Container Tab" },
+-      { id: "context-openlink", l10nId: "main-context-menu-open-link-new-window", fallback: "Open Link in New Window" },
+-      { id: "context-openlinkprivate", l10nId: "main-context-menu-open-link-new-private-window", fallback: "Open Link in New Private Window" },
+-      { id: "context-openlinksmartwindow", l10nId: "main-context-menu-open-link-new-smart-window", fallback: "Open Link in New Smart Window" },
+-      { id: "context-previewlink", l10nId: "main-context-menu-preview-link", fallback: "Preview Link" },
+-      { id: "context-bookmarklink", l10nId: "main-context-menu-bookmark-link-2", fallback: "Bookmark Link…" },
+-      { id: "context-savelink", l10nId: "main-context-menu-save-link", fallback: "Save Link As…" },
+-      { id: "context-copyemail", l10nId: "main-context-menu-copy-email", fallback: "Copy Email Address" },
+-      { id: "context-copyphone", l10nId: "main-context-menu-copy-phone", fallback: "Copy Phone Number" },
+-      { id: "context-copylink", l10nId: "main-context-menu-copy-link-simple", fallback: "Copy Link" },
+-      { id: "context-stripOnShareLink", l10nId: "main-context-menu-copy-clean-link", fallback: "Copy Clean Link" },
+-      { id: "context-sendlinktodevice", l10nId: "main-context-menu-link-send-to-device", fallback: "Send Link to Device" },
+-      { id: "context-media-play", l10nId: "main-context-menu-media-play", fallback: "Play" },
+-      { id: "context-media-pause", l10nId: "main-context-menu-media-pause", fallback: "Pause" },
+-      { id: "context-media-mute", l10nId: "main-context-menu-media-mute", fallback: "Mute" },
+-      { id: "context-media-unmute", l10nId: "main-context-menu-media-unmute", fallback: "Unmute" },
+-      { id: "context-media-playbackrate", l10nId: "main-context-menu-media-play-speed-2", fallback: "Speed" },
+-      { id: "context-media-playbackrate-050x", l10nId: "main-context-menu-media-play-speed-slow-2", fallback: "0.5×" },
+-      { id: "context-media-playbackrate-100x", l10nId: "main-context-menu-media-play-speed-normal-2", fallback: "1.0×" },
+-      { id: "context-media-playbackrate-125x", l10nId: "main-context-menu-media-play-speed-fast-2", fallback: "1.25×" },
+-      { id: "context-media-playbackrate-150x", l10nId: "main-context-menu-media-play-speed-faster-2", fallback: "1.5×" },
+-      { id: "context-media-playbackrate-200x", l10nId: "main-context-menu-media-play-speed-fastest-2", fallback: "2×" },
+-      { id: "context-media-loop", l10nId: "main-context-menu-media-loop", fallback: "Loop" },
+-      { id: "context-leave-dom-fullscreen", l10nId: "main-context-menu-media-video-leave-fullscreen", fallback: "Exit Full Screen" },
+-      { id: "context-video-fullscreen", l10nId: "main-context-menu-media-video-fullscreen", fallback: "Full Screen" },
+-      { id: "context-media-hidecontrols", l10nId: "main-context-menu-media-hide-controls", fallback: "Hide Controls" },
+-      { id: "context-media-showcontrols", l10nId: "main-context-menu-media-show-controls", fallback: "Show Controls" },
+-      { id: "context-viewvideo", l10nId: "main-context-menu-video-view-new-tab", fallback: "Open Video in New Tab" },
+-      { id: "context-video-pictureinpicture", l10nId: "main-context-menu-media-watch-pip", fallback: "Watch in Picture-in-Picture" },
+-      { id: "context-reloadimage", l10nId: "main-context-menu-image-reload", fallback: "Reload Image" },
+-      { id: "context-viewimage", l10nId: "main-context-menu-image-view-new-tab", fallback: "Open Image in New Tab" },
+-      { id: "context-saveimage", l10nId: "main-context-menu-image-save-as", fallback: "Save Image As…" },
+-      { id: "context-video-saveimage", l10nId: "main-context-menu-video-take-snapshot", fallback: "Take Snapshot…" },
+-      { id: "context-savevideo", l10nId: "main-context-menu-video-save-as", fallback: "Save Video As…" },
+-      { id: "context-saveaudio", l10nId: "main-context-menu-audio-save-as", fallback: "Save Audio As…" },
+-      { id: "context-copyimage-contents", l10nId: "main-context-menu-image-copy", fallback: "Copy Image" },
+-      { id: "context-copyimage", l10nId: "main-context-menu-image-copy-link", fallback: "Copy Image Link" },
+-      { id: "context-copyvideourl", l10nId: "main-context-menu-video-copy-link", fallback: "Copy Video Link" },
+-      { id: "context-copyaudiourl", l10nId: "main-context-menu-audio-copy-link", fallback: "Copy Audio Link" },
+-      { id: "context-sendimage", l10nId: "main-context-menu-image-email", fallback: "Email Image…" },
+-      { id: "context-sendvideo", l10nId: "main-context-menu-video-email", fallback: "Email Video…" },
+-      { id: "context-sendaudio", l10nId: "main-context-menu-audio-email", fallback: "Email Audio…" },
+-      { id: "context-imagetext", l10nId: "main-context-menu-image-copy-text", fallback: "Copy Text From Image" },
+-      { id: "context-viewimageinfo", l10nId: "main-context-menu-image-info", fallback: "View Image Info" },
+-      { id: "context-viewimagedesc", l10nId: "main-context-menu-image-desc", fallback: "View Description" },
+-      { id: "context-visual-search", l10nId: "personal-context-menu-item-visual-search", fallback: "Search image with…" },
+-      { id: "context-setDesktopBackground", l10nId: "main-context-menu-image-set-image-as-background", fallback: "Set Image as Desktop Background…" },
+-      { id: "context-savepage", l10nId: "main-context-menu-page-save", fallback: "Save Page As…" },
+-      { id: "fill-login", l10nId: "personal-context-menu-item-fill-login", fallback: "Fill login" },
+-      { id: "fill-login-generated-password", l10nId: "main-context-menu-suggest-strong-password", fallback: "Suggest Strong Password…" },
+-      { id: "use-relay-mask", l10nId: "main-context-menu-use-relay-mask", fallback: "Use Relay Email Mask" },
+-      { id: "manage-saved-logins", l10nId: "main-context-menu-manage-passwords", fallback: "Manage Passwords" },
+-      { id: "context-undo", l10nId: "text-action-undo", fallback: "Undo" },
+-      { id: "context-redo", l10nId: "text-action-redo", fallback: "Redo" },
+-      { id: "context-cut", l10nId: "text-action-cut", fallback: "Cut" },
+-      { id: "context-copy", l10nId: "text-action-copy", fallback: "Copy" },
+-      { id: "context-paste", l10nId: "text-action-paste", fallback: "Paste" },
+-      { id: "context-paste-no-formatting", l10nId: "text-action-paste-no-formatting", fallback: "Paste Without Formatting" },
+-      { id: "context-delete", l10nId: "text-action-delete", fallback: "Delete" },
+-      { id: "context-selectall", l10nId: "text-action-select-all", fallback: "Select All" },
+-      { id: "context-pdfjs-comment-selection", l10nId: "text-action-comment-selection-2", fallback: "Add Comment to Selection" },
+-      { id: "context-pdfjs-highlight-selection", l10nId: "text-action-highlight-selection-2", fallback: "Highlight Selection" },
+-      { id: "context-reveal-password", l10nId: "main-context-menu-reveal-password", fallback: "Reveal Password" },
+-      { id: "context-print-selection", l10nId: "main-context-menu-print-selection-2", fallback: "Print Selection…" },
+-      { id: "context-copy-link-to-highlight", l10nId: "text-action-copy-link-to-highlight-2", fallback: "Copy Link to Highlight" },
+-      { id: "context-copy-clean-link-to-highlight", l10nId: "text-action-copy-clean-link-to-highlight-2", fallback: "Copy Clean Link to Highlight" },
+-      { id: "context-remove-highlight", l10nId: "text-action-remove-highlight-2", fallback: "Remove Highlight" },
+-      { id: "context-pdfjs-undo", l10nId: "text-action-undo", fallback: "Undo" },
+-      { id: "context-pdfjs-redo", l10nId: "text-action-redo", fallback: "Redo" },
+-      { id: "context-pdfjs-cut", l10nId: "text-action-cut", fallback: "Cut" },
+-      { id: "context-pdfjs-copy", l10nId: "text-action-copy", fallback: "Copy" },
+-      { id: "context-pdfjs-paste", l10nId: "text-action-paste", fallback: "Paste" },
+-      { id: "context-pdfjs-delete", l10nId: "text-action-delete", fallback: "Delete" },
+-      { id: "context-pdfjs-select-all", l10nId: "text-action-select-all", fallback: "Select All" },
+-      { id: "context-pdfjs-copy-page", l10nId: "main-context-menu-pdfjs-copy-page2", fallback: "Copy page" },
+-      { id: "context-pdfjs-cut-page", l10nId: "main-context-menu-pdfjs-cut-page2", fallback: "Cut page" },
+-      { id: "context-pdfjs-delete-page", l10nId: "main-context-menu-pdfjs-delete-page2", fallback: "Delete page" },
+-      { id: "context-pdfjs-save-page", l10nId: "main-context-menu-pdfjs-save-page2", fallback: "Save selection as…" },
+-      { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
+-      { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
+-      { id: "context-add-engine", l10nId: "main-context-menu-add-engine", fallback: "Add Search Engine" },
+-      { id: "context-searchselect", l10nId: "personal-context-menu-item-search", fallback: "Search with…" },
+-      { id: "context-searchselect-private", l10nId: "personal-context-menu-item-search-private", fallback: "Search in private window with…" },
+-      { id: "context-translate-selection", l10nId: "main-context-menu-translate-selection", fallback: "Translate Selection…" },
+-      { id: "context-turn-on-highlight-menu", l10nId: "main-context-menu-turn-on-actions-menu", fallback: "Turn On Actions Menu" },
+-      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+-      { id: "context-create-aitab", l10nId: "personal-context-menu-item-create-ai-tab", fallback: "Create AI tab" },
+-      { id: "frame", l10nId: "main-context-menu-frame", fallback: "This Frame" },
+-      { id: "context-showonlythisframe", l10nId: "main-context-menu-frame-show-this", fallback: "Show Only This Frame" },
+-      { id: "context-openframeintab", l10nId: "main-context-menu-frame-open-tab", fallback: "Open Frame in New Tab" },
+-      { id: "context-openframe", l10nId: "main-context-menu-frame-open-window", fallback: "Open Frame in New Window" },
+-      { id: "context-reloadframe", l10nId: "main-context-menu-frame-reload", fallback: "Reload Frame" },
+-      { id: "context-bookmarkframe", l10nId: "main-context-menu-frame-add-bookmark", fallback: "Bookmark Frame…" },
+-      { id: "context-saveframe", l10nId: "main-context-menu-frame-save-as", fallback: "Save Frame As…" },
+-      { id: "context-printframe", l10nId: "main-context-menu-frame-print", fallback: "Print Frame…" },
+-      { id: "context-viewframesource", l10nId: "main-context-menu-frame-view-source", fallback: "View Frame Source" },
+-      { id: "context-viewframeinfo", l10nId: "main-context-menu-frame-view-info", fallback: "View Frame Info" },
+-      { id: "spell-check-enabled", l10nId: "text-action-spell-check-toggle", fallback: "Check Spelling" },
+-      { id: "spell-add-dictionaries-main", l10nId: "text-action-spell-add-dictionaries", fallback: "Add Dictionaries…" },
+-      { id: "spell-dictionaries", l10nId: "text-action-spell-dictionaries", fallback: "Languages" },
+-      { id: "spell-add-dictionaries", l10nId: "text-action-spell-add-dictionaries", fallback: "Add Dictionaries…" },
+-      { id: "context-bidi-text-direction-toggle", l10nId: "main-context-menu-bidi-switch-text", fallback: "Switch Text Direction" },
+-      { id: "context-bidi-page-direction-toggle", l10nId: "main-context-menu-bidi-switch-page", fallback: "Switch Page Direction" },
+-      { id: "context-viewpartialsource-selection", l10nId: "main-context-menu-view-selection-source", fallback: "View Selection Source" },
+-      { id: "context-viewsource", l10nId: "main-context-menu-view-page-source", fallback: "View Page Source" },
+-      { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+-      { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+-      { id: "context-sendpagetodevice", l10nId: "main-context-menu-send-to-device-2", fallback: "Send to Device" },
+-      { id: "context-media-eme-learnmore", l10nId: "main-context-menu-eme-learn-more", fallback: "Learn more about DRM…" },
+-      { id: "context_personalExcludeDomainPage", l10nId: "personal-tab-context-exclude-domain", fallback: "Do not suspend example.com", args: {"domain": "example.com"} },
+-      { id: "context_personalSuspendPageTab", l10nId: "personal-tab-context-suspend", fallback: "Suspend Tab" },
+-    ],
+-  },
+-  {
+-    id: "tab",
+-    l10nId: "personal-context-menus-group-" + "tab",
+-    items: [
+-      { id: "context_openANewTab", l10nId: "tab-context-new-tab-open", fallback: "New Tab to Right" },
+-      { id: "context_openNewPrivateTab", l10nId: "personal-tab-context-new-private-tab", fallback: "New private tab" },
+-      { id: "context_openNewPrivateWindow", l10nId: "personal-tab-context-new-private-window", fallback: "New private window" },
+-      { id: "context_moveTabToNewGroup", l10nId: "tab-context-move-tab-to-new-group", fallback: "Move Tab to New Group", args: {"tabCount": 1} },
+-      { id: "context_moveSplitViewToNewGroup", l10nId: "tab-context-move-split-view-to-new-group", fallback: "Move Split View to New Group", args: {"splitViewCount": 1} },
+-      { id: "context_moveTabToGroup", l10nId: "tab-context-move-tab-to-group", fallback: "Move Tab to Group", args: {"tabCount": 1} },
+-      { id: "context_moveTabToGroupNewGroup", l10nId: "tab-context-new-group", fallback: "New Group" },
+-      { id: "context_moveTabToSavedGroup", l10nId: "tab-context-move-tab-to-group-saved-groups", fallback: "Closed Groups" },
+-      { id: "context_addTabToGroup", l10nId: "tab-context-add-tab-to-group", fallback: "Add Tab to Group", args: {"tabCount": 1} },
+-      { id: "context_addTabToGroupNewGroup", l10nId: "tab-context-add-tab-to-group-new-group", fallback: "New Group" },
+-      { id: "context_addTabToSavedGroup", l10nId: "tab-context-add-tab-to-group-closed-groups", fallback: "Closed Groups" },
+-      { id: "context_personalStackNew", l10nId: "personal-stack-tab-context-new", fallback: "Create folder" },
+-      { id: "context_personalStackCreate", l10nId: "personal-stack-tab-context-create", fallback: "Put in folder…" },
+-      { id: "context_personalStackAddTab", l10nId: "personal-stack-tab-context-add-tab", fallback: "New Tab in Folder", args: {"name": "…"} },
+-      { id: "context_personalStackMove", l10nId: "personal-stack-tab-context-move", fallback: "Move to folder" },
+-      { id: "context_personalStackRemove", l10nId: "personal-stack-tab-context-remove", fallback: "Remove from folder" },
+-      { id: "context_ungroupTab", l10nId: "tab-context-ungroup-tab", fallback: "Ungroup Tab", args: {"groupCount": 1} },
+-      { id: "context_ungroupSplitView", l10nId: "tab-context-ungroup-tab", fallback: "Ungroup Split View", args: {"groupCount": 1} },
+-      { id: "context_moveTabToSplitView", l10nId: "tab-context-open-in-split-view", fallback: "Open in Split View" },
+-      { id: "context_separateSplitView", l10nId: "tab-context-separate-split-view", fallback: "Separate Split View" },
+-      { id: "context_reverseSplitView", l10nId: "tab-context-reverse-split-view", fallback: "Reverse Tabs" },
+-      { id: "context_reloadTab", l10nId: "reload-tab", fallback: "Reload Tab" },
+-      { id: "context_reloadSelectedTabs", l10nId: "reload-tabs", fallback: "Reload Tabs" },
+-      { id: "context_playTab", l10nId: "tab-context-play-tab", fallback: "Play Tab" },
+-      { id: "context_playSelectedTabs", l10nId: "tab-context-play-tabs", fallback: "Play Tabs" },
+-      { id: "context_toggleMuteTab", l10nId: "tabbrowser-context-mute-tab", fallback: "Mute Tab" },
+-      { id: "context_toggleMuteSelectedTabs", l10nId: "tabbrowser-context-mute-selected-tabs", fallback: "Mute Tabs" },
+-      { id: "context_pinTab", l10nId: "pin-tab", fallback: "Pin Tab" },
+-      { id: "context_unpinTab", l10nId: "unpin-tab", fallback: "Unpin Tab" },
+-      { id: "context_pinSelectedTabs", l10nId: "pin-selected-tabs", fallback: "Pin Tabs" },
+-      { id: "context_unpinSelectedTabs", l10nId: "unpin-selected-tabs", fallback: "Unpin Tabs" },
+-      { id: "context_unloadTab", l10nId: "tab-context-unload-n-tabs", fallback: "Unload Tab", args: {"tabCount": 1} },
+-      { id: "context_personalExcludeDomainTab", l10nId: "personal-tab-context-exclude-domain", fallback: "Do not suspend example.com", args: {"domain": "example.com"} },
+-      { id: "context_personalSuspendTab", l10nId: "personal-tab-context-suspend", fallback: "Suspend Tab" },
+-      { id: "context_duplicateTab", l10nId: "duplicate-tab", fallback: "Duplicate Tab" },
+-      { id: "context_duplicateTabs", l10nId: "duplicate-tabs", fallback: "Duplicate Tabs" },
+-      { id: "context_togglePrivateTab", l10nId: "personal-tab-context-toggle-private", fallback: "Make Tab Private", args: {"isPrivate": false} },
+-      { id: "context_askChat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+-      { id: "context_askChatSummarize", l10nId: "personal-context-menu-item-ask-chat-summarize", fallback: "Summarize with AI" },
+-      { id: "context_createAITab", l10nId: "personal-context-menu-item-create-ai-tab", fallback: "Create AI tab" },
+-      { id: "context_bookmarkSelectedTabs", l10nId: "bookmark-selected-tabs", fallback: "Bookmark Tabs…" },
+-      { id: "context_bookmarkTab", l10nId: "tab-context-bookmark-tab", fallback: "Bookmark Tab…" },
+-      { id: "context_addNote", l10nId: "tab-context-add-note", fallback: "Add Note" },
+-      { id: "context_editNote", l10nId: "tab-context-edit-note", fallback: "Edit Note" },
+-      { id: "context_moveTabOptions", l10nId: "tab-context-move-tabs", fallback: "Move Tab", args: {"tabCount": 1} },
+-      { id: "context_moveToStart", l10nId: "move-to-start", fallback: "Move to Start" },
+-      { id: "context_moveToEnd", l10nId: "move-to-end", fallback: "Move to End" },
+-      { id: "context_openTabInWindow", l10nId: "move-to-new-window", fallback: "Move to New Window" },
+-      { id: "context_openTabInMiniWindow", l10nId: "move-to-mini-window", fallback: "Move Tab to Mini Window", args: {"tabCount": 1} },
+-      { id: "context_reopenInContainer", l10nId: "tab-context-open-in-new-container-tab", fallback: "Open in New Container Tab" },
+-      { id: "context_selectAllTabs", l10nId: "select-all-tabs", fallback: "Select All Tabs" },
+-      { id: "context_shareSelectedTabs", l10nId: "tab-context-share-selected-tabs", fallback: "Create Shareable Link" },
+-      { id: "context_sendTabToDevice", l10nId: "tab-context-send-to-device", fallback: "Send Tab to Device", args: {"tabCount": 1} },
+-      { id: "context_closeTab", l10nId: "tab-context-close-n-tabs", fallback: "Close Tab", args: {"tabCount": 1} },
+-      { id: "context_closeDuplicateTabs", l10nId: "tab-context-close-duplicate-tabs", fallback: "Close Duplicate Tabs" },
+-      { id: "context_closeTabOptions", l10nId: "tab-context-close-multiple-tabs", fallback: "Close Multiple Tabs" },
+-      { id: "context_closeTabsToTheStart", l10nId: "close-tabs-to-the-start", fallback: "Close Tabs to Left" },
+-      { id: "context_closeTabsToTheEnd", l10nId: "close-tabs-to-the-end", fallback: "Close Tabs to Right" },
+-      { id: "context_closeOtherTabs", l10nId: "close-other-tabs", fallback: "Close Other Tabs" },
+-      { id: "context_undoCloseTab", l10nId: "tab-context-reopen-closed-tabs", fallback: "Reopen Closed Tab", args: {"tabCount": 1} },
+-      { id: "context_fullscreenAutohide", l10nId: "full-screen-autohide", fallback: "Hide Toolbars" },
+-      { id: "context_fullscreenExit", l10nId: "full-screen-exit", fallback: "Exit Full Screen Mode" },
+-    ],
+-  },
+-  {
+-    id: "toolbar",
+-    l10nId: "personal-context-menus-group-" + "toolbar",
+-    items: [
+-      { id: "toolbar-context-manage-extension", l10nId: "toolbar-context-menu-manage-extension", fallback: "Manage Extension" },
+-      { id: "toolbar-context-remove-extension", l10nId: "toolbar-context-menu-remove-extension", fallback: "Remove Extension" },
+-      { id: "toolbar-context-report-extension", l10nId: "toolbar-context-menu-report-extension", fallback: "Report Extension" },
+-      { id: "toolbar-context-openANewTab", l10nId: "toolbar-context-menu-new-tab", fallback: "New Tab" },
+-      { id: "toolbar-context-personalCreateStack", l10nId: "personal-stack-toolbar-context-create", fallback: "Create folder" },
+-      { id: "toolbar-context-openANewPrivateTab", l10nId: "personal-toolbar-context-new-private-tab", fallback: "New private tab" },
+-      { id: "toolbar-context-openANewPrivateWindow", l10nId: "personal-toolbar-context-new-private-window", fallback: "New private window" },
+-      { id: "toolbar-context-reloadSelectedTab", l10nId: "toolbar-context-menu-reload-selected-tab", fallback: "Reload Selected Tab" },
+-      { id: "toolbar-context-reloadSelectedTabs", l10nId: "toolbar-context-menu-reload-selected-tabs", fallback: "Reload Selected Tabs" },
+-      { id: "toolbar-context-bookmarkSelectedTab", l10nId: "toolbar-context-menu-bookmark-selected-tab", fallback: "Bookmark Selected Tab…" },
+-      { id: "toolbar-context-bookmarkSelectedTabs", l10nId: "toolbar-context-menu-bookmark-selected-tabs", fallback: "Bookmark Selected Tabs…" },
+-      { id: "toolbar-context-selectAllTabs", l10nId: "toolbar-context-menu-select-all-tabs", fallback: "Select All Tabs" },
+-      { id: "toolbar-context-undoCloseTab", l10nId: "toolbar-context-menu-reopen-closed-tabs", fallback: "Reopen Closed Tab", args: {"tabCount": 1} },
+-      { id: "toolbar-context-customize-sidebar", l10nId: "toolbar-context-customize-sidebar", fallback: "Customize Sidebar" },
+-      { id: "toolbar-context-toggle-vertical-tabs", l10nId: "toolbar-context-turn-on-vertical-tabs", fallback: "Turn on Vertical Tabs" },
+-      { id: "toolbar-context-move-to-panel", l10nId: "toolbar-context-menu-pin-to-overflow-menu", fallback: "Pin to Overflow Menu" },
+-      { id: "toolbar-context-autohide-downloads-button", l10nId: "toolbar-context-menu-auto-hide-downloads-button-2", fallback: "Hide Button When Empty" },
+-      { id: "toolbar-context-always-show-extensions-button", l10nId: "toolbar-context-menu-always-show-extensions-button", fallback: "Always Show in Toolbar" },
+-      { id: "toolbar-context-remove-from-toolbar", l10nId: "toolbar-context-menu-remove-from-toolbar", fallback: "Remove from Toolbar" },
+-      { id: "toolbar-context-pin-to-toolbar", l10nId: "toolbar-context-menu-pin-to-toolbar", fallback: "Pin to Toolbar" },
+-      { id: "toolbar-context-always-open-downloads-panel", l10nId: "toolbar-context-menu-always-open-downloads-panel", fallback: "Show Panel When Download Begins" },
+-      { id: "toolbar-context-customize", l10nId: "toolbar-context-menu-view-customize-toolbar-2", fallback: "Customize Toolbar…" },
+-      { id: "toolbar-context-full-screen-autohide", l10nId: "full-screen-autohide", fallback: "Hide Toolbars" },
+-      { id: "toolbar-context-full-screen-exit", l10nId: "full-screen-exit", fallback: "Exit Full Screen Mode" },
+-    ],
+-  },
+-  {
+-    id: "sidebar",
+-    l10nId: "personal-context-menus-group-" + "sidebar",
+-    items: [
+-      { id: "sidebar-context-menu-manage-extension", l10nId: "sidebar-context-menu-manage-extension", fallback: "Manage extension" },
+-      { id: "sidebar-context-menu-remove-extension2", l10nId: "sidebar-context-menu-remove-extension2", fallback: "Remove from Firefox" },
+-      { id: "sidebar-context-menu-report-extension", l10nId: "sidebar-context-menu-report-extension", fallback: "Report extension" },
+-      { id: "sidebar-context-menu-unpin-extension", l10nId: "sidebar-context-menu-unpin-extension", fallback: "Remove from Sidebar" },
+-      { id: "sidebar-context-menu-hide-sidebar", l10nId: "sidebar-context-menu-hide-sidebar", fallback: "Hide Sidebar" },
+-      { id: "sidebar-context-menu-customize-sidebar", l10nId: "sidebar-context-menu-customize-sidebar", fallback: "Customize Sidebar" },
+-      { id: "sidebar-context-menu-enable-vertical-tabs", l10nId: "sidebar-context-menu-enable-vertical-tabs", fallback: "Turn on Vertical Tabs" },
+-    ],
+-  },
+-  {
+-    id: "groupMenu",
+-    l10nId: "personal-context-menus-group-" + "groupMenu",
+-    items: [
+-      { id: "personal-groups-menu-move-left", l10nId: "personal-groups-menu-move-left", fallback: "Move group left" },
+-      { id: "personal-groups-menu-move-right", l10nId: "personal-groups-menu-move-right", fallback: "Move group right" },
+-      { id: "personal-groups-menu-move", l10nId: "personal-groups-menu-move", fallback: "Move tabs to…" },
+-      { id: "personal-groups-menu-freeze", l10nId: "personal-groups-menu-freeze", fallback: "Suspend group" },
+-      { id: "personal-groups-menu-restore", l10nId: "personal-groups-menu-restore", fallback: "Restore group" },
+-      { id: "personal-groups-menu-no-suspend", l10nId: "personal-groups-menu-no-suspend", fallback: "Do not suspend group" },
+-      { id: "personal-groups-menu-cloud-remove", l10nId: "personal-groups-menu-cloud-remove", fallback: "Remove from cloud" },
+-      { id: "personal-groups-menu-cloud-save", l10nId: "personal-groups-menu-cloud-save", fallback: "Make cloud group" },
+-      { id: "personal-groups-menu-pin-panel", l10nId: "personal-groups-menu-pin-panel", fallback: "Pin to panel" },
+-      { id: "personal-groups-menu-unpin-panel", l10nId: "personal-groups-menu-unpin-panel", fallback: "Unpin from panel" },
+-      { id: "personal-groups-menu-close-tabs", l10nId: "personal-groups-menu-close-tabs", fallback: "Close group tabs" },
+-      { id: "personal-groups-menu-delete", l10nId: "personal-groups-menu-delete", fallback: "Delete group" },
+-      { id: "personal-groups-menu-settings", l10nId: "personal-groups-menu-settings", fallback: "Settings" },
+-    ],
+-  },
+-  {
+-    id: "stackMenu",
+-    l10nId: "personal-context-menus-group-" + "stackMenu",
+-    items: [
+-      { id: "personal-stacks-menu-expand", l10nId: "personal-stacks-menu-expand", fallback: "Expand folder" },
+-      { id: "personal-stacks-menu-collapse", l10nId: "personal-stacks-menu-collapse", fallback: "Collapse folder" },
+-      { id: "personal-stacks-menu-settings", l10nId: "personal-stacks-menu-settings", fallback: "Configure…" },
+-      { id: "personal-stacks-menu-move", l10nId: "personal-stacks-menu-move", fallback: "Move folder to…" },
+-      { id: "personal-stacks-menu-remove-all", l10nId: "personal-stacks-menu-remove-all", fallback: "Remove all tabs from folder" },
+-      { id: "personal-stacks-menu-close-all", l10nId: "personal-stacks-menu-close-all", fallback: "Close all folder tabs" },
+-      { id: "personal-stacks-menu-delete", l10nId: "personal-stacks-menu-delete", fallback: "Delete folder" },
+-    ],
+-  },
+-];
+-
+-export const CONTEXT_MENU_ITEM_IDS = new Set(
+-  CONTEXT_MENU_GROUPS.flatMap(group => group.items.map(item => item.id))
+-);
+-
+-export function parseContextMenuConfig(raw) {
+-  let data = raw;
+-  if (typeof raw === "string") {
+-    try {
+-      data = raw ? JSON.parse(raw) : {};
+-    } catch (error) {
+-      data = {};
+-    }
+-  }
+-  if (!data || typeof data !== "object" || Array.isArray(data)) {
+-    data = {};
+-  }
+-  const hidden = new Set();
+-  const marked = new Set();
+-  for (const id of Array.isArray(data.hidden) ? data.hidden : []) {
+-    if (CONTEXT_MENU_ITEM_IDS.has(id)) {
+-      hidden.add(id);
+-    }
+-  }
+-  for (const id of Array.isArray(data.marked) ? data.marked : []) {
+-    if (CONTEXT_MENU_ITEM_IDS.has(id) && !hidden.has(id)) {
+-      marked.add(id);
+-    }
+-  }
+-  return { hidden, marked };
+-}
+-
+-export function serializeContextMenuConfig({ hidden, marked }) {
+-  const result = {};
+-  if (hidden?.size) {
+-    result.hidden = [...hidden].sort();
+-  }
+-  if (marked?.size) {
+-    result.marked = [...marked].sort();
+-  }
+-  return Object.keys(result).length ? JSON.stringify(result) : "";
+-}
+-
+-export function getContextMenuItemMode(config, id) {
+-  if (config?.hidden?.has(id)) {
+-    return CONTEXT_MENU_MODE.HIDDEN;
+-  }
+-  if (config?.marked?.has(id)) {
+-    return CONTEXT_MENU_MODE.MARKED;
+-  }
+-  return CONTEXT_MENU_MODE.NORMAL;
+-}
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export const PREF_CONTEXT_MENUS_CONFIG = "browser.personal.contextMenus.config";
++export const CONTEXT_MENU_MODE = Object.freeze({
++  NORMAL: "normal",
++  HIDDEN: "hidden",
++  MARKED: "marked",
++});
++
++export const CONTEXT_MENU_GROUPS = [
++  {
++    id: "pageNav",
++    l10nId: "personal-context-menus-group-page-nav",
++    parentL10nId: "personal-context-menus-parent-page",
++    noteL10nId: "personal-context-menus-icons-note",
++    items: [
++      { id: "context-back", l10nId: "main-context-menu-back-3", fallback: "Back", iconOnly: true },
++      { id: "context-forward", l10nId: "main-context-menu-forward-3", fallback: "Forward", iconOnly: true },
++      { id: "context-reload", l10nId: "main-context-menu-reload-2", fallback: "Reload", iconOnly: true },
++      { id: "context-stop", l10nId: "main-context-menu-stop-2", fallback: "Stop", iconOnly: true },
++      { id: "context-bookmarkpage", l10nId: "main-context-menu-bookmark-page-2", fallback: "Bookmark Page…", iconOnly: true },
++    ],
++  },
++  {
++    id: "page",
++    l10nId: "personal-context-menus-group-page",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "context-savepage", l10nId: "main-context-menu-page-save", fallback: "Save Page As…" },
++      { id: "context-selectall", l10nId: "text-action-select-all", fallback: "Select All" },
++      { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
++      { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
++      { id: "context-add-engine", l10nId: "main-context-menu-add-engine", fallback: "Add Search Engine" },
++      { id: "context-viewsource", l10nId: "main-context-menu-view-page-source", fallback: "View Page Source" },
++      { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
++      { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
++      { id: "context-sendpagetodevice", l10nId: "main-context-menu-send-to-device-2", fallback: "Send to Device" },
++      { id: "context-bidi-page-direction-toggle", l10nId: "main-context-menu-bidi-switch-page", fallback: "Switch Page Direction" },
++      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
++      { id: "context-create-aitab", l10nId: "personal-context-menu-item-create-ai-tab", fallback: "Create AI tab" },
++      { id: "context_personalExcludeDomainPage", l10nId: "personal-tab-context-exclude-domain", fallback: "Do not suspend example.com", args: {"domain": "example.com"} },
++      { id: "context_personalSuspendPageTab", l10nId: "personal-tab-context-suspend", fallback: "Suspend Tab" },
++    ],
++  },
++  {
++    id: "link",
++    l10nId: "personal-context-menus-group-link",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "context-openlinkincurrent", l10nId: "main-context-menu-open-link", fallback: "Open Link" },
++      { id: "context-openlinkincontainertab", l10nId: "main-context-menu-open-link-in-container-tab", fallback: "Open Link in New Container Tab", args: {"containerName": "…"} },
++      { id: "context-openlinkintab", l10nId: "main-context-menu-open-link-new-tab", fallback: "Open Link in New Tab" },
++      { id: "openLinkInPrivateTab", l10nId: "personal-context-open-link-private-tab", fallback: "Open Link in New Private Tab" },
++      { id: "context-openlinkinsplitview", l10nId: "main-context-menu-open-link-split-view", fallback: "Open Link in Split View" },
++      { id: "context-openlinkinusercontext-menu", l10nId: "main-context-menu-open-link-container-tab", fallback: "Open Link in New Container Tab" },
++      { id: "context-openlink", l10nId: "main-context-menu-open-link-new-window", fallback: "Open Link in New Window" },
++      { id: "context-openlinkprivate", l10nId: "main-context-menu-open-link-new-private-window", fallback: "Open Link in New Private Window" },
++      { id: "context-openlinksmartwindow", l10nId: "main-context-menu-open-link-new-smart-window", fallback: "Open Link in New Smart Window" },
++      { id: "context-previewlink", l10nId: "main-context-menu-preview-link", fallback: "Preview Link" },
++      { id: "context-bookmarklink", l10nId: "main-context-menu-bookmark-link-2", fallback: "Bookmark Link…" },
++      { id: "context-savelink", l10nId: "main-context-menu-save-link", fallback: "Save Link As…" },
++      { id: "context-copyemail", l10nId: "main-context-menu-copy-email", fallback: "Copy Email Address" },
++      { id: "context-copyphone", l10nId: "main-context-menu-copy-phone", fallback: "Copy Phone Number" },
++      { id: "context-copylink", l10nId: "main-context-menu-copy-link-simple", fallback: "Copy Link" },
++      { id: "context-stripOnShareLink", l10nId: "main-context-menu-copy-clean-link", fallback: "Copy Clean Link" },
++      { id: "context-sendlinktodevice", l10nId: "main-context-menu-link-send-to-device", fallback: "Send Link to Device" },
++    ],
++  },
++  {
++    id: "image",
++    l10nId: "personal-context-menus-group-image",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "context-reloadimage", l10nId: "main-context-menu-image-reload", fallback: "Reload Image" },
++      { id: "context-viewimage", l10nId: "main-context-menu-image-view-new-tab", fallback: "Open Image in New Tab" },
++      { id: "context-saveimage", l10nId: "main-context-menu-image-save-as", fallback: "Save Image As…" },
++      { id: "context-copyimage-contents", l10nId: "main-context-menu-image-copy", fallback: "Copy Image" },
++      { id: "context-copyimage", l10nId: "main-context-menu-image-copy-link", fallback: "Copy Image Link" },
++      { id: "context-sendimage", l10nId: "main-context-menu-image-email", fallback: "Email Image…" },
++      { id: "context-imagetext", l10nId: "main-context-menu-image-copy-text", fallback: "Copy Text From Image" },
++      { id: "context-viewimageinfo", l10nId: "main-context-menu-image-info", fallback: "View Image Info" },
++      { id: "context-viewimagedesc", l10nId: "main-context-menu-image-desc", fallback: "View Description" },
++      { id: "context-visual-search", l10nId: "personal-context-menu-item-visual-search", fallback: "Search image with…" },
++      { id: "context-setDesktopBackground", l10nId: "main-context-menu-image-set-image-as-background", fallback: "Set Image as Desktop Background…" },
++    ],
++  },
++  {
++    id: "media",
++    l10nId: "personal-context-menus-group-media",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "context-media-play", l10nId: "main-context-menu-media-play", fallback: "Play" },
++      { id: "context-media-pause", l10nId: "main-context-menu-media-pause", fallback: "Pause" },
++      { id: "context-media-mute", l10nId: "main-context-menu-media-mute", fallback: "Mute" },
++      { id: "context-media-unmute", l10nId: "main-context-menu-media-unmute", fallback: "Unmute" },
++      { id: "context-media-playbackrate", l10nId: "main-context-menu-media-play-speed-2", fallback: "Speed" },
++      { id: "context-media-playbackrate-050x", l10nId: "main-context-menu-media-play-speed-slow-2", fallback: "0.5×" },
++      { id: "context-media-playbackrate-100x", l10nId: "main-context-menu-media-play-speed-normal-2", fallback: "1.0×" },
++      { id: "context-media-playbackrate-125x", l10nId: "main-context-menu-media-play-speed-fast-2", fallback: "1.25×" },
++      { id: "context-media-playbackrate-150x", l10nId: "main-context-menu-media-play-speed-faster-2", fallback: "1.5×" },
++      { id: "context-media-playbackrate-200x", l10nId: "main-context-menu-media-play-speed-fastest-2", fallback: "2×" },
++      { id: "context-media-loop", l10nId: "main-context-menu-media-loop", fallback: "Loop" },
++      { id: "context-leave-dom-fullscreen", l10nId: "main-context-menu-media-video-leave-fullscreen", fallback: "Exit Full Screen" },
++      { id: "context-video-fullscreen", l10nId: "main-context-menu-media-video-fullscreen", fallback: "Full Screen" },
++      { id: "context-media-hidecontrols", l10nId: "main-context-menu-media-hide-controls", fallback: "Hide Controls" },
++      { id: "context-media-showcontrols", l10nId: "main-context-menu-media-show-controls", fallback: "Show Controls" },
++      { id: "context-viewvideo", l10nId: "main-context-menu-video-view-new-tab", fallback: "Open Video in New Tab" },
++      { id: "context-video-pictureinpicture", l10nId: "main-context-menu-media-watch-pip", fallback: "Watch in Picture-in-Picture" },
++      { id: "context-video-saveimage", l10nId: "main-context-menu-video-take-snapshot", fallback: "Take Snapshot…" },
++      { id: "context-savevideo", l10nId: "main-context-menu-video-save-as", fallback: "Save Video As…" },
++      { id: "context-saveaudio", l10nId: "main-context-menu-audio-save-as", fallback: "Save Audio As…" },
++      { id: "context-copyvideourl", l10nId: "main-context-menu-video-copy-link", fallback: "Copy Video Link" },
++      { id: "context-copyaudiourl", l10nId: "main-context-menu-audio-copy-link", fallback: "Copy Audio Link" },
++      { id: "context-sendvideo", l10nId: "main-context-menu-video-email", fallback: "Email Video…" },
++      { id: "context-sendaudio", l10nId: "main-context-menu-audio-email", fallback: "Email Audio…" },
++      { id: "context-media-eme-learnmore", l10nId: "main-context-menu-eme-learn-more", fallback: "Learn more about DRM…" },
++    ],
++  },
++  {
++    id: "selection",
++    l10nId: "personal-context-menus-group-selection",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "context-searchselect", l10nId: "personal-context-menu-item-search", fallback: "Search with…" },
++      { id: "context-searchselect-private", l10nId: "personal-context-menu-item-search-private", fallback: "Search in private window with…" },
++      { id: "context-print-selection", l10nId: "main-context-menu-print-selection-2", fallback: "Print Selection…" },
++      { id: "context-translate-selection", l10nId: "main-context-menu-translate-selection", fallback: "Translate Selection…" },
++      { id: "context-copy-link-to-highlight", l10nId: "text-action-copy-link-to-highlight-2", fallback: "Copy Link to Highlight" },
++      { id: "context-copy-clean-link-to-highlight", l10nId: "text-action-copy-clean-link-to-highlight-2", fallback: "Copy Clean Link to Highlight" },
++      { id: "context-remove-highlight", l10nId: "text-action-remove-highlight-2", fallback: "Remove Highlight" },
++      { id: "context-viewpartialsource-selection", l10nId: "main-context-menu-view-selection-source", fallback: "View Selection Source" },
++      { id: "context-turn-on-highlight-menu", l10nId: "main-context-menu-turn-on-actions-menu", fallback: "Turn On Actions Menu" },
++    ],
++  },
++  {
++    id: "input",
++    l10nId: "personal-context-menus-group-input",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "context-undo", l10nId: "text-action-undo", fallback: "Undo" },
++      { id: "context-redo", l10nId: "text-action-redo", fallback: "Redo" },
++      { id: "context-cut", l10nId: "text-action-cut", fallback: "Cut" },
++      { id: "context-copy", l10nId: "text-action-copy", fallback: "Copy" },
++      { id: "context-paste", l10nId: "text-action-paste", fallback: "Paste" },
++      { id: "context-paste-no-formatting", l10nId: "text-action-paste-no-formatting", fallback: "Paste Without Formatting" },
++      { id: "context-delete", l10nId: "text-action-delete", fallback: "Delete" },
++      { id: "context-bidi-text-direction-toggle", l10nId: "main-context-menu-bidi-switch-text", fallback: "Switch Text Direction" },
++    ],
++  },
++  {
++    id: "passwords",
++    l10nId: "personal-context-menus-group-passwords",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "fill-login", l10nId: "personal-context-menu-item-fill-login", fallback: "Fill login" },
++      { id: "fill-login-generated-password", l10nId: "main-context-menu-suggest-strong-password", fallback: "Suggest Strong Password…" },
++      { id: "use-relay-mask", l10nId: "main-context-menu-use-relay-mask", fallback: "Use Relay Email Mask" },
++      { id: "manage-saved-logins", l10nId: "main-context-menu-manage-passwords", fallback: "Manage Passwords" },
++      { id: "context-reveal-password", l10nId: "main-context-menu-reveal-password", fallback: "Reveal Password" },
++    ],
++  },
++  {
++    id: "spell",
++    l10nId: "personal-context-menus-group-spell",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "spell-no-suggestions", l10nId: "text-action-spell-no-suggestions", fallback: "No Spelling Suggestions" },
++      { id: "spell-add-to-dictionary", l10nId: "text-action-spell-add-to-dictionary", fallback: "Add to Dictionary" },
++      { id: "spell-undo-add-to-dictionary", l10nId: "text-action-spell-undo-add-to-dictionary", fallback: "Undo Add To Dictionary" },
++      { id: "spell-check-enabled", l10nId: "text-action-spell-check-toggle", fallback: "Check Spelling" },
++      { id: "spell-add-dictionaries-main", l10nId: "text-action-spell-add-dictionaries", fallback: "Add Dictionaries…" },
++      { id: "spell-dictionaries", l10nId: "text-action-spell-dictionaries", fallback: "Languages" },
++      { id: "spell-add-dictionaries", l10nId: "text-action-spell-add-dictionaries", fallback: "Add Dictionaries…" },
++    ],
++  },
++  {
++    id: "frame",
++    l10nId: "personal-context-menus-group-frame",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "frame", l10nId: "main-context-menu-frame", fallback: "This Frame" },
++      { id: "context-showonlythisframe", l10nId: "main-context-menu-frame-show-this", fallback: "Show Only This Frame" },
++      { id: "context-openframeintab", l10nId: "main-context-menu-frame-open-tab", fallback: "Open Frame in New Tab" },
++      { id: "context-openframe", l10nId: "main-context-menu-frame-open-window", fallback: "Open Frame in New Window" },
++      { id: "context-reloadframe", l10nId: "main-context-menu-frame-reload", fallback: "Reload Frame" },
++      { id: "context-bookmarkframe", l10nId: "main-context-menu-frame-add-bookmark", fallback: "Bookmark Frame…" },
++      { id: "context-saveframe", l10nId: "main-context-menu-frame-save-as", fallback: "Save Frame As…" },
++      { id: "context-printframe", l10nId: "main-context-menu-frame-print", fallback: "Print Frame…" },
++      { id: "context-viewframesource", l10nId: "main-context-menu-frame-view-source", fallback: "View Frame Source" },
++      { id: "context-viewframeinfo", l10nId: "main-context-menu-frame-view-info", fallback: "View Frame Info" },
++    ],
++  },
++  {
++    id: "pdf",
++    l10nId: "personal-context-menus-group-pdf",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "context-pdfjs-comment-selection", l10nId: "text-action-comment-selection-2", fallback: "Add Comment to Selection" },
++      { id: "context-pdfjs-highlight-selection", l10nId: "text-action-highlight-selection-2", fallback: "Highlight Selection" },
++      { id: "context-pdfjs-undo", l10nId: "text-action-undo", fallback: "Undo" },
++      { id: "context-pdfjs-redo", l10nId: "text-action-redo", fallback: "Redo" },
++      { id: "context-pdfjs-cut", l10nId: "text-action-cut", fallback: "Cut" },
++      { id: "context-pdfjs-copy", l10nId: "text-action-copy", fallback: "Copy" },
++      { id: "context-pdfjs-paste", l10nId: "text-action-paste", fallback: "Paste" },
++      { id: "context-pdfjs-delete", l10nId: "text-action-delete", fallback: "Delete" },
++      { id: "context-pdfjs-select-all", l10nId: "text-action-select-all", fallback: "Select All" },
++      { id: "context-pdfjs-copy-page", l10nId: "main-context-menu-pdfjs-copy-page2", fallback: "Copy page" },
++      { id: "context-pdfjs-cut-page", l10nId: "main-context-menu-pdfjs-cut-page2", fallback: "Cut page" },
++      { id: "context-pdfjs-delete-page", l10nId: "main-context-menu-pdfjs-delete-page2", fallback: "Delete page" },
++      { id: "context-pdfjs-save-page", l10nId: "main-context-menu-pdfjs-save-page2", fallback: "Save selection as…" },
++    ],
++  },
++  {
++    id: "viewsource",
++    l10nId: "personal-context-menus-group-viewsource",
++    parentL10nId: "personal-context-menus-parent-page",
++    items: [
++      { id: "context-viewsource-goToLine", l10nId: "view-source-context-go-to-line", fallback: "Go to Line…" },
++      { id: "context-viewsource-wrapLongLines", l10nId: "view-source-context-wrap-long-lines-2", fallback: "Wrap Long Lines" },
++      { id: "context-viewsource-highlightSyntax", l10nId: "view-source-context-highlight-syntax-2", fallback: "Syntax Highlighting" },
++    ],
++  },
++  {
++    id: "tab",
++    l10nId: "personal-context-menus-group-tab",
++    items: [
++      { id: "context_openANewTab", l10nId: "tab-context-new-tab-open", fallback: "New Tab to Right" },
++      { id: "context_openNewPrivateTab", l10nId: "personal-tab-context-new-private-tab", fallback: "New private tab" },
++      { id: "context_openNewPrivateWindow", l10nId: "personal-tab-context-new-private-window", fallback: "New private window" },
++      { id: "context_moveTabToNewGroup", l10nId: "tab-context-move-tab-to-new-group", fallback: "Move Tab to New Group", args: {"tabCount": 1} },
++      { id: "context_moveSplitViewToNewGroup", l10nId: "tab-context-move-split-view-to-new-group", fallback: "Move Split View to New Group", args: {"splitViewCount": 1} },
++      { id: "context_moveTabToGroup", l10nId: "tab-context-move-tab-to-group", fallback: "Move Tab to Group", args: {"tabCount": 1} },
++      { id: "context_moveTabToGroupNewGroup", l10nId: "tab-context-new-group", fallback: "New Group" },
++      { id: "context_moveTabToSavedGroup", l10nId: "tab-context-move-tab-to-group-saved-groups", fallback: "Closed Groups" },
++      { id: "context_addTabToGroup", l10nId: "tab-context-add-tab-to-group", fallback: "Add Tab to Group", args: {"tabCount": 1} },
++      { id: "context_addTabToGroupNewGroup", l10nId: "tab-context-add-tab-to-group-new-group", fallback: "New Group" },
++      { id: "context_addTabToSavedGroup", l10nId: "tab-context-add-tab-to-group-closed-groups", fallback: "Closed Groups" },
++      { id: "context_personalStackNew", l10nId: "personal-stack-tab-context-new", fallback: "Create folder" },
++      { id: "context_personalStackCreate", l10nId: "personal-stack-tab-context-create", fallback: "Put in folder…" },
++      { id: "context_personalStackAddTab", l10nId: "personal-stack-tab-context-add-tab", fallback: "New Tab in Folder", args: {"name": "…"} },
++      { id: "context_personalStackMove", l10nId: "personal-stack-tab-context-move", fallback: "Move to folder" },
++      { id: "context_personalStackRemove", l10nId: "personal-stack-tab-context-remove", fallback: "Remove from folder" },
++      { id: "context_ungroupTab", l10nId: "tab-context-ungroup-tab", fallback: "Ungroup Tab", args: {"groupCount": 1} },
++      { id: "context_ungroupSplitView", l10nId: "tab-context-ungroup-tab", fallback: "Ungroup Split View", args: {"groupCount": 1} },
++      { id: "context_moveTabToSplitView", l10nId: "tab-context-open-in-split-view", fallback: "Open in Split View" },
++      { id: "context_separateSplitView", l10nId: "tab-context-separate-split-view", fallback: "Separate Split View" },
++      { id: "context_reverseSplitView", l10nId: "tab-context-reverse-split-view", fallback: "Reverse Tabs" },
++      { id: "context_reloadTab", l10nId: "reload-tab", fallback: "Reload Tab" },
++      { id: "context_reloadSelectedTabs", l10nId: "reload-tabs", fallback: "Reload Tabs" },
++      { id: "context_playTab", l10nId: "tab-context-play-tab", fallback: "Play Tab" },
++      { id: "context_playSelectedTabs", l10nId: "tab-context-play-tabs", fallback: "Play Tabs" },
++      { id: "context_toggleMuteTab", l10nId: "tabbrowser-context-mute-tab", fallback: "Mute Tab" },
++      { id: "context_toggleMuteSelectedTabs", l10nId: "tabbrowser-context-mute-selected-tabs", fallback: "Mute Tabs" },
++      { id: "context_pinTab", l10nId: "pin-tab", fallback: "Pin Tab" },
++      { id: "context_unpinTab", l10nId: "unpin-tab", fallback: "Unpin Tab" },
++      { id: "context_pinSelectedTabs", l10nId: "pin-selected-tabs", fallback: "Pin Tabs" },
++      { id: "context_unpinSelectedTabs", l10nId: "unpin-selected-tabs", fallback: "Unpin Tabs" },
++      { id: "context_unloadTab", l10nId: "tab-context-unload-n-tabs", fallback: "Unload Tab", args: {"tabCount": 1} },
++      { id: "context_personalExcludeDomainTab", l10nId: "personal-tab-context-exclude-domain", fallback: "Do not suspend example.com", args: {"domain": "example.com"} },
++      { id: "context_personalSuspendTab", l10nId: "personal-tab-context-suspend", fallback: "Suspend Tab" },
++      { id: "context_duplicateTab", l10nId: "duplicate-tab", fallback: "Duplicate Tab" },
++      { id: "context_duplicateTabs", l10nId: "duplicate-tabs", fallback: "Duplicate Tabs" },
++      { id: "context_togglePrivateTab", l10nId: "personal-tab-context-toggle-private", fallback: "Make Tab Private", args: {"isPrivate": false} },
++      { id: "context_askChat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
++      { id: "context_askChatSummarize", l10nId: "personal-context-menu-item-ask-chat-summarize", fallback: "Summarize with AI" },
++      { id: "context_createAITab", l10nId: "personal-context-menu-item-create-ai-tab", fallback: "Create AI tab" },
++      { id: "context_bookmarkSelectedTabs", l10nId: "bookmark-selected-tabs", fallback: "Bookmark Tabs…" },
++      { id: "context_bookmarkTab", l10nId: "tab-context-bookmark-tab", fallback: "Bookmark Tab…" },
++      { id: "context_addNote", l10nId: "tab-context-add-note", fallback: "Add Note" },
++      { id: "context_editNote", l10nId: "tab-context-edit-note", fallback: "Edit Note" },
++      { id: "context_moveTabOptions", l10nId: "tab-context-move-tabs", fallback: "Move Tab", args: {"tabCount": 1} },
++      { id: "context_moveToStart", l10nId: "move-to-start", fallback: "Move to Start" },
++      { id: "context_moveToEnd", l10nId: "move-to-end", fallback: "Move to End" },
++      { id: "context_openTabInWindow", l10nId: "move-to-new-window", fallback: "Move to New Window" },
++      { id: "context_openTabInMiniWindow", l10nId: "move-to-mini-window", fallback: "Move Tab to Mini Window", args: {"tabCount": 1} },
++      { id: "context_reopenInContainer", l10nId: "tab-context-open-in-new-container-tab", fallback: "Open in New Container Tab" },
++      { id: "context_selectAllTabs", l10nId: "select-all-tabs", fallback: "Select All Tabs" },
++      { id: "context_shareSelectedTabs", l10nId: "tab-context-share-selected-tabs", fallback: "Create Shareable Link" },
++      { id: "context_sendTabToDevice", l10nId: "tab-context-send-to-device", fallback: "Send Tab to Device", args: {"tabCount": 1} },
++      { id: "context_closeTab", l10nId: "tab-context-close-n-tabs", fallback: "Close Tab", args: {"tabCount": 1} },
++      { id: "context_closeDuplicateTabs", l10nId: "tab-context-close-duplicate-tabs", fallback: "Close Duplicate Tabs" },
++      { id: "context_closeTabOptions", l10nId: "tab-context-close-multiple-tabs", fallback: "Close Multiple Tabs" },
++      { id: "context_closeTabsToTheStart", l10nId: "close-tabs-to-the-start", fallback: "Close Tabs to Left" },
++      { id: "context_closeTabsToTheEnd", l10nId: "close-tabs-to-the-end", fallback: "Close Tabs to Right" },
++      { id: "context_closeOtherTabs", l10nId: "close-other-tabs", fallback: "Close Other Tabs" },
++      { id: "context_undoCloseTab", l10nId: "tab-context-reopen-closed-tabs", fallback: "Reopen Closed Tab", args: {"tabCount": 1} },
++      { id: "context_fullscreenAutohide", l10nId: "full-screen-autohide", fallback: "Hide Toolbars" },
++      { id: "context_fullscreenExit", l10nId: "full-screen-exit", fallback: "Exit Full Screen Mode" },
++    ],
++  },
++  {
++    id: "toolbar",
++    l10nId: "personal-context-menus-group-toolbar",
++    items: [
++      { id: "toolbar-context-manage-extension", l10nId: "toolbar-context-menu-manage-extension", fallback: "Manage Extension" },
++      { id: "toolbar-context-remove-extension", l10nId: "toolbar-context-menu-remove-extension", fallback: "Remove Extension" },
++      { id: "toolbar-context-report-extension", l10nId: "toolbar-context-menu-report-extension", fallback: "Report Extension" },
++      { id: "toolbar-context-openANewTab", l10nId: "toolbar-context-menu-new-tab", fallback: "New Tab" },
++      { id: "toolbar-context-personalCreateStack", l10nId: "personal-stack-toolbar-context-create", fallback: "Create folder" },
++      { id: "toolbar-context-openANewPrivateTab", l10nId: "personal-toolbar-context-new-private-tab", fallback: "New private tab" },
++      { id: "toolbar-context-openANewPrivateWindow", l10nId: "personal-toolbar-context-new-private-window", fallback: "New private window" },
++      { id: "toolbar-context-reloadSelectedTab", l10nId: "toolbar-context-menu-reload-selected-tab", fallback: "Reload Selected Tab" },
++      { id: "toolbar-context-reloadSelectedTabs", l10nId: "toolbar-context-menu-reload-selected-tabs", fallback: "Reload Selected Tabs" },
++      { id: "toolbar-context-bookmarkSelectedTab", l10nId: "toolbar-context-menu-bookmark-selected-tab", fallback: "Bookmark Selected Tab…" },
++      { id: "toolbar-context-bookmarkSelectedTabs", l10nId: "toolbar-context-menu-bookmark-selected-tabs", fallback: "Bookmark Selected Tabs…" },
++      { id: "toolbar-context-selectAllTabs", l10nId: "toolbar-context-menu-select-all-tabs", fallback: "Select All Tabs" },
++      { id: "toolbar-context-undoCloseTab", l10nId: "toolbar-context-menu-reopen-closed-tabs", fallback: "Reopen Closed Tab", args: {"tabCount": 1} },
++      { id: "toolbar-context-customize-sidebar", l10nId: "toolbar-context-customize-sidebar", fallback: "Customize Sidebar" },
++      { id: "toolbar-context-toggle-vertical-tabs", l10nId: "toolbar-context-turn-on-vertical-tabs", fallback: "Turn on Vertical Tabs" },
++      { id: "toolbar-context-move-to-panel", l10nId: "toolbar-context-menu-pin-to-overflow-menu", fallback: "Pin to Overflow Menu" },
++      { id: "toolbar-context-autohide-downloads-button", l10nId: "toolbar-context-menu-auto-hide-downloads-button-2", fallback: "Hide Button When Empty" },
++      { id: "toolbar-context-always-show-extensions-button", l10nId: "toolbar-context-menu-always-show-extensions-button", fallback: "Always Show in Toolbar" },
++      { id: "toolbar-context-remove-from-toolbar", l10nId: "toolbar-context-menu-remove-from-toolbar", fallback: "Remove from Toolbar" },
++      { id: "toolbar-context-pin-to-toolbar", l10nId: "toolbar-context-menu-pin-to-toolbar", fallback: "Pin to Toolbar" },
++      { id: "toolbar-context-always-open-downloads-panel", l10nId: "toolbar-context-menu-always-open-downloads-panel", fallback: "Show Panel When Download Begins" },
++      { id: "toolbar-context-customize", l10nId: "toolbar-context-menu-view-customize-toolbar-2", fallback: "Customize Toolbar…" },
++      { id: "toolbar-context-full-screen-autohide", l10nId: "full-screen-autohide", fallback: "Hide Toolbars" },
++      { id: "toolbar-context-full-screen-exit", l10nId: "full-screen-exit", fallback: "Exit Full Screen Mode" },
++    ],
++  },
++  {
++    id: "sidebar",
++    l10nId: "personal-context-menus-group-sidebar",
++    items: [
++      { id: "sidebar-context-menu-manage-extension", l10nId: "sidebar-context-menu-manage-extension", fallback: "Manage extension" },
++      { id: "sidebar-context-menu-remove-extension2", l10nId: "sidebar-context-menu-remove-extension2", fallback: "Remove from Firefox" },
++      { id: "sidebar-context-menu-report-extension", l10nId: "sidebar-context-menu-report-extension", fallback: "Report extension" },
++      { id: "sidebar-context-menu-unpin-extension", l10nId: "sidebar-context-menu-unpin-extension", fallback: "Remove from Sidebar" },
++      { id: "sidebar-context-menu-hide-sidebar", l10nId: "sidebar-context-menu-hide-sidebar", fallback: "Hide Sidebar" },
++      { id: "sidebar-context-menu-customize-sidebar", l10nId: "sidebar-context-menu-customize-sidebar", fallback: "Customize Sidebar" },
++      { id: "sidebar-context-menu-enable-vertical-tabs", l10nId: "sidebar-context-menu-enable-vertical-tabs", fallback: "Turn on Vertical Tabs" },
++    ],
++  },
++  {
++    id: "groupMenu",
++    l10nId: "personal-context-menus-group-groupMenu",
++    items: [
++      { id: "personal-groups-menu-move-left", l10nId: "personal-groups-menu-move-left", fallback: "Move group left" },
++      { id: "personal-groups-menu-move-right", l10nId: "personal-groups-menu-move-right", fallback: "Move group right" },
++      { id: "personal-groups-menu-move", l10nId: "personal-groups-menu-move", fallback: "Move tabs to…" },
++      { id: "personal-groups-menu-freeze", l10nId: "personal-groups-menu-freeze", fallback: "Suspend group" },
++      { id: "personal-groups-menu-restore", l10nId: "personal-groups-menu-restore", fallback: "Restore group" },
++      { id: "personal-groups-menu-no-suspend", l10nId: "personal-groups-menu-no-suspend", fallback: "Do not suspend group" },
++      { id: "personal-groups-menu-cloud-remove", l10nId: "personal-groups-menu-cloud-remove", fallback: "Remove from cloud" },
++      { id: "personal-groups-menu-cloud-save", l10nId: "personal-groups-menu-cloud-save", fallback: "Make cloud group" },
++      { id: "personal-groups-menu-pin-panel", l10nId: "personal-groups-menu-pin-panel", fallback: "Pin to panel" },
++      { id: "personal-groups-menu-unpin-panel", l10nId: "personal-groups-menu-unpin-panel", fallback: "Unpin from panel" },
++      { id: "personal-groups-menu-close-tabs", l10nId: "personal-groups-menu-close-tabs", fallback: "Close group tabs" },
++      { id: "personal-groups-menu-delete", l10nId: "personal-groups-menu-delete", fallback: "Delete group" },
++      { id: "personal-groups-menu-settings", l10nId: "personal-groups-menu-settings", fallback: "Settings" },
++    ],
++  },
++  {
++    id: "stackMenu",
++    l10nId: "personal-context-menus-group-stackMenu",
++    items: [
++      { id: "personal-stacks-menu-expand", l10nId: "personal-stacks-menu-expand", fallback: "Expand folder" },
++      { id: "personal-stacks-menu-collapse", l10nId: "personal-stacks-menu-collapse", fallback: "Collapse folder" },
++      { id: "personal-stacks-menu-settings", l10nId: "personal-stacks-menu-settings", fallback: "Configure…" },
++      { id: "personal-stacks-menu-move", l10nId: "personal-stacks-menu-move", fallback: "Move folder to…" },
++      { id: "personal-stacks-menu-remove-all", l10nId: "personal-stacks-menu-remove-all", fallback: "Remove all tabs from folder" },
++      { id: "personal-stacks-menu-close-all", l10nId: "personal-stacks-menu-close-all", fallback: "Close all folder tabs" },
++      { id: "personal-stacks-menu-delete", l10nId: "personal-stacks-menu-delete", fallback: "Delete folder" },
++    ],
++  },
++];
++
++export const CONTEXT_MENU_ITEM_IDS = new Set(
++  CONTEXT_MENU_GROUPS.flatMap(group => group.items.map(item => item.id))
++);
++
++export const CONTEXT_MENU_ICON_ONLY_IDS = new Set(
++  CONTEXT_MENU_GROUPS.flatMap(group =>
++    group.items.filter(item => item.iconOnly).map(item => item.id)
++  )
++);
++
++export function parseContextMenuConfig(raw) {
++  let data = raw;
++  if (typeof raw === "string") {
++    try {
++      data = raw ? JSON.parse(raw) : {};
++    } catch (error) {
++      data = {};
++    }
++  }
++  if (!data || typeof data !== "object" || Array.isArray(data)) {
++    data = {};
++  }
++  const hidden = new Set();
++  const marked = new Set();
++  for (const id of Array.isArray(data.hidden) ? data.hidden : []) {
++    if (CONTEXT_MENU_ITEM_IDS.has(id)) {
++      hidden.add(id);
++    }
++  }
++  for (const id of Array.isArray(data.marked) ? data.marked : []) {
++    if (
++      CONTEXT_MENU_ITEM_IDS.has(id) &&
++      !CONTEXT_MENU_ICON_ONLY_IDS.has(id) &&
++      !hidden.has(id)
++    ) {
++      marked.add(id);
++    }
++  }
++  return { hidden, marked };
++}
++
++export function serializeContextMenuConfig({ hidden, marked }) {
++  const result = {};
++  const cleanHidden = [...(hidden || [])].filter(id =>
++    CONTEXT_MENU_ITEM_IDS.has(id)
++  );
++  const cleanMarked = [...(marked || [])].filter(
++    id =>
++      CONTEXT_MENU_ITEM_IDS.has(id) &&
++      !CONTEXT_MENU_ICON_ONLY_IDS.has(id) &&
++      !cleanHidden.includes(id)
++  );
++  if (cleanHidden.length) {
++    result.hidden = cleanHidden.sort();
++  }
++  if (cleanMarked.length) {
++    result.marked = cleanMarked.sort();
++  }
++  return Object.keys(result).length ? JSON.stringify(result) : "";
++}
++
++export function getContextMenuItemMode(config, id) {
++  if (config?.hidden?.has(id)) {
++    return CONTEXT_MENU_MODE.HIDDEN;
++  }
++  if (config?.marked?.has(id) && !CONTEXT_MENU_ICON_ONLY_IDS.has(id)) {
++    return CONTEXT_MENU_MODE.MARKED;
++  }
++  return CONTEXT_MENU_MODE.NORMAL;
++}
+diff --git a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css
+index ccfcf2b8b141..d0c01aa4f521 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css
++++ b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css
+@@ -33,7 +33,8 @@
+ 
+ .ctx-menu-search:focus-visible,
+ .ctx-menu-button:focus-visible,
+-.ctx-menu-mode:focus-visible {
++.ctx-menu-mode:focus-visible,
++.ctx-menu-section-head:focus-visible {
+   outline: var(--focus-outline);
+   outline-offset: var(--focus-outline-offset, 2px);
+ }
+@@ -69,35 +70,133 @@
+   color: var(--text-color-deemphasized, inherit);
+ }
+ 
+-.ctx-menu-section {
++.ctx-menu-sections {
+   display: flex;
+   flex-direction: column;
+-  gap: var(--space-xsmall, 4px);
+-  padding: var(--space-small, 8px) var(--space-medium, 12px);
+   border: 1px solid
+     var(--border-color-deemphasized, color-mix(in srgb, currentColor 14%, transparent));
+   border-radius: var(--border-radius-medium, 6px);
+ }
+ 
++.ctx-menu-section + .ctx-menu-section {
++  border-top: 1px solid
++    var(--border-color-deemphasized, color-mix(in srgb, currentColor 14%, transparent));
++}
++
++.ctx-menu-details {
++  display: block;
++}
++
+ .ctx-menu-section-head {
+   display: flex;
+   align-items: center;
+   justify-content: space-between;
+   gap: var(--space-small, 8px);
+-  padding-block-end: var(--space-small, 8px);
+-  border-bottom: 1px solid
+-    var(--border-color-deemphasized, color-mix(in srgb, currentColor 14%, transparent));
++  padding: 6px 10px;
++  cursor: pointer;
++  list-style: none;
++  user-select: none;
++}
++
++.ctx-menu-section-head::-webkit-details-marker {
++  display: none;
++}
++
++.ctx-menu-section-head::before {
++  content: "";
++  flex: 0 0 auto;
++  inline-size: 7px;
++  block-size: 7px;
++  margin-inline: 2px 4px;
++  border-inline-end: 1.5px solid currentColor;
++  border-block-end: 1.5px solid currentColor;
++  transform: rotate(-45deg);
++  transition: transform 0.15s ease;
++  opacity: 0.7;
++}
++
++.ctx-menu-section-head:dir(rtl)::before {
++  transform: rotate(135deg);
++}
++
++.ctx-menu-details[open] > .ctx-menu-section-head::before {
++  transform: rotate(45deg);
++}
++
++.ctx-menu-section-heading {
++  display: flex;
++  align-items: baseline;
++  flex: 1 1 auto;
++  flex-wrap: wrap;
++  gap: 4px;
++  min-inline-size: 0;
++}
++
++.ctx-menu-section-parent {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.85em;
++  font-weight: 400;
++  white-space: nowrap;
++}
++
++.ctx-menu-section-parent::after {
++  content: "›";
++  margin-inline-start: 5px;
++  opacity: 0.75;
+ }
+ 
+ .ctx-menu-section-title {
+   margin: 0;
+   font-size: 1em;
+   font-weight: 600;
++  line-height: 1.3;
++}
++
++.ctx-menu-section-meta {
++  display: inline-flex;
++  align-items: center;
++  justify-content: flex-end;
++  flex: 0 0 auto;
++  flex-wrap: wrap;
++  gap: 6px;
++}
++
++.ctx-menu-badge {
++  display: inline-flex;
++  align-items: center;
++  padding: 1px 7px;
++  border-radius: 999px;
++  background-color: color-mix(in srgb, currentColor 10%, transparent);
++  font-size: 0.8em;
++  line-height: 1.55;
++  white-space: nowrap;
++}
++
++.ctx-menu-badge-marked {
++  text-decoration: underline dashed;
++  text-underline-offset: 2px;
+ }
+ 
+ .ctx-menu-section-head .ctx-menu-button {
+-  min-block-size: 28px;
+-  font-size: 0.92em;
++  min-block-size: 24px;
++  padding: 0 8px;
++  font-size: 0.85em;
++}
++
++.ctx-menu-body {
++  padding: 4px 10px 8px;
++  border-top: 1px solid
++    var(--border-color-deemphasized, color-mix(in srgb, currentColor 14%, transparent));
++}
++
++.ctx-menu-section-note {
++  margin: 4px 0 6px;
++  padding: 6px 8px;
++  border-radius: var(--border-radius-small, 4px);
++  background-color: color-mix(in srgb, currentColor 6%, transparent);
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.88em;
++  line-height: 1.4;
+ }
+ 
+ .ctx-menu-rows {
+diff --git a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
+index 915a51c0d4c9..f3e449aa2011 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
+@@ -6,6 +6,7 @@ import { html, nothing } from "chrome://global/content/vendor/lit.all.mjs";
+ import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
+ import {
+   CONTEXT_MENU_GROUPS,
++  CONTEXT_MENU_ICON_ONLY_IDS,
+   CONTEXT_MENU_MODE,
+   PREF_CONTEXT_MENUS_CONFIG,
+   getContextMenuItemMode,
+@@ -26,6 +27,7 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+     _labels: { state: true },
+     _hidden: { state: true },
+     _marked: { state: true },
++    _open: { state: true },
+   };
+ 
+   constructor() {
+@@ -34,6 +36,7 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+     this._labels = {};
+     this._hidden = new Set();
+     this._marked = new Set();
++    this._open = new Set();
+     this._prefObserver = null;
+   }
+ 
+@@ -148,6 +151,12 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+   }
+ 
+   #setMode(itemId, mode) {
++    if (
++      mode === CONTEXT_MENU_MODE.MARKED &&
++      CONTEXT_MENU_ICON_ONLY_IDS.has(itemId)
++    ) {
++      return;
++    }
+     const hidden = new Set(this._hidden);
+     const marked = new Set(this._marked);
+     hidden.delete(itemId);
+@@ -174,6 +183,10 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+     this.#saveConfig(new Set(), new Set());
+   }
+ 
++  #labelFor(item) {
++    return this._labels[item.id] || item.fallback;
++  }
++
+   #matches(item, label) {
+     const query = this._query.trim().toLowerCase();
+     if (!query) {
+@@ -185,6 +198,32 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+     );
+   }
+ 
++  #onToggle(group, event) {
++    if (this._query.trim()) {
++      return;
++    }
++    const open = new Set(this._open);
++    if (event.target.open) {
++      open.add(group.id);
++    } else {
++      open.delete(group.id);
++    }
++    this._open = open;
++  }
++
++  #groupCounts(group) {
++    let hidden = 0;
++    let marked = 0;
++    for (const item of group.items) {
++      if (this._hidden.has(item.id)) {
++        hidden++;
++      } else if (this._marked.has(item.id) && !item.iconOnly) {
++        marked++;
++      }
++    }
++    return { hidden, marked };
++  }
++
+   #renderModeButton(item, label, mode, current, l10nId) {
+     const selected = current === mode;
+     return html`<button
+@@ -199,8 +238,16 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+     ></button>`;
+   }
+ 
++  #renderBadge(kind, count) {
++    return html`<span
++      class="ctx-menu-badge ctx-menu-badge-${kind}"
++      data-l10n-id="personal-context-menus-badge-${kind}"
++      data-l10n-args=${JSON.stringify({ count })}
++    ></span>`;
++  }
++
+   #renderItem(item) {
+-    const label = this._labels[item.id] || item.fallback;
++    const label = this.#labelFor(item);
+     const mode = getContextMenuItemMode(
+       { hidden: this._hidden, marked: this._marked },
+       item.id
+@@ -223,13 +270,15 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+             mode,
+             "personal-context-menus-mode-hidden"
+           )}
+-          ${this.#renderModeButton(
+-            item,
+-            label,
+-            CONTEXT_MENU_MODE.MARKED,
+-            mode,
+-            "personal-context-menus-mode-marked"
+-          )}
++          ${item.iconOnly
++            ? nothing
++            : this.#renderModeButton(
++                item,
++                label,
++                CONTEXT_MENU_MODE.MARKED,
++                mode,
++                "personal-context-menus-mode-marked"
++              )}
+         </div>
+       </div>
+     `;
+@@ -237,25 +286,63 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+ 
+   #renderGroup(group) {
+     const items = group.items.filter(item =>
+-      this.#matches(item, this._labels[item.id] || item.fallback)
++      this.#matches(item, this.#labelFor(item))
+     );
+     if (!items.length) {
+       return nothing;
+     }
++    const open = Boolean(this._query.trim()) || this._open.has(group.id);
++    const { hidden, marked } = this.#groupCounts(group);
++    const changed = hidden > 0 || marked > 0;
+     return html`
+       <section class="ctx-menu-section" data-group-id=${group.id}>
+-        <div class="ctx-menu-section-head">
+-          <h3 class="ctx-menu-section-title" data-l10n-id=${group.l10nId}></h3>
+-          <button
+-            type="button"
+-            class="ctx-menu-button"
+-            data-l10n-id="personal-context-menus-reset-section"
+-            @click=${() => this.#resetGroup(group)}
+-          ></button>
+-        </div>
+-        <div class="ctx-menu-rows">
+-          ${items.map(item => this.#renderItem(item))}
+-        </div>
++        <details
++          class="ctx-menu-details"
++          ?open=${open}
++          @toggle=${event => this.#onToggle(group, event)}
++        >
++          <summary class="ctx-menu-section-head">
++            <span class="ctx-menu-section-heading">
++              ${group.parentL10nId
++                ? html`<span
++                    class="ctx-menu-section-parent"
++                    data-l10n-id=${group.parentL10nId}
++                  ></span>`
++                : nothing}
++              <span
++                class="ctx-menu-section-title"
++                data-l10n-id=${group.l10nId}
++              ></span>
++            </span>
++            <span class="ctx-menu-section-meta">
++              ${hidden ? this.#renderBadge("hidden", hidden) : nothing}
++              ${marked ? this.#renderBadge("marked", marked) : nothing}
++              ${changed
++                ? html`<button
++                    type="button"
++                    class="ctx-menu-button ctx-menu-reset-section"
++                    data-l10n-id="personal-context-menus-reset-section"
++                    @click=${event => {
++                      event.preventDefault();
++                      event.stopPropagation();
++                      this.#resetGroup(group);
++                    }}
++                  ></button>`
++                : nothing}
++            </span>
++          </summary>
++          <div class="ctx-menu-body">
++            ${group.noteL10nId
++              ? html`<div
++                  class="ctx-menu-section-note"
++                  data-l10n-id=${group.noteL10nId}
++                ></div>`
++              : nothing}
++            <div class="ctx-menu-rows">
++              ${items.map(item => this.#renderItem(item))}
++            </div>
++          </div>
++        </details>
+       </section>
+     `;
+   }
+@@ -287,7 +374,7 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+           data-l10n-id="personal-context-menus-hint"
+         ></div>
+         ${hasVisible
+-          ? groups
++          ? html`<div class="ctx-menu-sections">${groups}</div>`
+           : html`<div
+               class="ctx-menu-empty"
+               data-l10n-id="personal-context-menus-empty"
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 2db353260c62..46f2983d75f7 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -692,7 +692,22 @@ personal-context-menus-mode-marked = Dashed
+ personal-context-menus-reset-section = Reset section
+ personal-context-menus-reset-all = Reset all
+ personal-context-menus-empty = Nothing found
+-personal-context-menus-group-page = Page
++personal-context-menus-badge-hidden = Hidden: { $count }
++personal-context-menus-badge-marked = Dashed: { $count }
++personal-context-menus-parent-page = Page
++personal-context-menus-group-page-nav = Navigation (icons)
++personal-context-menus-icons-note = These are icon buttons, so they can only be hidden. “Stop” appears only while a page is loading, in place of “Reload”.
++personal-context-menus-group-page = Page background
++personal-context-menus-group-link = Link
++personal-context-menus-group-image = Image
++personal-context-menus-group-media = Video and audio
++personal-context-menus-group-selection = Text selection
++personal-context-menus-group-input = Input field
++personal-context-menus-group-passwords = Passwords and sign-in
++personal-context-menus-group-spell = Spelling
++personal-context-menus-group-frame = Frame
++personal-context-menus-group-pdf = PDF document
++personal-context-menus-group-viewsource = Source code
+ personal-context-menus-group-tab = Tab
+ personal-context-menus-group-toolbar = Top bar and vertical tabs
+ personal-context-menus-group-sidebar = Sidebar

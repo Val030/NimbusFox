@@ -1,0 +1,680 @@
+From 84c38f21ec7b04f1709a4d13b721e34c6d493b79 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 15:13:24 +0300
+Subject: [PATCH 104/158] Fix tab and folder drag block geometry, hold width
+ lifecycle and folder sizing
+
+Route external tab drags across folders through visual block overlap with the configured threshold and hysteresis. Collapse expanded folder members immediately for stable block geometry, resolve folder drag targets from current visual block positions with tab-midpoint switching, hysteresis and final catch-up, preventing early reservation, bounces and double shifts. Preserve active width holds across folder drags, restore clean snapshots for hidden tabs and mid-drag releases, reconcile stale or bypassed freezes, and prevent mixed frozen/unfrozen tab widths.
+---
+ .../personal/content/personal-groups-ui.mjs   | 293 +++++++++++++++---
+ .../tabbrowser/content/drag-and-drop.mjs      | 170 ++++++++--
+ 2 files changed, 390 insertions(+), 73 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 00fea2f27360..af8792a3c9e2 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -152,6 +152,7 @@ export class PersonalGroupsUI {
+     this._stackHoldListener = null;
+     this._stackHoldTracker = null;
+     this._stackHoldLeaveTimer = 0;
++    this._stackWidthFreezeHoldActive = false;
+     this._memberDragUnderline = null;
+     this._tabDragSource = null;
+     this._stackPress = null;
+@@ -2895,18 +2896,26 @@ export class PersonalGroupsUI {
+ 
+   #startStackWidthFreezeHold() {
+     this.#cancelStackWidthFreezeLeave();
++    if (this._stackWidthFreezeHoldActive) {
++      return;
++    }
++    this._stackWidthFreezeHoldActive = true;
+     const tracker = this._stackHoldTracker;
+     const listener = this._stackHoldListener;
+-    if (tracker && listener) {
++    if (tracker?.addListener && listener) {
+       tracker.addListener(listener);
+     }
+   }
+ 
+   #stopStackWidthFreezeHold() {
+     this.#cancelStackWidthFreezeLeave();
++    if (!this._stackWidthFreezeHoldActive) {
++      return;
++    }
++    this._stackWidthFreezeHoldActive = false;
+     const tracker = this._stackHoldTracker;
+     const listener = this._stackHoldListener;
+-    if (tracker && listener) {
++    if (tracker?.removeListener && listener) {
+       tracker.removeListener(listener);
+     }
+   }
+@@ -3069,6 +3078,57 @@ export class PersonalGroupsUI {
+     return widths;
+   }
+ 
++  #freezeItemForElement(element, freeze = this._stackWidthFreeze) {
++    if (!element || !freeze?.items?.length) {
++      return null;
++    }
++    return freeze.items.find(item => item.element === element) || null;
++  }
++
++  #freezeIsConsistent(freeze = this._stackWidthFreeze) {
++    if (!freeze?.group?.isConnected) {
++      return false;
++    }
++    const freezeStack = this.manager.findStackById?.(
++      freeze.group,
++      freeze.stackId
++    );
++    const stackCollapsed = Boolean(freezeStack?.collapsed);
++    if (!stackCollapsed) {
++      return false;
++    }
++    const frozen = new Set(freeze.items.map(item => item.element));
++    for (const child of freeze.group.children) {
++      if (child.classList?.contains("personal-stack-header")) {
++        continue;
++      }
++      const isTab = child.localName === "tab";
++      const isSplit = child.localName === "tab-split-view-wrapper";
++      if (!isTab && !isSplit) {
++        continue;
++      }
++      if (
++        child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
++        child.hidden ||
++        child.closing
++      ) {
++        continue;
++      }
++      if (isTab) {
++        if (child.pinned || child.hasAttribute("personal-pinned")) {
++          continue;
++        }
++        if (getTabStackId(child) === freeze.stackId) {
++          continue;
++        }
++      }
++      if (!frozen.has(child)) {
++        return false;
++      }
++    }
++    return true;
++  }
++
+   #getStackFreezeItems(group, stackId, header, mode, vertical) {
+     const items = [];
+     for (const child of group.children) {
+@@ -3238,6 +3298,7 @@ export class PersonalGroupsUI {
+         stack.id,
+         vertical
+       );
++      this.#startStackWidthFreezeHold();
+       return;
+     }
+     if (freeze) {
+@@ -3353,7 +3414,16 @@ export class PersonalGroupsUI {
+         }
+       }
+     }
++    for (const [element, frozen] of freezeItems) {
++      if (!elements.includes(element)) {
++        // Hidden members (for example a folder being dragged while another
++        // folder holds a width freeze) still need their clean snapshot back,
++        // otherwise the frozen inline width would reappear when revealed.
++        this.#restoreInlineStyleSmooth(element, frozen.snapshot);
++      }
++    }
+     if (!elements.length) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+     const items = elements.map(element => {
+@@ -3612,11 +3682,15 @@ export class PersonalGroupsUI {
+     gBrowser.tabContainer?._invalidateCachedTabs?.();
+   }
+ 
+-  #finishAllLayoutAnimations() {
++  #finishAllLayoutAnimations({ preserveWidthFreeze = false } = {}) {
+     this.#finishTabSettleAnimations();
+-    if (this._stackWidthFreeze) {
++    const freeze = this._stackWidthFreeze;
++    const keepFreeze = Boolean(
++      preserveWidthFreeze && freeze && !freeze.releaseRequested
++    );
++    if (freeze && !keepFreeze) {
+       this.#releaseStackWidthFreeze({ immediate: true, force: true });
+-    } else {
++    } else if (!freeze) {
+       this.#stopStackWidthFreezeHold();
+     }
+     this.#finishAllTempStackCollapses({
+@@ -3678,7 +3752,10 @@ export class PersonalGroupsUI {
+         continue;
+       }
+       if (restoreStyles) {
+-        this.#restoreInlineStyleSmooth(item.tab, item.snapshot);
++        const restoreSnapshot = this.#freezeItemForElement(item.tab)
++          ? item.snapshot
++          : item.cleanSnapshot || item.snapshot;
++        this.#restoreInlineStyleSmooth(item.tab, restoreSnapshot);
+       }
+       if (applyHidden) {
+         item.tab.setAttribute(ATTR_STACK_HIDDEN, "true");
+@@ -3742,6 +3819,10 @@ export class PersonalGroupsUI {
+           continue;
+         }
+         const snapshot = this.#captureInlineStyle(tab);
++        const freezeItem = this.#freezeItemForElement(tab);
++        const cleanSnapshot = freezeItem?.snapshot
++          ? { ...freezeItem.snapshot }
++          : snapshot;
+         const computed = getComputedStyle(tab);
+         const fullPadding = vertical
+           ? {
+@@ -3814,10 +3895,18 @@ export class PersonalGroupsUI {
+           animation = null;
+         }
+         if (!animation) {
+-          this.#restoreInlineStyle(tab, snapshot);
++          this.#restoreInlineStyle(
++            tab,
++            this.#freezeItemForElement(tab) ? snapshot : cleanSnapshot
++          );
+           continue;
+         }
+-        record.items.push({ tab, snapshot, animation });
++        record.items.push({
++          tab,
++          snapshot,
++          cleanSnapshot,
++          animation,
++        });
+         animations.push(animation);
+       }
+       if (!record.items.length) {
+@@ -4026,6 +4115,14 @@ export class PersonalGroupsUI {
+   }
+ 
+   #renderStackHeaders() {
++    const pendingFreeze = this._stackWidthFreeze;
++    if (
++      pendingFreeze &&
++      !pendingFreeze.releaseRequested &&
++      !this.#freezeIsConsistent(pendingFreeze)
++    ) {
++      this.#releaseStackWidthFreeze({ immediate: true, force: true });
++    }
+     const hiddenTabs = new Set();
+     const memberTabs = new Set();
+     const expectedHeaders = new Set();
+@@ -4480,6 +4577,7 @@ export class PersonalGroupsUI {
+       rtl: false,
+       lastDragPointer: null,
+       lastDragSwitchPointer: null,
++      lastDragDirection: 0,
+     };
+     try {
+       header.setPointerCapture?.(event.pointerId);
+@@ -4550,7 +4648,24 @@ export class PersonalGroupsUI {
+         return;
+       }
+       press.dragging = true;
+-      this.#finishAllLayoutAnimations();
++      const activeFreeze = this._stackWidthFreeze;
++      const preserveWidthFreeze = Boolean(
++        activeFreeze &&
++          !activeFreeze.releaseRequested &&
++          this.#freezeIsConsistent(activeFreeze)
++      );
++      this.#finishAllLayoutAnimations({ preserveWidthFreeze });
++      press.preservedWidthFreeze = Boolean(
++        preserveWidthFreeze &&
++          this._stackWidthFreeze &&
++          !this._stackWidthFreeze.releaseRequested
++      );
++      if (press.preservedWidthFreeze) {
++        // Pause the hold watcher during the pointer drag so moving the cursor
++        // below the toolbar cannot release the freeze mid-drag. It is resumed
++        // with the final pointer position after drop/cancel.
++        this.#stopStackWidthFreezeHold();
++      }
+       press.collapsedKeys = new Set();
+       const dragKey = `${press.group.id}:${press.stackId}`;
+       this._dragCollapsedStacks.add(dragKey);
+@@ -4585,6 +4700,7 @@ export class PersonalGroupsUI {
+           element: child,
+           width: rect.width,
+           height: rect.height,
++          cleanSnapshot: this.#freezeItemForElement(child)?.snapshot || null,
+           props: {
+             width: style.width,
+             minWidth: style.minWidth,
+@@ -4634,7 +4750,6 @@ export class PersonalGroupsUI {
+       for (const [tab, display] of savedDisplays) {
+         tab.style.display = display;
+       }
+-      this.#startTempStackCollapse(press.collapsedKeys);
+       this.#renderStackHeaders();
+       press.header.classList.add("personal-stack-header-dragging");
+       press.target = press.layout?.fromIndex ?? 0;
+@@ -4697,7 +4812,7 @@ export class PersonalGroupsUI {
+     press,
+     clientX,
+     clientY,
+-    { updateBlocks = true } = {}
++    { updateBlocks = true, finalize = false } = {}
+   ) {
+     const layout = press.layout;
+     if (!press.group?.isConnected || !layout?.dragged) {
+@@ -4749,50 +4864,102 @@ export class PersonalGroupsUI {
+       0,
+       Math.min(layout.blocks.length, press.target ?? layout.fromIndex)
+     );
+-    if (deltaPointer !== 0) {
++    if (deltaPointer !== 0 || finalize) {
+       const threshold = this.#stackDragOverlapThreshold();
++      const outerSize = layout.dragged.outerSize;
++      const blockRange = (index, atTarget) => {
++        const block = layout.blocks[index];
++        let a = block.start;
++        let b = block.start + block.size;
++        if (rtl) {
++          [a, b] = [-b, -a];
++        }
++        if (a > b) {
++          [a, b] = [b, a];
++        }
++        let shift = 0;
++        if (
++          atTarget > layout.fromIndex &&
++          index >= layout.fromIndex &&
++          index < atTarget
++        ) {
++          shift = -outerSize;
++        } else if (
++          atTarget < layout.fromIndex &&
++          index >= atTarget &&
++          index < layout.fromIndex
++        ) {
++          shift = outerSize;
++        }
++        return [a + shift, b + shift];
++      };
++      const blockPassed = (index, atTarget, forward) => {
++        const block = layout.blocks[index];
++        const [bStart, bEnd] = blockRange(index, atTarget);
++        const blockSize = bEnd - bStart;
++        if (block.kind === "tab" || block.kind === "split") {
++          // Tabs switch when the dragged edge reaches the middle of the target
++          // tab (50% overlap for equal widths, never before its midpoint for
++          // wide tabs).
++          const center = bStart + blockSize / 2;
++          return forward ? dragEnd >= center : dragStart <= center;
++        }
++        // Expanded/collapsed folder blocks keep native greatestOverlap on the
++        // smaller of header/block, since the block itself can be much wider.
++        const overlap =
++          Math.min(dragEnd, bEnd) - Math.max(dragStart, bStart);
++        if (overlap <= 0) {
++          return false;
++        }
++        return overlap > Math.min(size, blockSize) * threshold;
++      };
++      let direction = 0;
++      if (deltaPointer !== 0) {
++        direction = deltaPointer > 0 ? 1 : -1;
++        press.lastDragDirection = direction;
++      } else if (finalize) {
++        direction = press.lastDragDirection || 0;
++      }
++      const candidateIndex =
++        direction > 0
++          ? Math.min(target, layout.blocks.length - 1)
++          : Math.max(target - 1, 0);
++      const candidateBlock = layout.blocks[candidateIndex] || null;
++      const hysteresisRef = Math.max(size, candidateBlock?.size || size);
+       const hysteresis = Math.min(
+         STACK_DRAG_HYSTERESIS_MAX_PX,
+-        Math.max(STACK_DRAG_HYSTERESIS_MIN_PX, size * STACK_DRAG_HYSTERESIS_RATIO)
++        Math.max(
++          STACK_DRAG_HYSTERESIS_MIN_PX,
++          hysteresisRef * STACK_DRAG_HYSTERESIS_RATIO
++        )
+       );
+       const canSwitch =
++        finalize ||
+         !Number.isFinite(press.lastDragSwitchPointer) ||
+         Math.abs(logicalPointer - press.lastDragSwitchPointer) >= hysteresis;
+-      if (canSwitch) {
+-        const blockRange = block => {
+-          const a = coord(block.start);
+-          const b = coord(block.start + block.size);
+-          return a <= b ? [a, b] : [b, a];
+-        };
+-        const passedForward = block => {
+-          const [bStart] = blockRange(block);
+-          const thresholdPoint =
+-            bStart + threshold * Math.min(size, block.size);
+-          return dragEnd > thresholdPoint;
+-        };
+-        const backwardPassed = block => {
+-          const [, bEnd] = blockRange(block);
+-          const thresholdPoint =
+-            bEnd - threshold * Math.min(size, block.size);
+-          return dragStart >= thresholdPoint;
+-        };
++      if (direction !== 0 && canSwitch) {
+         const previousTarget = target;
+-        if (deltaPointer > 0) {
++        if (direction > 0) {
+           while (
+             target < layout.blocks.length &&
+-            passedForward(layout.blocks[target])
++            blockPassed(target, target, true)
+           ) {
+             target++;
++            if (!finalize) {
++              press.lastDragSwitchPointer = logicalPointer;
++              break;
++            }
+           }
+         } else {
+-          while (
+-            target > 0 &&
+-            !backwardPassed(layout.blocks[target - 1])
+-          ) {
++          while (target > 0 && blockPassed(target - 1, target, false)) {
+             target--;
++            if (!finalize) {
++              press.lastDragSwitchPointer = logicalPointer;
++              break;
++            }
+           }
+         }
+-        if (target !== previousTarget) {
++        if (finalize && target !== previousTarget) {
+           press.lastDragSwitchPointer = logicalPointer;
+         }
+       }
+@@ -4946,11 +5113,15 @@ export class PersonalGroupsUI {
+     this.#cancelStackDragFrame(press);
+     const wasDragging = press.dragging;
+     if (wasDragging) {
+-      this.#updateStackDragPosition(
+-        press,
+-        press.pendingX ?? event.clientX,
+-        press.pendingY ?? event.clientY
+-      );
++      const upX = Number.isFinite(event.clientX)
++        ? event.clientX
++        : press.pendingX;
++      const upY = Number.isFinite(event.clientY)
++        ? event.clientY
++        : press.pendingY;
++      press.pendingX = upX;
++      press.pendingY = upY;
++      this.#updateStackDragPosition(press, upX, upY, { finalize: true });
+     }
+     this._stackPress = null;
+     if (!wasDragging) {
+@@ -5009,6 +5180,27 @@ export class PersonalGroupsUI {
+         element?.isConnected && !element.hasAttribute(ATTR_STACK_HIDDEN)
+     );
+     this.#animateStackDrop(beforeRects, { revealed });
++    this.#resumeStackWidthFreezeHoldAfterDrag(press);
++  }
++
++  #resumeStackWidthFreezeHoldAfterDrag(press) {
++    if (!press?.preservedWidthFreeze) {
++      return;
++    }
++    const freeze = this._stackWidthFreeze;
++    if (
++      !freeze ||
++      freeze.releaseRequested ||
++      freeze.group !== press.group ||
++      !freeze.group?.isConnected
++    ) {
++      return;
++    }
++    this.#startStackWidthFreezeHold();
++    this.#noteStackHoldPointer(
++      press.pendingX ?? press.pointerX,
++      press.pendingY ?? press.pointerY
++    );
+   }
+ 
+   #onStackPointerCancel(event) {
+@@ -5056,6 +5248,7 @@ export class PersonalGroupsUI {
+           element?.isConnected && !element.hasAttribute(ATTR_STACK_HIDDEN)
+       );
+       this.#animateStackDrop(beforeRects, { revealed });
++      this.#resumeStackWidthFreezeHoldAfterDrag(press);
+     }
+   }
+ 
+@@ -5083,8 +5276,18 @@ export class PersonalGroupsUI {
+         if (!style) {
+           continue;
+         }
+-        for (const [property, value] of Object.entries(item.props)) {
+-          style[property] = value;
++        if (this.#freezeItemForElement(item.element)) {
++          for (const [property, value] of Object.entries(item.props)) {
++            style[property] = value;
++          }
++        } else if (item.cleanSnapshot) {
++          for (const property of STACK_ANIMATION_PROPS) {
++            style[property] = item.cleanSnapshot[property] ?? "";
++          }
++        } else {
++          for (const [property, value] of Object.entries(item.props)) {
++            style[property] = value;
++          }
+         }
+       }
+       press.frozenStyles = null;
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index b35ffa818a11..00dd09b24840 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -2744,6 +2744,12 @@ export class TabDragAndDrop {
+         container.arrowScrollbox?.scrollbox?.getBoundingClientRect?.() ||
+         container.arrowScrollbox?.getBoundingClientRect?.() ||
+         container.getBoundingClientRect();
++      const rtl = !vertical && getComputedStyle(container).direction === "rtl";
++      const initialVisualStart = vertical
++        ? movingTop
++        : rtl
++          ? -movingRight
++          : movingLeft;
+       dragData.personalGroupLayout = {
+         blocks,
+         fromIndex,
+@@ -2757,7 +2763,8 @@ export class TabDragAndDrop {
+           : scrollbox?.scrollLeft ?? 0,
+         targetIndex: fromIndex,
+         lastSwitchContentPos: null,
+-        rtl: !vertical && getComputedStyle(container).direction === "rtl",
++        lastVisualStart: initialVisualStart,
++        rtl,
+         initialized: false,
+       };
+     }
+@@ -2802,37 +2809,144 @@ export class TabDragAndDrop {
+       ? logicalPointer - scrollPos
+       : logicalPointer + scrollPos;
+ 
+-    let rawTarget = layout.blocks.length;
+-    for (let index = 0; index < layout.blocks.length; index++) {
+-      const rect = layout.blocks[index].rect;
+-      const baseCenter = vertical
+-        ? rect.top + rect.height / 2 - scrollDelta
+-        : rect.left + rect.width / 2 - scrollDelta;
+-      const logicalCenter = layout.rtl ? -baseCenter : baseCenter;
+-      if (logicalPointer < logicalCenter) {
+-        rawTarget = index;
+-        break;
++    let movingStartLogical = Infinity;
++    let movingEndLogical = -Infinity;
++    for (const tab of ctx.moving) {
++      const element = elementToMove(tab);
++      if (!element?.isConnected) {
++        continue;
+       }
++      const rect = element.getBoundingClientRect();
++      if (rect.width <= 0.5 || rect.height <= 0.5) {
++        continue;
++      }
++      let start;
++      let end;
++      if (vertical) {
++        start = rect.top;
++        end = rect.bottom;
++      } else if (layout.rtl) {
++        start = -rect.right;
++        end = -rect.left;
++      } else {
++        start = rect.left;
++        end = rect.right;
++      }
++      movingStartLogical = Math.min(movingStartLogical, start);
++      movingEndLogical = Math.max(movingEndLogical, end);
+     }
++    const movingSize = movingEndLogical - movingStartLogical;
+     let target = layout.targetIndex;
+-    if (rawTarget !== target) {
+-      const hysteresis = Math.min(
+-        DROP_TARGET_HYSTERESIS_MAX_PX,
+-        Math.max(
+-          DROP_TARGET_HYSTERESIS_MIN_PX,
+-          layout.movingWidth * DROP_TARGET_HYSTERESIS_RATIO
+-        )
+-      );
+-      if (
+-        layout.lastSwitchContentPos == null ||
+-        Math.abs(contentPointer - layout.lastSwitchContentPos) >= hysteresis ||
+-        scrollDirection !== 0
+-      ) {
+-        target = rawTarget;
+-        layout.lastSwitchContentPos = contentPointer;
++    if (Number.isFinite(movingStartLogical) && movingSize > 0.5) {
++      const previousVisualStart = layout.lastVisualStart;
++      layout.lastVisualStart = movingStartLogical;
++      const visualDelta = Number.isFinite(previousVisualStart)
++        ? movingStartLogical - previousVisualStart
++        : 0;
++      let forward = null;
++      if (Math.abs(visualDelta) > 0.01) {
++        forward = visualDelta > 0;
++      } else if (scrollDirection !== 0) {
++        forward = (scrollDirection > 0) !== layout.rtl;
++      }
++      if (forward !== null) {
++        let threshold = 0.5;
++        try {
++          threshold =
++            Services.prefs.getIntPref(
++              "browser.tabs.dragDrop.moveOverThresholdPercent"
++            ) / 100;
++        } catch (error) {
++          threshold = 0.5;
++        }
++        threshold = Math.min(1, Math.max(0, threshold));
++        const blockRange = index => {
++          const rect = layout.blocks[index].rect;
++          const baseStart = vertical
++            ? rect.top - scrollDelta
++            : rect.left - scrollDelta;
++          const baseEnd = vertical
++            ? rect.bottom - scrollDelta
++            : rect.right - scrollDelta;
++          const start = layout.rtl ? -baseEnd : baseStart;
++          const end = layout.rtl ? -baseStart : baseEnd;
++          let shift = 0;
++          if (
++            target > layout.fromIndex &&
++            index >= layout.fromIndex &&
++            index < target
++          ) {
++            shift = -layout.movingWidth;
++          } else if (
++            target < layout.fromIndex &&
++            index >= target &&
++            index < layout.fromIndex
++          ) {
++            shift = layout.movingWidth;
++          }
++          return [start + shift, end + shift];
++        };
++        let bestIndex = -1;
++        let bestOverlap = 0;
++        for (let index = 0; index < layout.blocks.length; index++) {
++          const [blockStart, blockEnd] = blockRange(index);
++          const blockSize = blockEnd - blockStart;
++          if (blockSize <= 0.5) {
++            continue;
++          }
++          const overlap =
++            Math.min(movingEndLogical, blockEnd) -
++            Math.max(movingStartLogical, blockStart);
++          if (overlap <= 0) {
++            continue;
++          }
++          const fraction = Math.min(
++            1,
++            Math.max(overlap / movingSize, overlap / blockSize)
++          );
++          if (fraction > bestOverlap) {
++            bestOverlap = fraction;
++            bestIndex = index;
++          }
++        }
++        let proposed;
++        if (bestIndex >= 0 && bestOverlap > threshold) {
++          proposed = forward ? bestIndex + 1 : bestIndex;
++        } else {
++          // Pointer jumps or gaps between blocks: fall back to the visual
++          // position of the dragged span relative to the block centers.
++          const movingCenter = (movingStartLogical + movingEndLogical) / 2;
++          proposed = layout.blocks.length;
++          for (let index = 0; index < layout.blocks.length; index++) {
++            const [blockStart, blockEnd] = blockRange(index);
++            if (movingCenter < blockStart + (blockEnd - blockStart) / 2) {
++              proposed = index;
++              break;
++            }
++          }
++        }
++        proposed = forward
++          ? Math.max(target, proposed)
++          : Math.min(target, proposed);
++        if (proposed !== target) {
++          const hysteresis = Math.min(
++            DROP_TARGET_HYSTERESIS_MAX_PX,
++            Math.max(
++              DROP_TARGET_HYSTERESIS_MIN_PX,
++              layout.movingWidth * DROP_TARGET_HYSTERESIS_RATIO
++            )
++          );
++          if (
++            layout.lastSwitchContentPos == null ||
++            Math.abs(contentPointer - layout.lastSwitchContentPos) >=
++              hysteresis ||
++            scrollDirection !== 0
++          ) {
++            target = proposed;
++            layout.lastSwitchContentPos = contentPointer;
++          }
++        }
+       }
+-    } else {
+-      layout.lastSwitchContentPos = contentPointer;
+     }
+     layout.targetIndex = target;
+     dragData.personalGroupTarget = target;

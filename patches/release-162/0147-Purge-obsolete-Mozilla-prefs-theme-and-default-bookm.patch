@@ -1,0 +1,389 @@
+From 2b79270f325a988f8a6e0f6f03571cc1c6bd2668 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 28 Dec 2026 15:10:11 +0300
+Subject: [PATCH 147/158] Purge obsolete Mozilla prefs, theme and default
+ bookmarks from Personal Sync
+
+---
+ .../personal/content/personal-sync-addons.mjs |  21 +++
+ .../content/personal-sync-bookmarks.mjs       |  91 ++++++++-----
+ .../personal/content/personal-sync-prefs.mjs  | 127 ++++++++++++++++--
+ .../personal/content/personal-sync.mjs        |  10 +-
+ 4 files changed, 202 insertions(+), 47 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-sync-addons.mjs b/browser/components/personal/content/personal-sync-addons.mjs
+index b20d02c4a597..e7c7068f3b19 100644
+--- a/browser/components/personal/content/personal-sync-addons.mjs
++++ b/browser/components/personal/content/personal-sync-addons.mjs
+@@ -197,6 +197,9 @@ async function uninstallAddon(AddonManager, addon) {
+   });
+ }
+ 
++const DEFAULT_THEME_ID = "nimbusfox-chrome@mozilla.org";
++const REMOVED_THEME_IDS = new Set(["firefox-alpenglow@mozilla.org"]);
++
+ async function activateDesiredTheme(AddonManager) {
+   let themeID = "";
+   try {
+@@ -207,10 +210,28 @@ async function activateDesiredTheme(AddonManager) {
+   if (!themeID) {
+     return;
+   }
++  if (REMOVED_THEME_IDS.has(themeID)) {
++    themeID = DEFAULT_THEME_ID;
++    try {
++      Services.prefs.setStringPref("extensions.activeThemeID", themeID);
++    } catch (error) {
++      // Ignore locked prefs.
++    }
++  }
+   try {
+     const theme = await AddonManager.getAddonByID(themeID);
+     if (theme?.type === "theme" && !theme.isActive && !theme.appDisabled) {
+       await theme.enable();
++    } else if (!theme && themeID !== DEFAULT_THEME_ID) {
++      // The theme may not be installed yet; a later sync retries.
++      return;
++    } else if (themeID !== DEFAULT_THEME_ID) {
++      return;
++    }
++    try {
++      Services.prefs.clearUserPref("extensions.pendingActiveThemeID");
++    } catch (error) {
++      // Ignore absent or locked prefs.
+     }
+   } catch (error) {
+     // The theme may not be installed yet; a later sync retries.
+diff --git a/browser/components/personal/content/personal-sync-bookmarks.mjs b/browser/components/personal/content/personal-sync-bookmarks.mjs
+index 45667596719c..106ef9aad029 100644
+--- a/browser/components/personal/content/personal-sync-bookmarks.mjs
++++ b/browser/components/personal/content/personal-sync-bookmarks.mjs
+@@ -39,35 +39,6 @@ function isFactoryDefaultFolderNode(node) {
+   );
+ }
+ 
+-function hasRemoteFactoryDefaultFolder(remoteRecords) {
+-  const records = remoteRecords || {};
+-  for (const [id, record] of Object.entries(records)) {
+-    if (
+-      record?.deleted ||
+-      record.kind !== "folder" ||
+-      ROOT_GUIDS.has(id) ||
+-      !Array.isArray(record.children) ||
+-      record.children.length !== DEFAULT_BOOKMARK_URLS.size
+-    ) {
+-      continue;
+-    }
+-    if (
+-      record.children.every(childId => {
+-        const child = records[childId];
+-        return (
+-          child &&
+-          !child.deleted &&
+-          child.kind === "bookmark" &&
+-          DEFAULT_BOOKMARK_URLS.has(child.url)
+-        );
+-      })
+-    ) {
+-      return true;
+-    }
+-  }
+-  return false;
+-}
+-
+ function kindForType(typeCode) {
+   if (typeCode === PlacesUtils.bookmarks.TYPE_BOOKMARK) {
+     return "bookmark";
+@@ -128,7 +99,63 @@ export function createBookmarksAdapter() {
+   return {
+     category: "bookmarks",
+ 
+-    async collect({ initialJoin = false, remoteRecords = null } = {}) {
++    normalizeRemoteRecords(records) {
++      const map = records || {};
++      const ids = new Set();
++      for (const [id, record] of Object.entries(map)) {
++        if (
++          !record ||
++          record.deleted ||
++          record.kind !== "folder" ||
++          ROOT_GUIDS.has(id) ||
++          !Array.isArray(record.children) ||
++          record.children.length !== DEFAULT_BOOKMARK_URLS.size
++        ) {
++          continue;
++        }
++        const children = record.children;
++        if (
++          children.every(childId => {
++            const child = map[childId];
++            return (
++              child &&
++              !child.deleted &&
++              child.kind === "bookmark" &&
++              DEFAULT_BOOKMARK_URLS.has(child.url)
++            );
++          })
++        ) {
++          ids.add(id);
++          for (const childId of children) {
++            ids.add(childId);
++          }
++        }
++      }
++      const changed = [];
++      const now = Date.now();
++      for (const id of ids) {
++        const record = map[id];
++        if (!record || record.deleted || typeof record !== "object") {
++          continue;
++        }
++        const updatedAt = Math.max(Number(record.updatedAt) || 0, now) + 1;
++        const deviceId = record.deviceId || "";
++        for (const key of Object.keys(record)) {
++          delete record[key];
++        }
++        record.deleted = true;
++        record.updatedAt = updatedAt;
++        record.deviceId = deviceId;
++        changed.push(id);
++      }
++      return changed;
++    },
++
++    hasLocalCleanup() {
++      return skippedDefaultFolders.length > 0;
++    },
++
++    async collect() {
+       const rootGuid = PlacesUtils.bookmarks.rootGuid;
+       const tagsGuid = PlacesUtils.bookmarks.tagsGuid;
+       const tree = await PlacesUtils.promiseBookmarksTree(rootGuid);
+@@ -137,14 +164,12 @@ export function createBookmarksAdapter() {
+       if (!tree) {
+         return entries;
+       }
+-      const skipLocalDefaults =
+-        initialJoin && hasRemoteFactoryDefaultFolder(remoteRecords);
+ 
+       const visit = (node, parentGuid) => {
+         if (!node?.guid || node.guid === tagsGuid) {
+           return;
+         }
+-        if (skipLocalDefaults && isFactoryDefaultFolderNode(node)) {
++        if (isFactoryDefaultFolderNode(node)) {
+           skippedDefaultFolders.push(node.guid);
+           return;
+         }
+diff --git a/browser/components/personal/content/personal-sync-prefs.mjs b/browser/components/personal/content/personal-sync-prefs.mjs
+index 9e4aff368737..9af09eac1e75 100644
+--- a/browser/components/personal/content/personal-sync-prefs.mjs
++++ b/browser/components/personal/content/personal-sync-prefs.mjs
+@@ -3,15 +3,56 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ import { sanitizeGestureMapValue } from "chrome://browser/content/personal/personal-gestures-data.mjs";
++import {
++  parseContextMenuConfig,
++  serializeContextMenuConfig,
++} from "chrome://browser/content/personal/personal-context-menus-data.mjs";
+ import { sameFields } from "chrome://browser/content/personal/personal-sync-records.mjs";
+ 
+ const MOZILLA_SYNC_PREF_PREFIX = "services.sync.prefs.sync.";
+ const PREF_GESTURES_MAP = "browser.personal.gestures.map";
++const PREF_CONTEXT_MENUS_CONFIG = "browser.personal.contextMenus.config";
++const PREF_ACTIVE_THEME_ID = "extensions.activeThemeID";
++const DEFAULT_THEME_ID = "nimbusfox-chrome@mozilla.org";
++const REMOVED_THEME_IDS = new Set(["firefox-alpenglow@mozilla.org"]);
++
++// Mozilla prefs that Personal Sync should never collect, apply or keep in the
++// cloud after the fork cleanup. Stale records are tombstoned below.
++const OBSOLETE_SYNC_PREFS = new Set([
++  "app.shield.optoutstudies.enabled",
++  "browser.crashReports.unsubmittedCheck.autoSubmit2",
++  "browser.firefox-view.feature-tour",
++  "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons",
++  "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features",
++  "browser.newtabpage.activity-stream.showSponsored",
++  "browser.newtabpage.activity-stream.showSponsoredTopSites",
++  "browser.newtabpage.activity-stream.feeds.section.topstories",
++  "browser.newtabpage.activity-stream.section.topstories.rows",
++  "browser.newtabpage.activity-stream.feeds.section.highlights",
++  "browser.newtabpage.activity-stream.section.highlights.includeVisited",
++  "browser.newtabpage.activity-stream.section.highlights.includeBookmarks",
++  "browser.newtabpage.activity-stream.section.highlights.includeDownloads",
++  "browser.newtabpage.activity-stream.section.highlights.rows",
++  "browser.urlbar.suggest.quicksuggest.all",
++  "browser.urlbar.suggest.quicksuggest.sponsored",
++  "browser.urlbar.quicksuggest.online.enabled",
++  "nimbus.rollouts.enabled",
++]);
+ 
+ function normalizeSyncPrefValue(name, value) {
+   if (name === PREF_GESTURES_MAP && typeof value === "string") {
+     return sanitizeGestureMapValue(value);
+   }
++  if (name === PREF_CONTEXT_MENUS_CONFIG && typeof value === "string") {
++    return serializeContextMenuConfig(parseContextMenuConfig(value));
++  }
++  if (
++    name === PREF_ACTIVE_THEME_ID &&
++    typeof value === "string" &&
++    REMOVED_THEME_IDS.has(value)
++  ) {
++    return DEFAULT_THEME_ID;
++  }
+   return value;
+ }
+ 
+@@ -97,7 +138,8 @@ export function isSyncablePrefName(name) {
+     name.startsWith("services.sync.") ||
+     name.startsWith("browser.personal.sync.") ||
+     name.startsWith(MOZILLA_SYNC_PREF_PREFIX) ||
+-    EXCLUDED_PREFS.has(name)
++    EXCLUDED_PREFS.has(name) ||
++    OBSOLETE_SYNC_PREFS.has(name)
+   ) {
+     return false;
+   }
+@@ -162,9 +204,10 @@ async function applyPref(name, value) {
+   if (typeof value === "string" && UNSYNCABLE_URL_RE.test(value)) {
+     return;
+   }
+-  if (name === "extensions.activeThemeID" && typeof value === "string") {
++  if (name === PREF_ACTIVE_THEME_ID && typeof value === "string") {
++    let themeID = REMOVED_THEME_IDS.has(value) ? DEFAULT_THEME_ID : value;
+     try {
+-      Services.prefs.setStringPref(name, value);
++      Services.prefs.setStringPref(name, themeID);
+     } catch (error) {
+       // Ignore locked prefs.
+     }
+@@ -172,16 +215,42 @@ async function applyPref(name, value) {
+       const { AddonManager } = ChromeUtils.importESModule(
+         "resource://gre/modules/AddonManager.sys.mjs"
+       );
+-      const theme = await AddonManager.getAddonByID(value);
++      let theme = await AddonManager.getAddonByID(themeID);
+       if (theme?.type === "theme") {
+         if (!theme.isActive && !theme.appDisabled) {
+           await theme.enable();
+         }
++      } else if (themeID !== DEFAULT_THEME_ID) {
++        // Theme is not installed (yet). It may still arrive via addons sync;
++        // otherwise fall back to the NimbusFox default theme when the ID is
++        // known to be removed.
++        if (REMOVED_THEME_IDS.has(themeID)) {
++          themeID = DEFAULT_THEME_ID;
++          Services.prefs.setStringPref(name, themeID);
++          theme = await AddonManager.getAddonByID(themeID);
++          if (theme?.type === "theme" && !theme.isActive && !theme.appDisabled) {
++            await theme.enable();
++          }
++        } else {
++          Services.prefs.setStringPref(
++            "extensions.pendingActiveThemeID",
++            themeID
++          );
++        }
+       } else {
+-        Services.prefs.setStringPref("extensions.pendingActiveThemeID", value);
++        Services.prefs.setStringPref("extensions.pendingActiveThemeID", themeID);
++      }
++      if (Services.prefs.prefHasUserValue("extensions.pendingActiveThemeID")) {
++        const pending = Services.prefs.getStringPref(
++          "extensions.pendingActiveThemeID",
++          ""
++        );
++        if (!pending || REMOVED_THEME_IDS.has(pending) || pending === themeID) {
++          Services.prefs.clearUserPref("extensions.pendingActiveThemeID");
++        }
+       }
+     } catch (error) {
+-      // The addons sync category will activate the theme after installing it.
++      Services.prefs.setStringPref("extensions.pendingActiveThemeID", themeID);
+     }
+     return;
+   }
+@@ -212,14 +281,38 @@ export function createPrefsAdapter() {
+ 
+     normalizeRemoteRecords(records) {
+       const changed = [];
++      const now = Date.now();
+       for (const [id, record] of Object.entries(records || {})) {
+-        if (
+-          id !== PREF_GESTURES_MAP ||
+-          !record ||
+-          typeof record !== "object" ||
+-          record.deleted ||
+-          typeof record.value !== "string"
+-        ) {
++        if (!record || typeof record !== "object") {
++          continue;
++        }
++        if (OBSOLETE_SYNC_PREFS.has(id)) {
++          try {
++            Services.prefs.clearUserPref(id);
++          } catch (error) {
++            // Ignore locked or absent prefs.
++          }
++          if (!record.deleted) {
++            const updatedAt = Math.max(Number(record.updatedAt) || 0, now) + 1;
++            const deviceId = record.deviceId || "";
++            for (const key of Object.keys(record)) {
++              delete record[key];
++            }
++            record.deleted = true;
++            record.updatedAt = updatedAt;
++            record.deviceId = deviceId;
++            changed.push(id);
++          }
++          continue;
++        }
++        if (record.deleted) {
++          continue;
++        }
++        const isNormalizedPref =
++          id === PREF_GESTURES_MAP ||
++          id === PREF_CONTEXT_MENUS_CONFIG ||
++          id === PREF_ACTIVE_THEME_ID;
++        if (!isNormalizedPref || typeof record.value !== "string") {
+           continue;
+         }
+         const clean = normalizeSyncPrefValue(id, record.value);
+@@ -262,6 +355,14 @@ export function createPrefsAdapter() {
+         localMap.set(entry.id, entry.fields || {});
+       }
+       for (const [name, record] of Object.entries(mergedRecords || {})) {
++        if (OBSOLETE_SYNC_PREFS.has(name)) {
++          try {
++            Services.prefs.clearUserPref(name);
++          } catch (error) {
++            // Ignore locked or absent prefs.
++          }
++          continue;
++        }
+         if (!isSyncablePrefName(name)) {
+           continue;
+         }
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 1e2b3004efb4..d8a4c04965c2 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -2118,7 +2118,15 @@ export class PersonalSync {
+ 
+       const applyStartedAt = Date.now();
+       let applyResult = null;
+-      if (categoryNeedsApply(merged, localEntries)) {
++      let needsApply = categoryNeedsApply(merged, localEntries);
++      if (
++        !needsApply &&
++        typeof adapter.hasLocalCleanup === "function" &&
++        adapter.hasLocalCleanup()
++      ) {
++        needsApply = true;
++      }
++      if (needsApply) {
+         if (timing) {
+           timing.applied = true;
+         }

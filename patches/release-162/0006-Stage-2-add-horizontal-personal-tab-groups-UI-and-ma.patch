@@ -1,0 +1,2301 @@
+From 60f79e6af1eefd32231cef0f5dff14c373619963 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 16:16:13 +0300
+Subject: [PATCH 006/158] Stage 2: add horizontal personal tab groups UI and
+ manager
+
+---
+ browser/app/profile/00-personal.js            |   4 +
+ browser/base/content/browser-main.js          |   1 +
+ browser/base/content/browser.xhtml            |   4 +
+ browser/components/moz.build                  |   1 +
+ .../personal/content/personal-groups-ui.mjs   | 820 ++++++++++++++++++
+ .../personal/content/personal-groups.css      | 509 +++++++++++
+ .../personal/content/personal-tab-groups.mjs  | 818 +++++++++++++++++
+ browser/components/personal/jar.mn            |   8 +
+ browser/components/personal/moz.build         |   8 +
+ browser/locales/en-US/browser/tabbrowser.ftl  |  25 +
+ 10 files changed, 2198 insertions(+)
+ create mode 100644 browser/components/personal/content/personal-groups-ui.mjs
+ create mode 100644 browser/components/personal/content/personal-groups.css
+ create mode 100644 browser/components/personal/content/personal-tab-groups.mjs
+ create mode 100644 browser/components/personal/jar.mn
+ create mode 100644 browser/components/personal/moz.build
+
+diff --git a/browser/app/profile/00-personal.js b/browser/app/profile/00-personal.js
+index 66e1fa248772..0d924847a39c 100644
+--- a/browser/app/profile/00-personal.js
++++ b/browser/app/profile/00-personal.js
+@@ -77,3 +77,7 @@ pref("network.captive-portal-service.enabled", false);
+ pref("captivedetect.canonicalURL", "");
+ pref("browser.region.network.url", "");
+ pref("browser.region.update.enabled", false);
++
++// Stage 2: closing the last tab of the window keeps the window open and
++// lets the active tab group create a replacement tab in place.
++pref("browser.tabs.closeWindowWithLastTab", false);
+diff --git a/browser/base/content/browser-main.js b/browser/base/content/browser-main.js
+index bfa63a1b8b1e..feb839bc4585 100644
+--- a/browser/base/content/browser-main.js
++++ b/browser/base/content/browser-main.js
+@@ -26,6 +26,7 @@
+   ChromeUtils.importESModule("chrome://browser/content/tabbrowser/tabnote-menu.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/tabbrowser/tabs.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/tabbrowser/tabsplitview.mjs", { global: "current" });
++  ChromeUtils.importESModule("chrome://browser/content/personal/personal-tab-groups.mjs", { global: "current" });
+   Services.scriptloader.loadSubScript("chrome://browser/content/places/places-menupopup.js", this);
+   Services.scriptloader.loadSubScript("chrome://browser/content/search/autocomplete-popup.js", this);
+   Services.scriptloader.loadSubScript("chrome://browser/content/search/searchbar.js", this);
+diff --git a/browser/base/content/browser.xhtml b/browser/base/content/browser.xhtml
+index 9df83ef653ee..243810799443 100644
+--- a/browser/base/content/browser.xhtml
++++ b/browser/base/content/browser.xhtml
+@@ -40,6 +40,10 @@
+     href="chrome://browser/content/usercontext/usercontext.css"
+   />
+   <link rel="stylesheet" href="chrome://browser/skin/" />
++  <link
++    rel="stylesheet"
++    href="chrome://browser/content/personal/personal-groups.css"
++  />
+ 
+   <link rel="stylesheet" href="chrome://browser/skin/controlcenter/panel.css" />
+   <link
+diff --git a/browser/components/moz.build b/browser/components/moz.build
+index f9ac5091651c..31b85b6d352a 100644
+--- a/browser/components/moz.build
++++ b/browser/components/moz.build
+@@ -51,6 +51,7 @@ DIRS += [
+     "pagedata",
+     "passwordmgr",
+     "permissions",
++    "personal",
+     "pictureinpicture",
+     "places",
+     "preferences",
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+new file mode 100644
+index 000000000000..0125df79efe6
+--- /dev/null
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -0,0 +1,820 @@
++const XHTML_NS = "http://www.w3.org/1999/xhtml";
++
++const GROUP_COLORS = [
++  "blue",
++  "purple",
++  "cyan",
++  "orange",
++  "yellow",
++  "pink",
++  "green",
++  "gray",
++  "red",
++];
++
++function h(tag, attrs = {}, children = []) {
++  const node = document.createElementNS(XHTML_NS, tag);
++  for (const [key, value] of Object.entries(attrs)) {
++    if (value === undefined || value === null || value === false) {
++      continue;
++    }
++    if (key === "class") {
++      node.className = value;
++    } else if (key === "text") {
++      node.textContent = value;
++    } else if (key === "style") {
++      for (const [prop, val] of Object.entries(value)) {
++        node.style.setProperty(prop, val);
++      }
++    } else {
++      node.setAttribute(key, value === true ? "" : String(value));
++    }
++  }
++  for (const child of children) {
++    if (child !== null && child !== undefined) {
++      node.append(child);
++    }
++  }
++  return node;
++}
++
++function l10n(el, id, fallback = "") {
++  el.setAttribute("data-l10n-id", id);
++  if (fallback) {
++    el.textContent = fallback;
++  }
++  return el;
++}
++
++function groupColorValue(color) {
++  return `var(--tab-group-${color || "gray"}, #5e6a77)`;
++}
++
++export class PersonalGroupsUI {
++  constructor(manager) {
++    this.manager = manager;
++    this.rail = null;
++    this.dropdownPopup = null;
++    this.groupMenuPopup = null;
++    this.dialogBackdrop = null;
++    this._dropdownAnchor = null;
++    this._dropdownRect = null;
++    this._menuAnchor = null;
++    this._menuRect = null;
++    this._menuGroup = null;
++    this._updateScheduled = false;
++    this._handlers = null;
++  }
++
++  init() {
++    this.#insertRail();
++    if (!this.rail) {
++      return;
++    }
++    this.#createPopups();
++    this.#attachGlobalListeners();
++    this.render();
++  }
++
++  scheduleUpdate() {
++    if (this._updateScheduled) {
++      return;
++    }
++    this._updateScheduled = true;
++    queueMicrotask(() => {
++      this._updateScheduled = false;
++      if (!window.closed) {
++        this.render();
++        if (!this.dropdownPopup?.hidden && this._dropdownAnchor) {
++          this.#refreshDropdown();
++        }
++      }
++    });
++  }
++
++  #insertRail() {
++    const existing = document.getElementById("personal-groups-rail");
++    if (existing) {
++      this.rail = existing;
++      return;
++    }
++    const target = document.getElementById("TabsToolbar-customization-target");
++    if (!target?.parentNode) {
++      return;
++    }
++    const rail = h("div", {
++      id: "personal-groups-rail",
++      class: "personal-groups-rail",
++    });
++    target.parentNode.insertBefore(rail, target);
++    this.rail = rail;
++  }
++
++  #createPopups() {
++    this.dropdownPopup = h("div", {
++      class: "personal-groups-popup personal-groups-dropdown",
++      hidden: true,
++      role: "menu",
++    });
++    this.groupMenuPopup = h("div", {
++      class: "personal-groups-popup personal-group-menu",
++      hidden: true,
++      role: "menu",
++    });
++    document.documentElement.append(this.dropdownPopup, this.groupMenuPopup);
++  }
++
++  #attachGlobalListeners() {
++    this._handlers = {
++      mousedown: event => this.#onGlobalMouseDown(event),
++      keydown: event => this.#onGlobalKeyDown(event),
++      resize: () => this.closePopups(),
++      blur: () => this.closePopups(),
++    };
++    for (const [type, listener] of Object.entries(this._handlers)) {
++      window.addEventListener(type, listener, true);
++    }
++  }
++
++  #onGlobalMouseDown(event) {
++    if (this.dialogBackdrop) {
++      if (event.target === this.dialogBackdrop) {
++        this.closeDialogs();
++      }
++      return;
++    }
++    const target = event.target;
++    if (this.rail?.contains(target)) {
++      return;
++    }
++    if (
++      this.dropdownPopup?.contains(target) ||
++      this.groupMenuPopup?.contains(target)
++    ) {
++      return;
++    }
++    this.closePopups();
++  }
++
++  #onGlobalKeyDown(event) {
++    if (event.key !== "Escape") {
++      return;
++    }
++    if (this.dialogBackdrop) {
++      event.preventDefault();
++      this.closeDialogs();
++    } else if (!this.dropdownPopup?.hidden || !this.groupMenuPopup?.hidden) {
++      event.preventDefault();
++      this.closePopups();
++    }
++  }
++
++  render() {
++    if (!this.rail) {
++      return;
++    }
++    const chips = h("div", {
++      class: "personal-groups-chips",
++      role: "tablist",
++    });
++    for (const group of this.manager.groups) {
++      if (!this.manager.isPinnedToPanel(group)) {
++        continue;
++      }
++      chips.append(this.#createChip(group));
++    }
++    const menuButton = h("button", {
++      type: "button",
++      class: "personal-groups-menu-button",
++      title: "Tab groups and devices",
++      "aria-label": "Tab groups and devices",
++      "aria-haspopup": "menu",
++      "aria-expanded": String(!this.dropdownPopup?.hidden),
++      text: "▾",
++    });
++    menuButton.addEventListener("click", event => {
++      event.preventDefault();
++      event.stopPropagation();
++      this.toggleDropdown(menuButton);
++    });
++    this.rail.replaceChildren(chips, menuButton);
++  }
++
++  #createChip(group) {
++    const name = this.manager.getGroupLabel(group);
++    const count = this.manager.getTabCount(group);
++    const active = this.manager.isGroupActive(group);
++    const chip = h(
++      "button",
++      {
++        type: "button",
++        class: `personal-group-chip${active ? " personal-group-chip-active" : ""}`,
++        "data-group-id": group.id,
++        role: "tab",
++        "aria-selected": String(active),
++        title: `${name} (${count})`,
++      },
++      []
++    );
++    chip.style.setProperty("--personal-group-color", groupColorValue(group.color));
++    chip.append(
++      h("span", {
++        class: "personal-group-chip-color",
++        "aria-hidden": "true",
++      }),
++      h("span", { class: "personal-group-chip-name", text: name })
++    );
++    if (this.manager.showCounts) {
++      chip.append(
++        h("span", {
++          class: "personal-group-chip-count",
++          text: String(count),
++        })
++      );
++    }
++    if (this.manager.isCloudGroup(group)) {
++      chip.append(
++        h("img", {
++          class: "personal-group-chip-cloud",
++          src: "chrome://browser/skin/sync.svg",
++          alt: "",
++        })
++      );
++    }
++    chip.addEventListener("click", event => {
++      if (event.button !== 0) {
++        return;
++      }
++      event.preventDefault();
++      event.stopPropagation();
++      if (active) {
++        this.toggleDropdown(chip);
++      } else {
++        this.closePopups();
++        this.manager.switchToGroup(group);
++      }
++    });
++    chip.addEventListener("contextmenu", event => {
++      event.preventDefault();
++      event.stopPropagation();
++      this.openGroupMenu(group, chip);
++    });
++    chip.addEventListener("dragover", event =>
++      this.#onChipDragOver(event, chip, group)
++    );
++    chip.addEventListener("dragleave", () =>
++      chip.classList.remove("personal-group-chip-dragover")
++    );
++    chip.addEventListener("drop", event => this.#onChipDrop(event, chip, group));
++    return chip;
++  }
++
++  #getDraggedTab(event) {
++    const type = "application/x-moz-tabbrowser-tab";
++    const dataTransfer = event.dataTransfer;
++    if (!dataTransfer) {
++      return null;
++    }
++    try {
++      if (![...(dataTransfer.types || [])].includes(type)) {
++        return null;
++      }
++      const tab = dataTransfer.mozGetDataAt(type, 0);
++      if (
++        !tab ||
++        tab.ownerDocument !== document ||
++        !tab.isConnected ||
++        !tab.group
++      ) {
++        return null;
++      }
++      return tab;
++    } catch (error) {
++      return null;
++    }
++  }
++
++  #onChipDragOver(event, chip, group) {
++    const tab = this.#getDraggedTab(event);
++    if (!tab || tab.group === group) {
++      return;
++    }
++    event.preventDefault();
++    event.stopPropagation();
++    event.dataTransfer.dropEffect = "move";
++    chip.classList.add("personal-group-chip-dragover");
++  }
++
++  #onChipDrop(event, chip, group) {
++    chip.classList.remove("personal-group-chip-dragover");
++    const tab = this.#getDraggedTab(event);
++    if (!tab || tab.group === group) {
++      return;
++    }
++    event.preventDefault();
++    event.stopPropagation();
++    try {
++      event.dataTransfer.dropEffect = "move";
++    } catch (error) {
++      // ignore setting dropEffect on synthetic events
++    }
++    const tabs = tab.multiselected ? [...gBrowser.selectedTabs] : [tab];
++    this.manager.addTabsToGroup(tabs, group);
++  }
++
++  #rectOf(element) {
++    const rect = element?.isConnected ? element.getBoundingClientRect() : null;
++    if (
++      rect &&
++      (rect.width > 0 || rect.height > 0 || rect.top > 0 || rect.left > 0)
++    ) {
++      return DOMRect.fromRect(rect);
++    }
++    return null;
++  }
++
++  #refreshDropdown() {
++    if (!this._dropdownAnchor && !this._dropdownRect) {
++      return;
++    }
++    const freshRect = this.#rectOf(this._dropdownAnchor);
++    if (freshRect) {
++      this._dropdownRect = freshRect;
++    }
++    this.#populateDropdown();
++    this.#positionPopup(this.dropdownPopup, this._dropdownRect);
++  }
++
++  toggleDropdown(anchor) {
++    if (!this.dropdownPopup.hidden) {
++      this.closePopups();
++      return;
++    }
++    this.closePopups();
++    this._dropdownAnchor = anchor;
++    this._dropdownRect =
++      this.#rectOf(anchor) ||
++      this.#rectOf(this.rail) ||
++      DOMRect.fromRect({ x: 8, y: 48, width: 1, height: 1 });
++    this.#populateDropdown();
++    this.#positionPopup(this.dropdownPopup, this._dropdownRect);
++  }
++
++  #populateDropdown() {
++    const popup = this.dropdownPopup;
++    popup.replaceChildren();
++    const header = l10n(
++      h("div", { class: "personal-popup-header" }),
++      "personal-groups-list-header",
++      "Tab groups"
++    );
++    popup.append(header);
++    const rows = h("div", { class: "personal-group-list" });
++    for (const group of this.manager.groups) {
++      rows.append(this.#createDropdownRow(group));
++    }
++    popup.append(rows);
++    const newButton = this.#createMenuItem(
++      "personal-groups-new-group",
++      "+ New tab group",
++      async () => {
++        this.closePopups();
++        const label = await this.#l10nValue(
++          "personal-groups-new-name",
++          "New group"
++        );
++        this.manager.createNewGroup(label);
++      }
++    );
++    popup.append(newButton);
++  }
++
++  #createDropdownRow(group) {
++    const name = this.manager.getGroupLabel(group);
++    const count = this.manager.getTabCount(group);
++    const active = this.manager.isGroupActive(group);
++    const row = h("div", {
++      class: `personal-group-row${active ? " personal-group-row-active" : ""}`,
++      "data-group-id": group.id,
++      role: "menuitem",
++      tabindex: "0",
++    });
++    const dot = h("span", {
++      class: "personal-group-dot",
++      "aria-hidden": "true",
++    });
++    dot.style.setProperty("--personal-group-color", groupColorValue(group.color));
++    row.append(dot, h("span", { class: "personal-group-row-name", text: name }));
++    row.append(
++      h("span", {
++        class: "personal-group-row-count",
++        text: String(count),
++      })
++    );
++    if (this.manager.isCloudGroup(group)) {
++      row.append(
++        h("img", {
++          class: "personal-row-icon personal-row-cloud",
++          src: "chrome://browser/skin/sync.svg",
++          alt: "",
++          title: "Cloud group",
++        })
++      );
++    }
++    const pinned = this.manager.isPinnedToPanel(group);
++    const pinButton = h("button", {
++      type: "button",
++      class: "personal-row-icon-button personal-row-action",
++      title: pinned ? "Unpin from panel" : "Pin to panel",
++      "aria-label": pinned ? "Unpin from panel" : "Pin to panel",
++    });
++    pinButton.append(
++      h("img", {
++        class: `personal-row-icon${pinned ? "" : " personal-row-icon-muted"}`,
++        src: "chrome://browser/skin/pin.svg",
++        alt: "",
++      })
++    );
++    pinButton.addEventListener("click", event => {
++      event.preventDefault();
++      event.stopPropagation();
++      this.manager.togglePinnedToPanel(group);
++      this.#refreshDropdown();
++    });
++    row.append(pinButton);
++    const menuButton = h("button", {
++      type: "button",
++      class: "personal-row-icon-button personal-row-action",
++      title: "Group actions",
++      "aria-label": "Group actions",
++      text: "⋮",
++    });
++    menuButton.addEventListener("click", event => {
++      event.preventDefault();
++      event.stopPropagation();
++      this.openGroupMenu(group, menuButton);
++    });
++    row.append(menuButton);
++    row.addEventListener("click", event => {
++      if (event.target.closest(".personal-row-action")) {
++        return;
++      }
++      this.closePopups();
++      this.manager.switchToGroup(group);
++    });
++    row.addEventListener("keydown", event => {
++      if (event.target !== row) {
++        return;
++      }
++      if (event.key === "Enter" || event.key === " ") {
++        event.preventDefault();
++        this.closePopups();
++        this.manager.switchToGroup(group);
++      }
++    });
++    return row;
++  }
++
++  openGroupMenu(group, anchor) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const rect =
++      this.#rectOf(anchor) ||
++      this.#rectOf(this.rail) ||
++      DOMRect.fromRect({ x: 8, y: 48, width: 1, height: 1 });
++    this.dropdownPopup.hidden = true;
++    this.groupMenuPopup.hidden = true;
++    this._menuAnchor = anchor;
++    this._menuRect = rect;
++    this._menuGroup = group;
++    this.#populateGroupMenu(group, "main");
++    this.#positionPopup(this.groupMenuPopup, rect);
++  }
++
++  #populateGroupMenu(group, mode, moveTargets = null) {
++    const popup = this.groupMenuPopup;
++    popup.replaceChildren();
++    if (mode === "move") {
++      popup.append(
++        l10n(
++          h("div", { class: "personal-popup-header" }),
++          "personal-groups-move-title",
++          "Move tabs to…"
++        )
++      );
++      if (!moveTargets?.length) {
++        popup.append(
++          l10n(
++            h("div", { class: "personal-popup-empty" }),
++            "personal-groups-move-empty",
++            "No other groups"
++          )
++        );
++      } else {
++        for (const target of moveTargets) {
++          const btn = this.#createMenuItem(
++            null,
++            `${this.manager.getGroupLabel(target)} (${this.manager.getTabCount(target)})`,
++            () => {
++              this.closePopups();
++              this.manager.moveGroupTabsTo(group, target);
++            }
++          );
++          popup.append(btn);
++        }
++      }
++      const back = this.#createMenuItem(
++        "personal-groups-move-cancel",
++        "Cancel",
++        () => this.#populateGroupMenu(group, "main")
++      );
++      popup.append(back);
++      return;
++    }
++
++    popup.append(
++      this.#createMenuItem("personal-groups-menu-rename", "Rename", () => {
++        this.closePopups();
++        this.openRenameDialog(group);
++      })
++    );
++    popup.append(
++      this.#createMenuItem("personal-groups-menu-move", "Move tabs to…", () => {
++        const targets = this.manager.groups.filter(
++          item => item !== group && item.isConnected
++        );
++        this.#populateGroupMenu(group, "move", targets);
++        this.#positionPopup(this.groupMenuPopup, this._menuRect);
++      })
++    );
++    if (this.manager.isCloudGroup(group)) {
++      popup.append(
++        this.#createMenuItem(
++          "personal-groups-menu-cloud-remove",
++          "Remove from cloud",
++          () => {
++            this.closePopups();
++            this.manager.removeFromCloud(group);
++          }
++        )
++      );
++    }
++    const pinned = this.manager.isPinnedToPanel(group);
++    popup.append(
++      this.#createMenuItem(
++        pinned
++          ? "personal-groups-menu-unpin-panel"
++          : "personal-groups-menu-pin-panel",
++        pinned ? "Unpin from panel" : "Pin to panel",
++        () => {
++          this.closePopups();
++          this.manager.togglePinnedToPanel(group);
++        }
++      )
++    );
++    popup.append(
++      this.#createMenuItem(
++        "personal-groups-menu-close-tabs",
++        "Close group tabs",
++        () => {
++          this.closePopups();
++          this.manager.closeGroupTabs(group);
++        }
++      )
++    );
++    popup.append(
++      this.#createMenuItem("personal-groups-menu-delete", "Delete group", () => {
++        this.closePopups();
++        this.manager.deleteGroup(group);
++      })
++    );
++    popup.append(
++      this.#createMenuItem("personal-groups-menu-settings", "Settings", () => {
++        this.closePopups();
++        this.openSettingsDialog(group);
++      })
++    );
++  }
++
++  #createMenuItem(l10nId, fallback, onClick) {
++    const button = h("button", {
++      type: "button",
++      class: "personal-popup-menu-item",
++      role: "menuitem",
++    });
++    const label = h("span", { class: "personal-popup-menu-label" });
++    if (l10nId) {
++      l10n(label, l10nId, fallback);
++    } else {
++      label.textContent = fallback;
++    }
++    button.append(label);
++    button.addEventListener("click", event => {
++      event.preventDefault();
++      event.stopPropagation();
++      onClick(event);
++    });
++    return button;
++  }
++
++  #positionPopup(popup, rect) {
++    popup.hidden = false;
++    popup.style.left = "0px";
++    popup.style.top = "0px";
++    const anchorRect =
++      rect ||
++      DOMRect.fromRect({ x: 8, y: 48, width: 1, height: 1 });
++    const popupRect = popup.getBoundingClientRect();
++    const margin = 6;
++    let left = Math.min(
++      anchorRect.left,
++      Math.max(margin, window.innerWidth - popupRect.width - margin)
++    );
++    left = Math.max(margin, left);
++    let top = anchorRect.bottom + margin;
++    if (top + popupRect.height > window.innerHeight - margin) {
++      const above = anchorRect.top - popupRect.height - margin;
++      top =
++        above >= margin
++          ? above
++          : Math.max(margin, window.innerHeight - popupRect.height - margin);
++    }
++    popup.style.left = `${left}px`;
++    popup.style.top = `${top}px`;
++  }
++
++  closePopups() {
++    if (this.dropdownPopup) {
++      this.dropdownPopup.hidden = true;
++    }
++    if (this.groupMenuPopup) {
++      this.groupMenuPopup.hidden = true;
++    }
++    this._dropdownAnchor = null;
++    this._dropdownRect = null;
++    this._menuAnchor = null;
++    this._menuRect = null;
++    this._menuGroup = null;
++  }
++
++  closeDialogs() {
++    if (this.dialogBackdrop?.isConnected) {
++      this.dialogBackdrop.remove();
++    }
++    this.dialogBackdrop = null;
++  }
++
++  async #l10nValue(id, fallback) {
++    try {
++      return (await document.l10n.formatValue(id)) || fallback;
++    } catch (error) {
++      return fallback;
++    }
++  }
++
++  #createDialog(titleId, titleFallback) {
++    this.closeDialogs();
++    const backdrop = h("div", {
++      class: "personal-groups-dialog-backdrop",
++    });
++    const dialog = h("div", {
++      class: "personal-groups-dialog",
++      role: "dialog",
++      "aria-modal": "true",
++    });
++    backdrop.append(dialog);
++    this.dialogBackdrop = backdrop;
++    const title = l10n(
++      h("h2", { class: "personal-dialog-title" }),
++      titleId,
++      titleFallback
++    );
++    dialog.append(title);
++    document.documentElement.append(backdrop);
++    return dialog;
++  }
++
++  async openRenameDialog(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const dialog = this.#createDialog(
++      "personal-groups-dialog-rename-title",
++      "Rename group"
++    );
++    const label = l10n(
++      h("label", { class: "personal-dialog-field-label" }),
++      "personal-groups-dialog-name",
++      "Name"
++    );
++    const input = h("input", {
++      type: "text",
++      class: "personal-dialog-input",
++      value: this.manager.getGroupLabel(group),
++      maxlength: "120",
++    });
++    const colorLabel = l10n(
++      h("div", { class: "personal-dialog-field-label" }),
++      "personal-groups-dialog-color",
++      "Color"
++    );
++    let selectedColor = group.color || "blue";
++    const swatches = h("div", { class: "personal-swatches" });
++    const swatchButtons = [];
++    const updateSwatches = () => {
++      for (const btn of swatchButtons) {
++        btn.setAttribute(
++          "aria-pressed",
++          String(btn.dataset.color === selectedColor)
++        );
++      }
++    };
++    for (const color of GROUP_COLORS) {
++      const swatch = h("button", {
++        type: "button",
++        class: "personal-swatch",
++        "data-color": color,
++        title: color,
++        "aria-label": color,
++        "aria-pressed": String(color === selectedColor),
++      });
++      swatch.style.setProperty("--personal-swatch-color", groupColorValue(color));
++      swatch.addEventListener("click", event => {
++        event.preventDefault();
++        selectedColor = color;
++        updateSwatches();
++      });
++      swatchButtons.push(swatch);
++      swatches.append(swatch);
++    }
++    const footer = h("div", { class: "personal-dialog-footer" });
++    const cancel = l10n(
++      h("button", { type: "button", class: "personal-dialog-button" }),
++      "personal-groups-dialog-cancel",
++      "Cancel"
++    );
++    cancel.addEventListener("click", () => this.closeDialogs());
++    const save = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-dialog-button personal-dialog-button-primary",
++      }),
++      "personal-groups-dialog-save",
++      "Save"
++    );
++    const submit = () => {
++      const name = input.value.trim();
++      this.closeDialogs();
++      this.manager.renameGroup(group, name, selectedColor);
++    };
++    save.addEventListener("click", event => {
++      event.preventDefault();
++      submit();
++    });
++    input.addEventListener("keydown", event => {
++      if (event.key === "Enter") {
++        event.preventDefault();
++        submit();
++      }
++    });
++    footer.append(cancel, save);
++    dialog.append(label, input, colorLabel, swatches, footer);
++    input.focus();
++    input.select();
++  }
++
++  openSettingsDialog(group) {
++    const dialog = this.#createDialog(
++      "personal-groups-dialog-settings-title",
++      "Group settings"
++    );
++    const label = h("label", { class: "personal-settings-row" });
++    const checkbox = h("input", {
++      type: "checkbox",
++      checked: this.manager.showCounts,
++    });
++    checkbox.addEventListener("change", () => {
++      this.manager.showCounts = checkbox.checked;
++    });
++    const text = l10n(
++      h("span"),
++      "personal-groups-settings-show-counts",
++      "Show tab counts on group chips"
++    );
++    label.append(checkbox, text);
++    const footer = h("div", { class: "personal-dialog-footer" });
++    const close = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-dialog-button personal-dialog-button-primary",
++      }),
++      "personal-groups-dialog-close",
++      "Close"
++    );
++    close.addEventListener("click", () => this.closeDialogs());
++    footer.append(close);
++    dialog.append(label, footer);
++    checkbox.focus();
++  }
++}
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+new file mode 100644
+index 000000000000..91396e4a21d0
+--- /dev/null
++++ b/browser/components/personal/content/personal-groups.css
+@@ -0,0 +1,509 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* Personal browser: horizontal Yandex-style tab groups. */
++
++#personal-groups-rail,
++.personal-groups-popup,
++.personal-groups-dialog-backdrop {
++  --personal-surface: light-dark(#ffffff, #2b2a33);
++  --personal-surface-soft: light-dark(#f4f4f7, #383746);
++  --personal-text: light-dark(#15141a, #fbfbfe);
++  --personal-text-muted: light-dark(#5b5b66, #b7b7c2);
++  --personal-border: light-dark(rgba(21, 20, 26, 0.16), rgba(251, 251, 254, 0.18));
++  --personal-hover: light-dark(rgba(21, 20, 26, 0.08), rgba(251, 251, 254, 0.12));
++  --personal-active: light-dark(rgba(21, 20, 26, 0.12), rgba(251, 251, 254, 0.16));
++  --personal-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
++}
++
++/* Horizontal chips rail mounted before the tab strip. */
++
++#personal-groups-rail {
++  display: flex;
++  align-items: center;
++  align-self: stretch;
++  flex: 0 1 auto;
++  gap: 4px;
++  min-width: 0;
++  max-width: min(46vw, 480px);
++  margin-inline: 4px 6px;
++  color: inherit;
++  -moz-window-dragging: no-drag;
++}
++
++.personal-groups-chips {
++  display: flex;
++  align-items: center;
++  gap: 4px;
++  flex: 0 1 auto;
++  min-width: 0;
++  padding: 2px 1px;
++  overflow-x: auto;
++  overflow-y: hidden;
++  scrollbar-width: none;
++}
++
++.personal-group-chip {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  flex: 0 1 auto;
++  min-width: 0;
++  max-width: 172px;
++  height: 26px;
++  padding: 0 9px;
++  border: 1px solid color-mix(in srgb, var(--personal-group-color) 48%, transparent);
++  border-radius: 13px;
++  background: color-mix(in srgb, var(--personal-group-color) 13%, transparent);
++  color: inherit;
++  font: inherit;
++  line-height: 1;
++  cursor: pointer;
++  appearance: none;
++}
++
++.personal-group-chip:hover {
++  background: color-mix(in srgb, var(--personal-group-color) 24%, transparent);
++}
++
++.personal-group-chip:focus-visible,
++.personal-groups-menu-button:focus-visible {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: 1px;
++}
++
++.personal-group-chip-active {
++  border-color: var(--personal-group-color);
++  background: color-mix(in srgb, var(--personal-group-color) 24%, transparent);
++  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--personal-group-color) 32%, transparent);
++  font-weight: var(--font-weight-semibold, 600);
++}
++
++.personal-group-chip-dragover {
++  border-color: var(--personal-group-color);
++  background: color-mix(in srgb, var(--personal-group-color) 34%, transparent);
++  box-shadow: 0 0 0 2px color-mix(in srgb, var(--personal-group-color) 62%, transparent);
++}
++
++.personal-group-chip-color {
++  flex: 0 0 auto;
++  width: 8px;
++  height: 8px;
++  border-radius: 50%;
++  background: var(--personal-group-color);
++}
++
++.personal-group-chip-name {
++  min-width: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.personal-group-chip-count {
++  flex: 0 0 auto;
++  padding: 0 5px;
++  border-radius: 8px;
++  background: color-mix(in srgb, currentColor 14%, transparent);
++  font-size: 0.82em;
++  line-height: 16px;
++  opacity: 0.82;
++}
++
++.personal-group-chip-cloud {
++  flex: 0 0 auto;
++  width: 13px;
++  height: 13px;
++  -moz-context-properties: fill;
++  fill: currentColor;
++}
++
++.personal-groups-menu-button {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  flex: 0 0 auto;
++  width: 26px;
++  height: 26px;
++  padding: 0;
++  border: 0;
++  border-radius: 6px;
++  background: transparent;
++  color: inherit;
++  font: inherit;
++  font-size: 15px;
++  line-height: 1;
++  cursor: pointer;
++  appearance: none;
++}
++
++.personal-groups-menu-button:hover {
++  background: color-mix(in srgb, currentColor 14%, transparent);
++}
++
++/* Native tab group chrome is replaced by the chips rail and group menu. */
++
++tab-group[personal-keep-empty] > .tab-group-label-container,
++tab-group[personal-keep-empty] > .tab-group-overflow-count-container {
++  display: none !important;
++}
++
++tab-group[personal-keep-empty] .tab-group-line {
++  display: none !important;
++}
++
++tab-group[personal-inactive] {
++  display: none !important;
++}
++
++/* Per-group pinned tabs: compact chip-like tabs at the front of the group. */
++
++#tabbrowser-tabs[orient="horizontal"]
++  tab-group[personal-keep-empty]
++  > .tabbrowser-tab[personal-pinned] {
++  flex: 0 0 auto !important;
++  width: var(--tab-collapsed-width);
++  min-width: var(--tab-collapsed-width) !important;
++  max-width: var(--tab-collapsed-width) !important;
++  padding-inline: 0;
++}
++
++#tabbrowser-tabs[orient="horizontal"]
++  tab-group[personal-keep-empty]
++  > .tabbrowser-tab[personal-pinned]
++  > .tab-stack
++  > .tab-content {
++  justify-content: center;
++  padding-inline: 0;
++}
++
++#tabbrowser-tabs[orient="horizontal"]
++  tab-group[personal-keep-empty]
++  > .tabbrowser-tab[personal-pinned]
++  > .tab-stack
++  > .tab-content
++  > .tab-label-container {
++  display: none;
++}
++
++#tabbrowser-tabs[orient="horizontal"]
++  tab-group[personal-keep-empty]
++  > .tabbrowser-tab[personal-pinned]
++  > .tab-stack
++  > .tab-content
++  > .tab-icon-stack {
++  margin-inline-end: 0;
++}
++
++#tabbrowser-tabs[orient="horizontal"]
++  tab-group[personal-keep-empty]
++  > .tabbrowser-tab[personal-pinned]
++  > .tab-stack
++  > .tab-content
++  > .tab-close-button {
++  display: none !important;
++}
++
++/* Group dropdown, group menu and small dialogs. */
++
++.personal-groups-popup {
++  position: fixed;
++  z-index: 2147483647;
++  display: block;
++  box-sizing: border-box;
++  min-width: 272px;
++  max-width: min(380px, calc(100vw - 12px));
++  max-height: min(70vh, 560px);
++  padding: 6px;
++  overflow-y: auto;
++  border: 1px solid var(--personal-border);
++  border-radius: 10px;
++  background: var(--personal-surface);
++  color: var(--personal-text);
++  box-shadow: var(--personal-shadow);
++  font: message-box;
++  font-size: 13px;
++  scrollbar-width: thin;
++}
++
++.personal-groups-popup[hidden],
++.personal-groups-dialog-backdrop[hidden] {
++  display: none !important;
++}
++
++.personal-groups-dropdown {
++  min-width: 300px;
++}
++
++.personal-group-menu {
++  min-width: 228px;
++}
++
++.personal-popup-header {
++  padding: 6px 9px 5px;
++  color: var(--personal-text-muted);
++  font-size: 0.85em;
++  font-weight: var(--font-weight-semibold, 600);
++  letter-spacing: 0.02em;
++  text-transform: uppercase;
++}
++
++.personal-group-list {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++}
++
++.personal-group-row {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  min-height: 32px;
++  padding: 3px 5px 3px 9px;
++  border-radius: 6px;
++  cursor: pointer;
++  outline: none;
++}
++
++.personal-group-row:hover,
++.personal-group-row:focus-visible {
++  background: var(--personal-hover);
++}
++
++.personal-group-row-active {
++  background: var(--personal-active);
++}
++
++.personal-group-dot {
++  flex: 0 0 auto;
++  width: 10px;
++  height: 10px;
++  border-radius: 50%;
++  background: var(--personal-group-color);
++}
++
++.personal-group-row-name {
++  flex: 1 1 auto;
++  min-width: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.personal-group-row-active .personal-group-row-name {
++  font-weight: var(--font-weight-semibold, 600);
++}
++
++.personal-group-row-count {
++  flex: 0 0 auto;
++  min-width: 18px;
++  padding: 1px 6px;
++  border-radius: 9px;
++  background: color-mix(in srgb, currentColor 11%, transparent);
++  color: var(--personal-text-muted);
++  font-size: 0.85em;
++  text-align: center;
++}
++
++.personal-row-icon-button {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  flex: 0 0 auto;
++  width: 26px;
++  height: 26px;
++  padding: 0;
++  border: 0;
++  border-radius: 5px;
++  background: transparent;
++  color: inherit;
++  font: inherit;
++  cursor: pointer;
++  appearance: none;
++}
++
++.personal-row-icon-button:hover {
++  background: color-mix(in srgb, currentColor 13%, transparent);
++}
++
++.personal-row-icon-button:focus-visible {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: -1px;
++}
++
++.personal-row-icon {
++  width: 14px;
++  height: 14px;
++  -moz-context-properties: fill;
++  fill: currentColor;
++  opacity: 0.85;
++}
++
++.personal-row-icon-muted {
++  opacity: 0.38;
++}
++
++.personal-row-icon.personal-row-cloud {
++  opacity: 0.75;
++}
++
++.personal-popup-menu-item {
++  display: flex;
++  align-items: center;
++  width: 100%;
++  box-sizing: border-box;
++  min-height: 30px;
++  padding: 5px 10px;
++  border: 0;
++  border-radius: 6px;
++  background: transparent;
++  color: inherit;
++  font: inherit;
++  text-align: start;
++  cursor: pointer;
++  appearance: none;
++}
++
++.personal-popup-menu-item:hover,
++.personal-popup-menu-item:focus-visible {
++  background: var(--personal-hover);
++  outline: none;
++}
++
++.personal-popup-empty {
++  padding: 8px 10px;
++  color: var(--personal-text-muted);
++}
++
++.personal-groups-dialog-backdrop {
++  position: fixed;
++  inset: 0;
++  z-index: 2147483647;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  background: rgba(0, 0, 0, 0.42);
++}
++
++.personal-groups-dialog {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  box-sizing: border-box;
++  width: min(400px, calc(100vw - 32px));
++  padding: 18px;
++  border: 1px solid var(--personal-border);
++  border-radius: 12px;
++  background: var(--personal-surface);
++  color: var(--personal-text);
++  box-shadow: var(--personal-shadow);
++  font: message-box;
++  font-size: 13px;
++}
++
++.personal-dialog-title {
++  margin: 0;
++  font-size: 1.15em;
++  font-weight: var(--font-weight-semibold, 600);
++}
++
++.personal-dialog-field-label {
++  display: block;
++  margin-bottom: -6px;
++  color: var(--personal-text-muted);
++  font-size: 0.92em;
++}
++
++.personal-dialog-input {
++  box-sizing: border-box;
++  width: 100%;
++  padding: 7px 9px;
++  border: 1px solid var(--personal-border);
++  border-radius: 6px;
++  background: var(--personal-surface-soft);
++  color: inherit;
++  font: inherit;
++}
++
++.personal-dialog-input:focus-visible {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: -1px;
++}
++
++.personal-swatches {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
++.personal-swatch {
++  width: 26px;
++  height: 26px;
++  padding: 0;
++  border: 2px solid transparent;
++  border-radius: 50%;
++  background: var(--personal-swatch-color);
++  cursor: pointer;
++  appearance: none;
++}
++
++.personal-swatch:hover {
++  transform: scale(1.08);
++}
++
++.personal-swatch[aria-pressed="true"] {
++  border-color: var(--personal-surface);
++  box-shadow: 0 0 0 2px var(--personal-text);
++}
++
++.personal-swatch:focus-visible {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: 2px;
++}
++
++.personal-dialog-footer {
++  display: flex;
++  justify-content: flex-end;
++  gap: 8px;
++  margin-top: 2px;
++}
++
++.personal-dialog-button {
++  min-width: 74px;
++  padding: 6px 14px;
++  border: 1px solid var(--personal-border);
++  border-radius: 6px;
++  background: var(--personal-surface-soft);
++  color: inherit;
++  font: inherit;
++  cursor: pointer;
++  appearance: none;
++}
++
++.personal-dialog-button:hover {
++  background: var(--personal-hover);
++}
++
++.personal-dialog-button:focus-visible {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: 1px;
++}
++
++.personal-dialog-button-primary {
++  border-color: transparent;
++  background: light-dark(#0061e0, #80c2ff);
++  color: light-dark(#ffffff, #15141a);
++  font-weight: var(--font-weight-semibold, 600);
++}
++
++.personal-dialog-button-primary:hover {
++  background: light-dark(#0250bb, #a8d7ff);
++}
++
++.personal-settings-row {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  cursor: pointer;
++}
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+new file mode 100644
+index 000000000000..becb5bfb4d25
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -0,0 +1,818 @@
++import { PersonalGroupsUI } from "chrome://browser/content/personal/personal-groups-ui.mjs";
++
++const { SessionStore } = ChromeUtils.importESModule(
++  "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs"
++);
++
++const PERSONAL_ACTIVE = "personal-active";
++const PERSONAL_INACTIVE = "personal-inactive";
++const PERSONAL_PINNED = "personal-pinned";
++const PERSONAL_PINNED_TO_PANEL = "personal-pinned-to-panel";
++const PERSONAL_KEEP_EMPTY = "personal-keep-empty";
++const PERSONAL_CLOUD = "personal-cloud";
++const PERSONAL_CLOUD_ID = "personal-cloud-id";
++const PREF_SHOW_COUNTS = "browser.personal.groups.showCounts";
++const DEFAULT_GROUP_LABEL = "Main";
++const DEFAULT_GROUP_COLOR = "blue";
++
++class PersonalTabGroupsManager {
++  constructor() {
++    this.activeGroup = null;
++    this.ui = null;
++    this.initialized = false;
++    this.switching = false;
++    this.suppressEvents = 0;
++    this.lastTabByGroup = new Map();
++    this._handlers = null;
++  }
++
++  get groups() {
++    return gBrowser.tabGroups;
++  }
++
++  getTabCount(group) {
++    return group?.isConnected ? group.tabs.length : 0;
++  }
++
++  get showCounts() {
++    return Services.prefs.getBoolPref(PREF_SHOW_COUNTS, true);
++  }
++
++  set showCounts(value) {
++    Services.prefs.setBoolPref(PREF_SHOW_COUNTS, Boolean(value));
++    this.ui?.scheduleUpdate();
++  }
++
++  isGroupActive(group) {
++    return group === this.activeGroup;
++  }
++
++  isPinnedToPanel(group) {
++    return group?.getAttribute(PERSONAL_PINNED_TO_PANEL) !== "false";
++  }
++
++  isCloudGroup(group) {
++    return Boolean(group?.hasAttribute(PERSONAL_CLOUD));
++  }
++
++  getGroupLabel(group) {
++    const label = group?.label?.trim();
++    if (label) {
++      return label;
++    }
++    return group?.defaultGroupName || DEFAULT_GROUP_LABEL;
++  }
++
++  async init() {
++    if (this.initialized) {
++      return;
++    }
++    this.initialized = true;
++    this.#normalizeGroups();
++    this.ui = new PersonalGroupsUI(this);
++    this.ui.init();
++    this.#attachListeners();
++    this.ui.scheduleUpdate();
++  }
++
++  #ensureGroupAttrs(group) {
++    group.setAttribute(PERSONAL_KEEP_EMPTY, "true");
++    if (!group.hasAttribute(PERSONAL_PINNED_TO_PANEL)) {
++      group.setAttribute(PERSONAL_PINNED_TO_PANEL, "true");
++    }
++  }
++
++  #isSpecialTab(tab) {
++    return (
++      !tab ||
++      tab === window.FirefoxViewHandler?.tab ||
++      tab.hidden ||
++      tab.closing
++    );
++  }
++
++  #isGroupableTab(tab) {
++    return Boolean(
++      tab && !this.#isSpecialTab(tab) && tab.isConnected && tab.linkedBrowser
++    );
++  }
++
++  #getOrphanTabs() {
++    return gBrowser.tabs.filter(
++      tab => !tab.group && this.#isGroupableTab(tab)
++    );
++  }
++
++  #normalizeGroups() {
++    let groups = [...gBrowser.tabGroups];
++    let active =
++      groups.find(group => group.hasAttribute(PERSONAL_ACTIVE)) ||
++      gBrowser.selectedTab?.group ||
++      groups[0] ||
++      null;
++
++    const orphanTabs = this.#getOrphanTabs();
++    const pinnedOrphans = new Set(orphanTabs.filter(tab => tab.pinned));
++
++    if (!active) {
++      active = gBrowser.addTabGroup(orphanTabs, {
++        allowEmpty: !orphanTabs.length,
++        label: DEFAULT_GROUP_LABEL,
++        color: DEFAULT_GROUP_COLOR,
++      });
++    } else if (orphanTabs.length) {
++      active.addTabs(orphanTabs);
++    }
++
++    if (!active?.isConnected) {
++      active = gBrowser.addTabGroup([], {
++        allowEmpty: true,
++        label: DEFAULT_GROUP_LABEL,
++        color: DEFAULT_GROUP_COLOR,
++      });
++    }
++
++    groups = [...gBrowser.tabGroups];
++    for (const group of groups) {
++      this.#ensureGroupAttrs(group);
++    }
++
++    for (const group of groups) {
++      for (const tab of [...group.tabs]) {
++        if (pinnedOrphans.has(tab) || tab.pinned) {
++          if (tab.pinned) {
++            gBrowser.unpinTab(tab);
++          }
++          tab.setAttribute(PERSONAL_PINNED, "true");
++        }
++      }
++      this.#sortPinnedTabs(group);
++    }
++
++    for (const group of gBrowser.tabGroups) {
++      const isActive = group === active;
++      group.toggleAttribute(PERSONAL_ACTIVE, isActive);
++      group.toggleAttribute(PERSONAL_INACTIVE, !isActive);
++      if (group.collapsed !== !isActive) {
++        group.collapsed = !isActive;
++      }
++    }
++    this.activeGroup = active;
++
++    const selected = gBrowser.selectedTab;
++    if (selected?.group === active) {
++      this.lastTabByGroup.set(active.id, selected);
++    } else if (active.tabs.length) {
++      const target = active.tabs[0];
++      gBrowser.selectedTab = target;
++      this.lastTabByGroup.set(active.id, target);
++    } else {
++      this.#createTabInGroup(active);
++    }
++  }
++
++  #attachListeners() {
++    this._handlers = {
++      TabOpen: event => this.#handleTabOpen(event.target),
++      TabSelect: event => this.#handleTabSelect(event.target),
++      TabClose: () => this.ui?.scheduleUpdate(),
++      TabGroupCreate: event => this.#handleTabGroupCreate(event.target),
++      TabGroupRemoved: event => this.#handleTabGroupRemoved(event.target),
++      TabGroupUpdate: () => this.ui?.scheduleUpdate(),
++      TabGrouped: event => this.#handleTabGrouped(event.detail),
++      TabUngrouped: event => this.#handleTabUngrouped(event.detail),
++      TabGroupCollapse: event => this.#handleTabGroupCollapse(event.target),
++      TabGroupExpand: () => this.ui?.scheduleUpdate(),
++      unload: () => this.#detachListeners(),
++    };
++    for (const [type, listener] of Object.entries(this._handlers)) {
++      window.addEventListener(
++        type,
++        listener,
++        type === "unload" ? { once: true } : false
++      );
++    }
++  }
++
++  #detachListeners() {
++    if (!this._handlers) {
++      return;
++    }
++    for (const [type, listener] of Object.entries(this._handlers)) {
++      if (type !== "unload") {
++        window.removeEventListener(type, listener);
++      }
++    }
++    this._handlers = null;
++  }
++
++  #handleTabOpen(tab) {
++    if (
++      !this.initialized ||
++      this.suppressEvents ||
++      this.#isSpecialTab(tab) ||
++      tab.group
++    ) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    queueMicrotask(() => {
++      if (
++        !this.initialized ||
++        !this.#isGroupableTab(tab) ||
++        tab.group ||
++        this.suppressEvents
++      ) {
++        return;
++      }
++      this.#adoptTab(tab);
++    });
++    this.ui?.scheduleUpdate();
++  }
++
++  #handleTabSelect(tab) {
++    if (!this.initialized || !tab || this.switching || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (!this.#isGroupableTab(tab)) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (tab.group) {
++      if (tab.group !== this.activeGroup) {
++        this.activateGroup(tab.group, { skipSelect: true });
++      }
++      this.lastTabByGroup.set(tab.group.id, tab);
++    } else {
++      queueMicrotask(() => {
++        if (
++          this.initialized &&
++          this.#isGroupableTab(tab) &&
++          !tab.group &&
++          !this.suppressEvents
++        ) {
++          this.#adoptTab(tab);
++        }
++      });
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  #handleTabGroupCreate(group) {
++    if (!this.initialized || !group) {
++      return;
++    }
++    queueMicrotask(() => {
++      if (!group.isConnected) {
++        return;
++      }
++      this.#ensureGroupAttrs(group);
++      if (!this.suppressEvents && group.tabs.length) {
++        this.activateGroup(group);
++      } else {
++        this.ui?.scheduleUpdate();
++      }
++    });
++  }
++
++  #handleTabGroupRemoved(group) {
++    if (!this.initialized || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (this.activeGroup === group) {
++      const next =
++        this.groups.find(item => item !== group && item.tabs.length) ||
++        this.groups.find(item => item !== group);
++      this.activeGroup = null;
++      this.lastTabByGroup.delete(group.id);
++      if (next) {
++        this.activateGroup(next);
++      } else {
++        this.#createDefaultGroup();
++      }
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  #handleTabGrouped(tab) {
++    if (!this.initialized || !tab || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (
++      tab === gBrowser.selectedTab &&
++      tab.group &&
++      tab.group !== this.activeGroup
++    ) {
++      this.activateGroup(tab.group, { skipSelect: true });
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  #handleTabUngrouped(tab) {
++    if (!this.initialized || !tab || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    queueMicrotask(() => {
++      if (
++        this.initialized &&
++        this.#isGroupableTab(tab) &&
++        !tab.group &&
++        !this.suppressEvents
++      ) {
++        this.#adoptTab(tab);
++      }
++    });
++    this.ui?.scheduleUpdate();
++  }
++
++  #handleTabGroupCollapse(group) {
++    if (!this.switching && group === this.activeGroup && group.collapsed) {
++      group.collapsed = false;
++    }
++  }
++
++  #adoptTab(tab) {
++    if (!tab?.isConnected || tab.group || tab.closing) {
++      return;
++    }
++    let group = this.activeGroup;
++    if (!group?.isConnected) {
++      group = this.groups[0];
++      this.activeGroup = group;
++    }
++    if (!group) {
++      return;
++    }
++    this.suppressEvents++;
++    try {
++      group.addTabs([tab]);
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot adopt tab", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    if (gBrowser.selectedTab === tab) {
++      this.lastTabByGroup.set(group.id, tab);
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  #adoptTabsInto(group, tabs) {
++    if (!group?.isConnected || !tabs?.length) {
++      return;
++    }
++    this.suppressEvents++;
++    try {
++      group.addTabs(tabs.filter(tab => tab?.isConnected && !tab.group));
++      this.#sortPinnedTabs(group);
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot move orphan tabs", error);
++    } finally {
++      this.suppressEvents--;
++    }
++  }
++
++  #sortPinnedTabs(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const tabs = group.tabs;
++    const firstUnpinned = tabs.find(tab => !tab.hasAttribute(PERSONAL_PINNED));
++    if (!firstUnpinned) {
++      return;
++    }
++    const firstIndex = tabs.indexOf(firstUnpinned);
++    const toMove = tabs.filter(
++      (tab, index) =>
++        index > firstIndex && tab.hasAttribute(PERSONAL_PINNED)
++    );
++    if (!toMove.length) {
++      return;
++    }
++    for (const tab of toMove) {
++      group.insertBefore(tab, firstUnpinned);
++    }
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++  }
++
++  #removeGroupNode(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    group.dispatchEvent(
++      new CustomEvent("TabGroupRemoved", {
++        bubbles: true,
++        detail: { adopting: false },
++      })
++    );
++    Services.obs.notifyObservers(group, "browser-tabgroup-removed-from-dom");
++    group.remove();
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++  }
++
++  #createTabInGroup(group) {
++    let tab = null;
++    this.suppressEvents++;
++    try {
++      tab = gBrowser.addTrustedTab("about:newtab", { inBackground: false });
++      if (tab && !tab.group) {
++        group.addTabs([tab]);
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot create tab", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    if (tab) {
++      if (tab.group === group) {
++        this.lastTabByGroup.set(group.id, tab);
++      }
++      if (gBrowser.selectedTab !== tab) {
++        gBrowser.selectedTab = tab;
++      }
++    }
++    this.ui?.scheduleUpdate();
++    return tab;
++  }
++
++  #createDefaultGroup(initialTabs = []) {
++    const group = this.#addGroup(
++      initialTabs,
++      DEFAULT_GROUP_LABEL,
++      DEFAULT_GROUP_COLOR
++    );
++    if (group) {
++      this.activateGroup(group);
++    }
++    return group;
++  }
++
++  #addGroup(tabs = [], label = DEFAULT_GROUP_LABEL, color = DEFAULT_GROUP_COLOR) {
++    const group = gBrowser.addTabGroup(tabs, {
++      allowEmpty: !tabs.length,
++      label,
++      color,
++    });
++    if (group) {
++      this.#ensureGroupAttrs(group);
++      group.setAttribute(PERSONAL_PINNED_TO_PANEL, "true");
++      if (tabs.some(tab => tab.hasAttribute(PERSONAL_PINNED))) {
++        this.#sortPinnedTabs(group);
++      }
++    }
++    return group;
++  }
++
++  activateGroup(group, { skipSelect = false } = {}) {
++    if (!group?.isConnected || this.switching) {
++      return;
++    }
++    if (this.activeGroup === group && !group.collapsed) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    this.switching = true;
++    try {
++      const selected = gBrowser.selectedTab;
++      if (this.activeGroup && selected?.group === this.activeGroup) {
++        this.lastTabByGroup.set(this.activeGroup.id, selected);
++      }
++      for (const item of gBrowser.tabGroups) {
++        const active = item === group;
++        this.#ensureGroupAttrs(item);
++        item.toggleAttribute(PERSONAL_ACTIVE, active);
++        item.toggleAttribute(PERSONAL_INACTIVE, !active);
++        if (item.collapsed !== !active) {
++          item.collapsed = !active;
++        }
++      }
++      this.activeGroup = group;
++      if (!skipSelect) {
++        let target = this.lastTabByGroup.get(group.id);
++        if (
++          !target?.isConnected ||
++          target.group !== group ||
++          this.#isSpecialTab(target)
++        ) {
++          target = group.tabs[0] || null;
++        }
++        if (target) {
++          if (gBrowser.selectedTab !== target) {
++            gBrowser.selectedTab = target;
++          }
++          this.lastTabByGroup.set(group.id, target);
++        } else {
++          this.#createTabInGroup(group);
++        }
++      }
++    } finally {
++      this.switching = false;
++      this.ui?.scheduleUpdate();
++    }
++  }
++
++  switchToGroup(group) {
++    this.activateGroup(group);
++  }
++
++  createNewGroup(label) {
++    const color =
++      gBrowser.tabGroupMenu?.nextUnusedColor || DEFAULT_GROUP_COLOR;
++    const group = this.#addGroup(
++      [],
++      label?.trim() || "New group",
++      color
++    );
++    if (group) {
++      this.activateGroup(group);
++      this.ui?.scheduleUpdate();
++    }
++    return group;
++  }
++
++  renameGroup(group, label, color) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const newLabel = label.trim() || group.defaultGroupName;
++    if (group.label !== newLabel) {
++      group.label = newLabel;
++    }
++    if (color && group.color !== color) {
++      group.color = color;
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  togglePinnedToPanel(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    group.setAttribute(
++      PERSONAL_PINNED_TO_PANEL,
++      this.isPinnedToPanel(group) ? "false" : "true"
++    );
++    this.ui?.scheduleUpdate();
++  }
++
++  removeFromCloud(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    group.removeAttribute(PERSONAL_CLOUD);
++    group.removeAttribute(PERSONAL_CLOUD_ID);
++    this.ui?.scheduleUpdate();
++  }
++
++  setTabsPinned(tabs, pinned) {
++    const groupTabs = (tabs || []).filter(
++      tab => tab?.group && tab.isConnected
++    );
++    if (!groupTabs.length) {
++      return false;
++    }
++    for (const tab of groupTabs) {
++      tab.toggleAttribute(PERSONAL_PINNED, Boolean(pinned));
++    }
++    for (const group of new Set(groupTabs.map(tab => tab.group))) {
++      this.#sortPinnedTabs(group);
++    }
++    this.ui?.scheduleUpdate();
++    return true;
++  }
++
++  addTabsToGroup(tabs, target) {
++    if (!target?.isConnected) {
++      return false;
++    }
++    const moving = [...new Set(tabs || [])].filter(
++      tab =>
++        tab?.isConnected && tab.group !== target && this.#isGroupableTab(tab)
++    );
++    if (!moving.length) {
++      return false;
++    }
++    const selectedMoved = moving.includes(gBrowser.selectedTab);
++    this.suppressEvents++;
++    this.switching = true;
++    try {
++      target.addTabs(moving);
++      this.#sortPinnedTabs(target);
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot move tabs to group", error);
++      return false;
++    } finally {
++      this.suppressEvents--;
++      this.switching = false;
++    }
++    if (selectedMoved) {
++      this.activateGroup(target, { skipSelect: true });
++      this.lastTabByGroup.set(target.id, gBrowser.selectedTab);
++    } else {
++      this.ui?.scheduleUpdate();
++    }
++    return true;
++  }
++
++  moveGroupTabsTo(group, target) {
++    if (
++      !group?.isConnected ||
++      !target?.isConnected ||
++      group === target ||
++      !this.isGroupAllowedTarget(target)
++    ) {
++      return;
++    }
++    const tabs = [...group.tabs];
++    const wasActive = group === this.activeGroup;
++    this.suppressEvents++;
++    this.switching = true;
++    try {
++      if (tabs.length) {
++        target.addTabs(tabs);
++        this.#sortPinnedTabs(target);
++      }
++      if (group.isConnected) {
++        this.#removeGroupNode(group);
++      }
++      if (this.activeGroup === group) {
++        this.activeGroup = null;
++        this.lastTabByGroup.delete(group.id);
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot move tabs", error);
++    } finally {
++      this.suppressEvents--;
++      this.switching = false;
++    }
++    if (wasActive) {
++      this.activateGroup(target);
++    } else {
++      this.ui?.scheduleUpdate();
++    }
++  }
++
++  isGroupAllowedTarget(group) {
++    return Boolean(group?.isConnected);
++  }
++
++  #findNeighborNonEmptyGroup(group) {
++    const order = [...this.groups];
++    const index = order.indexOf(group);
++    if (index === -1) {
++      return null;
++    }
++    for (let distance = 1; distance < order.length; distance++) {
++      const previous = order[index - distance];
++      const next = order[index + distance];
++      if (previous?.tabs.length) {
++        return previous;
++      }
++      if (next?.tabs.length) {
++        return next;
++      }
++    }
++    return null;
++  }
++
++  closeGroupTabs(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const tabs = [...group.tabs];
++    if (!tabs.length) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    const wasActive = group === this.activeGroup;
++    this.suppressEvents++;
++    try {
++      gBrowser.removeTabs(tabs, {
++        closeWindowWithLastTab: false,
++        animate: false,
++      });
++    } finally {
++      this.suppressEvents--;
++    }
++    if (!group.isConnected) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (wasActive && group === this.activeGroup && !group.tabs.length) {
++      const other = this.#findNeighborNonEmptyGroup(group);
++      if (other) {
++        this.activateGroup(other);
++      } else {
++        const orphans = this.#getOrphanTabs();
++        if (orphans.length) {
++          this.#adoptTabsInto(group, orphans);
++          const target = orphans.find(tab => tab.isConnected) || group.tabs[0];
++          if (target) {
++            if (gBrowser.selectedTab !== target) {
++              gBrowser.selectedTab = target;
++            }
++            this.lastTabByGroup.set(group.id, target);
++          }
++        } else {
++          this.#createTabInGroup(group);
++        }
++      }
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  async deleteGroup(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    let canceled = false;
++    this.suppressEvents++;
++    this.switching = true;
++    try {
++      if (group.tabs.length) {
++        await gBrowser.removeTabGroup(group, {
++          closeWindowWithLastTab: false,
++          animate: false,
++        });
++      }
++      if (group.isConnected && group.tabs.length) {
++        // A beforeunload handler prevented closing the group.
++        canceled = true;
++      } else {
++        if (group.isConnected) {
++          this.#removeGroupNode(group);
++        }
++        if (this.activeGroup === group) {
++          this.activeGroup = null;
++          this.lastTabByGroup.delete(group.id);
++        }
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot delete group", error);
++    } finally {
++      this.suppressEvents--;
++      this.switching = false;
++    }
++    if (canceled) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++
++    const orphans = this.#getOrphanTabs();
++    if (!this.activeGroup?.isConnected) {
++      const next =
++        this.groups.find(item => item.tabs.length) || this.groups[0] || null;
++      if (next) {
++        if (orphans.length) {
++          this.#adoptTabsInto(next, orphans);
++        }
++        this.activateGroup(next);
++      } else {
++        this.#createDefaultGroup(orphans);
++      }
++    } else if (orphans.length) {
++      this.#adoptTabsInto(this.activeGroup, orphans);
++      const selected = gBrowser.selectedTab;
++      if (selected?.group !== this.activeGroup) {
++        const target = this.activeGroup.tabs[0];
++        if (target) {
++          gBrowser.selectedTab = target;
++        }
++      }
++    }
++    this.ui?.scheduleUpdate();
++  }
++}
++
++async function initPersonalTabGroups() {
++  if (window.PersonalTabGroups || window.closed) {
++    return;
++  }
++  if (!window.gBrowser || !window.gBrowser.tabGroups) {
++    return;
++  }
++  let manager = new PersonalTabGroupsManager();
++  window.PersonalTabGroups = manager;
++  await manager.init();
++}
++
++function schedulePersonalTabGroupsInit() {
++  Promise.resolve(window.delayedStartupPromise)
++    .then(() => SessionStore.promiseAllWindowsRestored)
++    .then(() => initPersonalTabGroups())
++    .catch(error => {
++      console.error("PersonalTabGroups: init failed", error);
++    });
++}
++
++if (document.readyState === "complete") {
++  schedulePersonalTabGroupsInit();
++} else {
++  window.addEventListener("load", schedulePersonalTabGroupsInit, {
++    once: true,
++  });
++}
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+new file mode 100644
+index 000000000000..75f194cf4ad8
+--- /dev/null
++++ b/browser/components/personal/jar.mn
+@@ -0,0 +1,8 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++browser.jar:
++  content/browser/personal/personal-tab-groups.mjs    (content/personal-tab-groups.mjs)
++  content/browser/personal/personal-groups-ui.mjs     (content/personal-groups-ui.mjs)
++  content/browser/personal/personal-groups.css        (content/personal-groups.css)
+diff --git a/browser/components/personal/moz.build b/browser/components/personal/moz.build
+new file mode 100644
+index 000000000000..293379723c6c
+--- /dev/null
++++ b/browser/components/personal/moz.build
+@@ -0,0 +1,8 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++with Files("**"):
++    BUG_COMPONENT = ("Firefox", "Tabbed Browser: Tab Groups")
++
++JAR_MANIFESTS += ["jar.mn"]
+diff --git a/browser/locales/en-US/browser/tabbrowser.ftl b/browser/locales/en-US/browser/tabbrowser.ftl
+index aa348870d774..71db055d4411 100644
+--- a/browser/locales/en-US/browser/tabbrowser.ftl
++++ b/browser/locales/en-US/browser/tabbrowser.ftl
+@@ -537,3 +537,28 @@ split-view-menuitem-close-both-tabs =
+     .label = Close Both Tabs
+ 
+ ##
++
++## Personal browser: Yandex-style tab groups
++
++personal-groups-list-header = Tab groups
++personal-groups-new-group = + New tab group
++personal-groups-new-name = New group
++personal-groups-move-title = Move tabs to…
++personal-groups-move-empty = No other groups
++personal-groups-move-cancel = Cancel
++personal-groups-menu-rename = Rename
++personal-groups-menu-move = Move tabs to…
++personal-groups-menu-cloud-remove = Remove from cloud
++personal-groups-menu-unpin-panel = Unpin from panel
++personal-groups-menu-pin-panel = Pin to panel
++personal-groups-menu-close-tabs = Close group tabs
++personal-groups-menu-delete = Delete group
++personal-groups-menu-settings = Settings
++personal-groups-dialog-rename-title = Rename group
++personal-groups-dialog-name = Name
++personal-groups-dialog-color = Color
++personal-groups-dialog-cancel = Cancel
++personal-groups-dialog-save = Save
++personal-groups-dialog-settings-title = Group settings
++personal-groups-settings-show-counts = Show tab counts on group chips
++personal-groups-dialog-close = Close

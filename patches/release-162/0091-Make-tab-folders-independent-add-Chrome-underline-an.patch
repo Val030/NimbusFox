@@ -1,0 +1,2435 @@
+From a0991672fb6a73c2ab95d52c849106f5d6f1641d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 23 Dec 2026 17:29:18 +0300
+Subject: [PATCH 091/158] Make tab folders independent, add Chrome underline
+ and empty folders
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 746 ++++++++----------
+ .../personal/content/personal-groups.css      | 225 +++---
+ .../personal/content/personal-sync-engine.mjs |  14 +-
+ .../personal/content/personal-sync-groups.mjs |  21 +-
+ .../personal/content/personal-tab-groups.mjs  | 631 +++++++++------
+ .../personal/content/personal-tab-stacks.mjs  |  16 +-
+ .../personal/content/personal-tabs.css        |  13 -
+ browser/locales/en-US/browser/personal.ftl    |  11 +-
+ 8 files changed, 849 insertions(+), 828 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 6f227468b19c..5fe1c5f8cbaa 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -39,7 +39,6 @@ const DOUBLE_CLICK_MS = 350;
+ const RESIZER_DRAG_THRESHOLD = 4;
+ const PINNED_DRAG_THRESHOLD = 4;
+ const CHIP_DRAG_THRESHOLD = 5;
+-const STACK_DRAG_THRESHOLD = 6;
+ const TAB_SEPARATOR_MIN_WIDTH = 110;
+ const RESTORE_GROUP_CONFIRM_THRESHOLD = 5;
+ 
+@@ -118,12 +117,9 @@ export class PersonalGroupsUI {
+     this.dialogBackdrop = null;
+     this._stackHeaders = new Map();
+     this._stackMemberTabs = new Set();
+-    this._stackPress = null;
+-    this._stackDropIndicator = null;
+-    this._lastStackClick = null;
+-    this._suppressStackClick = null;
+-    this.stackToast = null;
+-    this._stackToastTimer = 0;
++    this._dragCollapsedStacks = new Set();
++    this._tabDragHandlers = null;
++    this._dialogCancel = null;
+     this.railResizer = null;
+     this._railPress = null;
+     this._pinnedPress = null;
+@@ -161,6 +157,8 @@ export class PersonalGroupsUI {
+     this.#createPopups();
+     this.#attachGlobalListeners();
+     this.#attachStackTabMenu();
++    this.#attachStripContextMenu();
++    this.#attachTabDragCollapse();
+     this.#attachResizeObserver();
+     this.render();
+     this.applyRailWidth();
+@@ -487,24 +485,20 @@ export class PersonalGroupsUI {
+         this.#onResizerPointerMove(event);
+         this.#onPinnedPointerMove(event);
+         this.#onChipPointerMove(event);
+-        this.#onStackPointerMove(event);
+       },
+       pointerup: event => {
+         this.#onResizerPointerUp(event);
+         this.#onPinnedPointerUp(event);
+         this.#onChipPointerUp(event);
+-        this.#onStackPointerUp(event);
+       },
+       pointercancel: event => {
+         this.#onResizerPointerCancel(event);
+         this.#onPinnedPointerCancel(event);
+         this.#onChipPointerCancel(event);
+-        this.#onStackPointerCancel(event);
+       },
+       resize: () => {
+         this.#cancelPinnedDrag();
+         this.#cancelChipDrag();
+-        this.#cancelStackDrag();
+         if (!this.#isVerticalMode()) {
+           this.#updateRailMaxWidth();
+           if (!this._railPress) {
+@@ -517,7 +511,6 @@ export class PersonalGroupsUI {
+       uidensitychanged: () => {
+         this.#cancelPinnedDrag();
+         this.#cancelChipDrag();
+-        this.#cancelStackDrag();
+         if (!this.#isVerticalMode()) {
+           this.#updateRailMaxWidth();
+           if (!this._railPress) {
+@@ -535,7 +528,6 @@ export class PersonalGroupsUI {
+           this.#cancelRailDrag();
+           this.#cancelPinnedDrag();
+           this.#cancelChipDrag();
+-          this.#cancelStackDrag();
+           this.closePopups();
+         }
+       },
+@@ -568,23 +560,12 @@ export class PersonalGroupsUI {
+   }
+ 
+   #onGlobalKeyDown(event) {
+-    if (event.key === "Escape" && this._stackPress?.dragging) {
+-      event.preventDefault();
+-      event.stopPropagation();
+-      this.#cancelStackDrag();
+-      return;
+-    }
+     if (event.key === "Escape" && this._chipPress?.dragging) {
+       event.preventDefault();
+       event.stopPropagation();
+       this.#cancelChipDrag();
+       return;
+     }
+-    if (event.key === "Escape" && this.stackToast) {
+-      event.preventDefault();
+-      this.hideStackToast();
+-      return;
+-    }
+     if (event.key === "Escape" && this._pinnedPress?.dragging) {
+       event.preventDefault();
+       event.stopPropagation();
+@@ -2552,11 +2533,20 @@ export class PersonalGroupsUI {
+     this._menuAsSubmenu = false;
+   }
+ 
+-  closeDialogs() {
++  closeDialogs({ cancelled = true } = {}) {
++    const onCancel = this._dialogCancel;
++    this._dialogCancel = null;
+     if (this.dialogBackdrop?.isConnected) {
+       this.dialogBackdrop.remove();
+     }
+     this.dialogBackdrop = null;
++    if (cancelled && typeof onCancel === "function") {
++      try {
++        onCancel();
++      } catch (error) {
++        console.error("Personal groups: dialog cancel failed", error);
++      }
++    }
+   }
+ 
+   openContainerSettings() {
+@@ -2647,25 +2637,6 @@ export class PersonalGroupsUI {
+   #onStackHeaderClick(event, header) {
+     event.preventDefault();
+     event.stopPropagation();
+-    const stackId = header.dataset.stackId;
+-    const now = performance.now();
+-    if (
+-      this._suppressStackClick?.stackId === stackId &&
+-      now - this._suppressStackClick.at < 500
+-    ) {
+-      this._suppressStackClick = null;
+-      return;
+-    }
+-    if (event.detail > 1) {
+-      return;
+-    }
+-    if (
+-      this._lastStackClick?.stackId === stackId &&
+-      now - this._lastStackClick.at < 350
+-    ) {
+-      return;
+-    }
+-    this._lastStackClick = { stackId, at: now };
+     const group = this.#stackGroupForHeader(header);
+     const stack = this.#stackForHeader(header);
+     if (!group || !stack) {
+@@ -2686,9 +2657,14 @@ export class PersonalGroupsUI {
+       class: "personal-stack-header-icon",
+       "aria-hidden": "true",
+     });
++    const dot = h("span", {
++      class: "personal-stack-header-dot",
++      "aria-hidden": "true",
++    });
+     const name = h("span", { class: "personal-stack-header-name" });
+-    header.append(icon, name);
++    header.append(icon, dot, name);
+     header._personalIcon = icon;
++    header._personalDot = dot;
+     header._personalName = name;
+     header.addEventListener("click", event =>
+       this.#onStackHeaderClick(event, header)
+@@ -2723,93 +2699,38 @@ export class PersonalGroupsUI {
+         this.openStackMenu(group, stack, header);
+       }
+     });
+-    header.addEventListener("pointerdown", event =>
+-      this.#onStackPointerDown(event, header)
+-    );
+-    header.addEventListener("dragover", event => {
+-      const group = this.#stackGroupForHeader(header);
+-      const stack = this.#stackForHeader(header);
+-      const tab = this.#getDraggedTab(event);
+-      if (
+-        !tab ||
+-        !group ||
+-        !stack ||
+-        tab.group !== group ||
+-        !isStackableTab(tab) ||
+-        getTabStackId(tab) === stack.id
+-      ) {
+-        return;
+-      }
+-      event.preventDefault();
+-      event.stopPropagation();
+-      try {
+-        event.dataTransfer.dropEffect = "move";
+-      } catch (error) {
+-        // Synthetic events may not allow changing dropEffect.
+-      }
+-      header.classList.add("personal-stack-header-dragover");
+-    });
+-    header.addEventListener("dragleave", () => {
+-      header.classList.remove("personal-stack-header-dragover");
+-    });
+-    header.addEventListener("drop", event => {
+-      header.classList.remove("personal-stack-header-dragover");
+-      const group = this.#stackGroupForHeader(header);
+-      const stack = this.#stackForHeader(header);
+-      const tab = this.#getDraggedTab(event);
+-      if (
+-        !tab ||
+-        !group ||
+-        !stack ||
+-        tab.group !== group ||
+-        !isStackableTab(tab)
+-      ) {
+-        return;
+-      }
+-      event.preventDefault();
+-      event.stopPropagation();
+-      const moved = tab.multiselected ? [...gBrowser.selectedTabs] : [tab];
+-      this.manager.addTabsToStack?.(moved, group, stack.id);
+-    });
+     return header;
+   }
+ 
+-  #ensureStackDropIndicator() {
+-    if (
+-      !this._stackDropIndicator ||
+-      !this._stackDropIndicator.isConnected
+-    ) {
+-      this._stackDropIndicator = h("div", {
+-        class: "personal-stack-drop-indicator",
+-        hidden: true,
+-        "aria-hidden": "true",
+-      });
+-      this.#mountLayer(this._stackDropIndicator);
++  #topLevelGroupChild(group, element) {
++    if (!element?.isConnected || element.group !== group) {
++      return null;
+     }
+-    return this._stackDropIndicator;
++    let node = element;
++    while (node?.parentNode && node.parentNode !== group) {
++      node = node.parentNode;
++    }
++    return node?.parentNode === group ? node : null;
+   }
+ 
+   #renderStackHeaders() {
+     const hiddenTabs = new Set();
+     const memberTabs = new Set();
+     const expectedHeaders = new Set();
++    const tempCollapsed = this._dragCollapsedStacks;
+     for (const group of gBrowser.tabGroups || []) {
+       if (!group?.isConnected) {
+         continue;
+       }
+       const stacks = this.manager.getStacks?.(group) || [];
++      const nonPinned = [...group.tabs].filter(
++        tab => !tab.pinned && !tab.hasAttribute("personal-pinned")
++      );
++      const emptyByReference = new Map();
+       for (const stack of stacks) {
+         const tabs = (
+           this.manager.getStackTabs?.(group, stack.id) || []
+         ).filter(tab => isStackableTab(tab));
+-        if (!tabs.length) {
+-          continue;
+-        }
+-        const firstTab = tabs[0];
+-        const parent = firstTab.parentNode;
+-        if (!parent) {
+-          continue;
+-        }
+         const key = `${group.id}:${stack.id}`;
+         expectedHeaders.add(key);
+         let header = this._stackHeaders.get(key);
+@@ -2817,29 +2738,68 @@ export class PersonalGroupsUI {
+           header = this.#createStackHeader();
+           this._stackHeaders.set(key, header);
+         }
+-        const collapsed = Boolean(stack.collapsed);
++        const collapsed =
++          Boolean(stack.collapsed) || Boolean(tempCollapsed?.has(key));
+         const label =
+           stack.label || this.manager.defaultStackLabel || "Folder";
+         const color = stack.color || "blue";
+-        header.className = `personal-stack-header ${
+-          collapsed
+-            ? "personal-stack-header-collapsed"
+-            : "personal-stack-header-expanded"
+-        }`;
++        const hasTabs = tabs.length > 0;
++        const unnamed = !stack.label;
++        header.className =
++          `personal-stack-header ${
++            collapsed
++              ? "personal-stack-header-collapsed"
++              : "personal-stack-header-expanded"
++          }${hasTabs ? "" : " personal-stack-header-empty"}${
++            unnamed ? " personal-stack-header-unnamed" : ""
++          }`;
+         header.dataset.groupId = group.id;
+         header.dataset.stackId = stack.id;
+         header.dataset.color = color;
++        header.dataset.empty = String(!hasTabs);
++        header.dataset.emptyLabel = String(unnamed);
+         if (stack.icon) {
+           header.dataset.icon = stack.icon;
+         } else {
+           delete header.dataset.icon;
+         }
+-        header.setAttribute("aria-expanded", String(!collapsed));
++        if (hasTabs) {
++          header.setAttribute("aria-expanded", String(!collapsed));
++        } else {
++          header.removeAttribute("aria-expanded");
++        }
+         header.setAttribute("title", label);
+         header.setAttribute("aria-label", label);
+         this.#styleStackElement(header, color);
+         header._personalIcon.hidden = !stack.icon;
+-        header._personalName.textContent = label;
++        header._personalName.hidden = unnamed;
++        header._personalName.textContent = stack.label;
++        header._personalDot.hidden = !unnamed || Boolean(stack.icon);
++        if (!hasTabs) {
++          const rawSlot = Number.isFinite(stack.slot)
++            ? Math.max(0, Math.floor(stack.slot))
++            : nonPinned.length;
++          const reference = nonPinned[Math.min(rawSlot, nonPinned.length)];
++          let target = reference
++            ? this.#topLevelGroupChild(group, reference) || reference
++            : null;
++          const referenceStackId = reference
++            ? getTabStackId(reference)
++            : "";
++          if (referenceStackId) {
++            const referenceHeader = this._stackHeaders.get(
++              `${group.id}:${referenceStackId}`
++            );
++            if (referenceHeader?.parentNode === group) {
++              target = referenceHeader;
++            }
++          }
++          if (!emptyByReference.has(target)) {
++            emptyByReference.set(target, []);
++          }
++          emptyByReference.get(target).push(header);
++          continue;
++        }
+         if (collapsed) {
+           for (const tab of tabs) {
+             hiddenTabs.add(tab);
+@@ -2859,9 +2819,11 @@ export class PersonalGroupsUI {
+           this.#styleStackElement(tab, color);
+           memberTabs.add(tab);
+         }
++        const firstTab = tabs[0];
++        const parent = firstTab.parentNode;
+         if (
+-          header.parentNode !== parent ||
+-          header.nextSibling !== firstTab
++          parent &&
++          (header.parentNode !== parent || header.nextSibling !== firstTab)
+         ) {
+           try {
+             parent.insertBefore(header, firstTab);
+@@ -2870,6 +2832,29 @@ export class PersonalGroupsUI {
+           }
+         }
+       }
++      if (!emptyByReference.size) {
++        continue;
++      }
++      const lastNonPinned = nonPinned[nonPinned.length - 1] || null;
++      const endReference =
++        lastNonPinned?.parentNode === group ? lastNonPinned.nextSibling : null;
++      for (const [target, headers] of emptyByReference) {
++        if (target && (!target.isConnected || target.parentNode !== group)) {
++          continue;
++        }
++        let reference = target || endReference;
++        for (let index = headers.length - 1; index >= 0; index--) {
++          const header = headers[index];
++          if (header.parentNode !== group || header.nextSibling !== reference) {
++            try {
++              group.insertBefore(header, reference);
++            } catch (error) {
++              // Leave the folder header where the DOM allows it.
++            }
++          }
++          reference = header;
++        }
++      }
+     }
+     for (const [key, header] of [...this._stackHeaders]) {
+       if (!expectedHeaders.has(key) || !header.isConnected) {
+@@ -2901,298 +2886,137 @@ export class PersonalGroupsUI {
+     }
+   }
+ 
+-  #onStackPointerDown(event, header) {
+-    if (event.button !== 0 || event.isPrimary === false) {
+-      return;
+-    }
+-    const group = this.#stackGroupForHeader(header);
+-    const stack = this.#stackForHeader(header);
+-    if (!group || !stack) {
+-      return;
+-    }
+-    if (this._stackPress) {
+-      this.#cancelStackDrag();
+-    }
+-    this._suppressStackClick = null;
+-    this._stackPress = {
+-      pointerId: event.pointerId,
+-      header,
+-      group,
+-      stackId: stack.id,
+-      vertical: this.#isVerticalMode(),
+-      startX: event.clientX,
+-      startY: event.clientY,
+-      dragging: false,
+-      reference: null,
+-      canDrop: false,
+-    };
+-    try {
+-      header.setPointerCapture?.(event.pointerId);
+-    } catch (error) {
+-      // Pointer capture may be unavailable for synthetic events.
+-    }
++  endTabDragCollapse() {
++    this.#endTabDragCollapse();
+   }
+ 
+-  #onStackPointerMove(event) {
+-    const press = this._stackPress;
+-    if (!press || event.pointerId !== press.pointerId) {
+-      return;
+-    }
+-    if (!press.header?.isConnected || !press.group?.isConnected) {
+-      this.#cancelStackDrag();
++  #attachTabDragCollapse() {
++    const tabs = gBrowser.tabContainer;
++    if (!tabs || this._tabDragHandlers) {
+       return;
+     }
+-    if (!press.dragging) {
+-      const dx = event.clientX - press.startX;
+-      const dy = event.clientY - press.startY;
+-      if (Math.hypot(dx, dy) < STACK_DRAG_THRESHOLD) {
+-        return;
+-      }
+-      press.dragging = true;
+-      press.header.classList.add("personal-stack-header-dragging");
+-      press.group.setAttribute("personal-stack-dragging", "true");
+-      for (const tab of
+-        this.manager.getStackTabs?.(press.group, press.stackId) || []) {
+-        tab.classList.add("personal-stack-tab-dragging");
+-      }
+-      try {
+-        press.header.setPointerCapture(press.pointerId);
+-      } catch (error) {
+-        // Pointer capture may be unavailable for synthetic events.
+-      }
+-      this.closePopups();
+-    }
+-    press.pointerX = event.clientX;
+-    press.pointerY = event.clientY;
+-    this.#updateStackDropTarget(press, event.clientX, event.clientY);
+-    event.preventDefault();
++    this._tabDragHandlers = {
++      dragstart: event => this.#onTabDragStart(event),
++      dragend: () => this.#endTabDragCollapse(),
++      drop: () => this.#endTabDragCollapse(),
++    };
++    tabs.addEventListener("dragstart", this._tabDragHandlers.dragstart);
++    tabs.addEventListener("dragend", this._tabDragHandlers.dragend);
++    tabs.addEventListener("drop", this._tabDragHandlers.drop);
+   }
+ 
+-  #updateStackDropTarget(press, clientX, clientY) {
+-    const group = press.group;
+-    const indicator = this.#ensureStackDropIndicator();
+-    if (!group?.isConnected) {
+-      indicator.hidden = true;
+-      press.canDrop = false;
+-      return;
+-    }
+-    const members = new Set(
+-      this.manager.getStackTabs?.(group, press.stackId) || []
+-    );
+-    const candidates = [...group.children].filter(element => {
+-      if (element.classList?.contains("personal-stack-header")) {
+-        return false;
+-      }
+-      if (element.matches?.(".tabbrowser-tab")) {
+-        if (members.has(element)) {
+-          return false;
++  #onTabDragStart(event) {
++    const target = event.target;
++    const tab = target?.closest?.(".tabbrowser-tab") || null;
++    if (!tab || tab.pinned || tab.hasAttribute("personal-pinned")) {
++      return;
++    }
++    const sourceGroup = tab.group;
++    const sourceStackId = getTabStackId(tab);
++    const groupsToCollapse = sourceGroup?.isConnected
++      ? [sourceGroup]
++      : [this.manager.activeGroup].filter(group => group?.isConnected);
++    const collapsed = new Set();
++    for (const group of groupsToCollapse) {
++      for (const stack of this.manager.getStacks?.(group) || []) {
++        if (stack.collapsed) {
++          continue;
+         }
+-        if (
+-          element.pinned ||
+-          element.hasAttribute("personal-pinned") ||
+-          element.hasAttribute(ATTR_STACK_HIDDEN)
+-        ) {
+-          return false;
++        if (group === sourceGroup && stack.id === sourceStackId) {
++          continue;
+         }
+-        const rect = element.getBoundingClientRect();
+-        return rect.width > 0.5 && rect.height > 0.5;
+-      }
+-      if (element.localName === "tab-split-view-wrapper") {
+-        const rect = element.getBoundingClientRect();
+-        return rect.width > 0.5 && rect.height > 0.5;
+-      }
+-      return false;
+-    });
+-    let reference = null;
+-    for (const candidate of candidates) {
+-      const rect = candidate.getBoundingClientRect();
+-      const center = press.vertical
+-        ? rect.top + rect.height / 2
+-        : rect.left + rect.width / 2;
+-      if ((press.vertical ? clientY : clientX) < center) {
+-        reference = candidate;
+-        break;
++        if (!(this.manager.getStackTabs?.(group, stack.id) || []).length) {
++          continue;
++        }
++        collapsed.add(`${group.id}:${stack.id}`);
+       }
+     }
+-    const visible = [...group.children].filter(element => {
+-      if (element.classList?.contains("personal-stack-header")) {
+-        return false;
+-      }
+-      if (
+-        !(
+-          element.matches?.(".tabbrowser-tab") ||
+-          element.localName === "tab-split-view-wrapper"
+-        )
+-      ) {
+-        return false;
+-      }
+-      if (element.hasAttribute?.("personal-stack-hidden")) {
+-        return false;
+-      }
+-      const rect = element.getBoundingClientRect();
+-      return rect.width > 0.5 && rect.height > 0.5;
+-    });
+-    let anchor = reference;
+-    let after = false;
+-    if (!anchor) {
+-      anchor = visible.at(-1) || null;
+-      after = true;
+-    }
+-    if (!anchor) {
+-      indicator.hidden = true;
+-      press.canDrop = false;
++    if (!this._dragCollapsedStacks.size && !collapsed.size) {
+       return;
+     }
+-    const rect = anchor.getBoundingClientRect();
+-    if (press.vertical) {
+-      indicator.style.left = `${Math.round(rect.left + 2)}px`;
+-      indicator.style.top = `${Math.round(
+-        (after ? rect.bottom : rect.top) - 1
+-      )}px`;
+-      indicator.style.width = `${Math.max(4, Math.round(rect.width - 4))}px`;
+-      indicator.style.height = "2px";
+-    } else {
+-      indicator.style.left = `${Math.round(
+-        (after ? rect.right : rect.left) - 1
+-      )}px`;
+-      indicator.style.top = `${Math.round(rect.top + 2)}px`;
+-      indicator.style.width = "2px";
+-      indicator.style.height = `${Math.max(4, Math.round(rect.height - 4))}px`;
+-    }
+-    indicator.hidden = false;
+-    press.reference = reference;
+-    press.canDrop = true;
++    this._dragCollapsedStacks = collapsed;
++    this.scheduleUpdate();
+   }
+ 
+-  #onStackPointerUp(event) {
+-    const press = this._stackPress;
+-    if (!press || event.pointerId !== press.pointerId) {
+-      return;
+-    }
+-    this._stackPress = null;
+-    const wasDragging = press.dragging;
+-    const canDrop = press.canDrop;
+-    const reference = press.reference;
+-    this.#clearStackDragVisuals(press);
+-    if (!wasDragging) {
++  #endTabDragCollapse() {
++    if (!this._dragCollapsedStacks?.size) {
+       return;
+     }
+-    event.preventDefault();
+-    event.stopPropagation();
+-    this._suppressStackClick = {
+-      stackId: press.stackId,
+-      at: performance.now(),
+-    };
+-    window.setTimeout(() => {
+-      if (
+-        this._suppressStackClick?.stackId === press.stackId &&
+-        performance.now() - this._suppressStackClick.at >= 450
+-      ) {
+-        this._suppressStackClick = null;
+-      }
+-    }, 500);
+-    if (canDrop && press.group?.isConnected) {
+-      this.manager.moveStackBefore(press.group, press.stackId, reference);
+-    }
++    this._dragCollapsedStacks.clear();
++    this.scheduleUpdate();
+   }
+ 
+-  #onStackPointerCancel(event) {
+-    const press = this._stackPress;
+-    if (!press || event.pointerId !== press.pointerId) {
+-      return;
++  #attachStripContextMenu() {
++    const toolbar = document.getElementById("TabsToolbar");
++    const tabs = document.getElementById("tabbrowser-tabs");
++    const targets = new Set([toolbar, tabs].filter(Boolean));
++    for (const target of targets) {
++      target.addEventListener("contextmenu", event =>
++        this.#onStripContextMenu(event)
++      );
+     }
+-    this.#cancelStackDrag();
+   }
+ 
+-  #cancelStackDrag() {
+-    const press = this._stackPress;
+-    if (!press) {
++  #onStripContextMenu(event) {
++    if (event.defaultPrevented) {
+       return;
+     }
+-    this._stackPress = null;
+-    const wasDragging = press.dragging;
+-    this.#clearStackDragVisuals(press);
+-    if (wasDragging) {
+-      this._suppressStackClick = {
+-        stackId: press.stackId,
+-        at: performance.now(),
+-      };
+-    }
+-  }
+-
+-  #clearStackDragVisuals(press) {
+-    press.header?.classList.remove("personal-stack-header-dragging");
+-    press.group?.removeAttribute("personal-stack-dragging");
+-    for (const tab of
+-      press.group?.querySelectorAll?.(".personal-stack-tab-dragging") || []) {
+-      tab.classList.remove("personal-stack-tab-dragging");
++    const target = event.target;
++    if (
++      !(target instanceof Element) ||
++      target.closest(
++        ".tabbrowser-tab, .personal-stack-header, .personal-groups-rail, #personal-pinned-rail, .personal-groups-popup, .personal-groups-dialog-backdrop, toolbarbutton, button, menuitem, menu, input, textarea, select, .tab-drop-indicator"
++      )
++    ) {
++      return;
+     }
+-    if (this._stackDropIndicator) {
+-      this._stackDropIndicator.hidden = true;
++    if (
++      !target.closest(
++        "#tabbrowser-tabs, #TabsToolbar-customization-target, #TabsToolbar"
++      )
++    ) {
++      return;
+     }
+-    try {
+-      press.header?.releasePointerCapture?.(press.pointerId);
+-    } catch (error) {
+-      // Pointer capture may already be released.
++    if (!this.manager.activeGroup?.isConnected) {
++      return;
+     }
++    event.preventDefault();
++    event.stopPropagation();
++    this.openCreateFolderMenu(event.clientX, event.clientY);
+   }
+ 
+-  hideStackToast() {
+-    if (this._stackToastTimer) {
+-      window.clearTimeout(this._stackToastTimer);
+-      this._stackToastTimer = 0;
++  openCreateFolderMenu(clientX, clientY) {
++    const popup = this.stackMenuPopup;
++    if (!popup) {
++      return;
+     }
+-    this.stackToast?.remove();
+-    this.stackToast = null;
+-  }
+-
+-  showStackDissolvedToast(stack, onUndo = null) {
+-    this.hideStackToast();
+-    const name =
+-      stack?.label || this.manager.defaultStackLabel || "Folder";
+-    const toast = h("div", {
+-      class: "personal-stack-toast",
+-      role: "status",
+-      "aria-live": "polite",
+-    });
+-    const message = l10n(
+-      h("span", { class: "personal-stack-toast-message" }),
+-      "personal-stacks-toast-dissolved",
+-      `Folder \u201c${name}\u201d was dissolved`,
+-      { name }
+-    );
+-    toast.append(message);
+-    if (typeof onUndo === "function") {
+-      const undo = l10n(
+-        h("button", { type: "button", class: "personal-stack-toast-undo" }),
+-        "personal-stacks-toast-undo",
+-        "Undo"
+-      );
+-      undo.addEventListener("click", async event => {
+-        event.preventDefault();
+-        event.stopPropagation();
+-        this.hideStackToast();
+-        try {
+-          await onUndo();
+-        } catch (error) {
+-          console.error("Personal groups: cannot restore folder", error);
++    this.closePopups();
++    popup.replaceChildren(
++      this.#createMenuItem(
++        "personal-stacks-menu-create",
++        "Create folder",
++        () => {
++          this.closePopups();
++          const group = this.manager.activeGroup;
++          if (!group?.isConnected) {
++            return;
++          }
++          const stack = this.manager.createEmptyStack?.(group);
++          if (!stack) {
++            return;
++          }
++          this.openStackSettingsDialog(group, stack.id, {
++            onCancel: () => this.manager.deleteStack?.(group, stack.id),
++          });
+         }
+-      });
+-      toast.append(undo);
+-    }
+-    const browser = document.getElementById("browser");
+-    const browserRect = browser?.getBoundingClientRect?.();
+-    const top = browserRect
+-      ? Math.max(12, browserRect.top + 14)
+-      : 96;
+-    toast.style.top = `${Math.round(top)}px`;
+-    this.#mountLayer(toast);
+-    this.stackToast = toast;
+-    this._stackToastTimer = window.setTimeout(() => {
+-      if (this.stackToast === toast) {
+-        this.hideStackToast();
+-      }
+-    }, 10000);
++      )
++    );
++    const x = Number.isFinite(clientX) ? clientX : 8;
++    const y = Number.isFinite(clientY) ? clientY : 48;
++    this.#positionPopup(
++      popup,
++      DOMRect.fromRect({ x, y, width: 1, height: 1 })
++    );
+   }
+ 
+   #attachStackTabMenu() {
+@@ -3292,18 +3116,24 @@ export class PersonalGroupsUI {
+     const targets = (this.manager.groups || []).filter(
+       target => target?.isConnected && target !== group
+     );
++    const tabs = this.manager.getStackTabs?.(group, stack.id) || [];
++    const hasTabs = tabs.length > 0;
+     popup.replaceChildren();
++    if (hasTabs) {
++      popup.append(
++        this.#createMenuItem(
++          stack.collapsed
++            ? "personal-stacks-menu-expand"
++            : "personal-stacks-menu-collapse",
++          stack.collapsed ? "Expand folder" : "Collapse folder",
++          () => {
++            this.closePopups();
++            this.manager.toggleStackCollapsed?.(group, stack.id);
++          }
++        )
++      );
++    }
+     popup.append(
+-      this.#createMenuItem(
+-        stack.collapsed
+-          ? "personal-stacks-menu-expand"
+-          : "personal-stacks-menu-collapse",
+-        stack.collapsed ? "Expand folder" : "Collapse folder",
+-        () => {
+-          this.closePopups();
+-          this.manager.toggleStackCollapsed?.(group, stack.id);
+-        }
+-      ),
+       this.#createMenuItem(
+         "personal-stacks-menu-settings",
+         "Configure…",
+@@ -3319,21 +3149,35 @@ export class PersonalGroupsUI {
+           this.#populateStackMoveMenu(group, stack, anchor);
+         },
+         { disabled: !targets.length }
+-      ),
+-      this.#createMenuItem(
+-        "personal-stacks-menu-remove-all",
+-        "Remove all tabs from folder",
+-        () => {
+-          this.closePopups();
+-          this.manager.removeAllTabsFromStack?.(group, stack.id);
+-        }
+-      ),
++      )
++    );
++    if (hasTabs) {
++      popup.append(
++        this.#createMenuItem(
++          "personal-stacks-menu-remove-all",
++          "Remove all tabs from folder",
++          () => {
++            this.closePopups();
++            this.manager.removeAllTabsFromStack?.(group, stack.id);
++          }
++        ),
++        this.#createMenuItem(
++          "personal-stacks-menu-close-all",
++          "Close all folder tabs",
++          () => {
++            this.closePopups();
++            this.#confirmCloseStackTabs(group, stack.id);
++          }
++        )
++      );
++    }
++    popup.append(
+       this.#createMenuItem(
+-        "personal-stacks-menu-close-all",
+-        "Close all folder tabs",
++        "personal-stacks-menu-delete",
++        "Delete folder",
+         () => {
+           this.closePopups();
+-          this.#confirmCloseStackTabs(group, stack.id);
++          this.#confirmDeleteStack(group, stack.id);
+         }
+       )
+     );
+@@ -3396,14 +3240,16 @@ export class PersonalGroupsUI {
+     this.#positionPopup(popup, rect);
+   }
+ 
+-  openStackSettingsDialog(group, stackId) {
++  openStackSettingsDialog(group, stackId, { onCancel = null } = {}) {
+     const stack = this.manager.findStackById?.(group, stackId);
+     if (!stack) {
+       return;
+     }
+     const dialog = this.#createDialog(
+       "personal-stacks-dialog-settings-title",
+-      "Folder settings"
++      "Folder settings",
++      null,
++      { onCancel }
+     );
+     const label = l10n(
+       h("label", { class: "personal-dialog-field-label" }),
+@@ -3445,7 +3291,7 @@ export class PersonalGroupsUI {
+     );
+     const submit = () => {
+       const labelValue = input.value.trim();
+-      this.closeDialogs();
++      this.closeDialogs({ cancelled: false });
+       this.manager.updateStack?.(group, stackId, {
+         label: labelValue,
+         color: colors.getColor(),
+@@ -3485,7 +3331,6 @@ export class PersonalGroupsUI {
+     const tabCount = tabs.length;
+     const name = stack.label || this.manager.defaultStackLabel || "Folder";
+     if (!tabCount) {
+-      this.manager.closeStackTabs?.(group, stackId);
+       return;
+     }
+     this.openConfirmDialog({
+@@ -3500,6 +3345,77 @@ export class PersonalGroupsUI {
+     });
+   }
+ 
++  #confirmDeleteStack(group, stackId) {
++    const stack = this.manager.findStackById?.(group, stackId);
++    if (!stack) {
++      return;
++    }
++    const tabs = this.manager.getStackTabs?.(group, stackId) || [];
++    const name = stack.label || this.manager.defaultStackLabel || "Folder";
++    if (!tabs.length) {
++      this.openConfirmDialog({
++        titleId: "personal-stacks-dialog-delete-empty-title",
++        titleFallback: "Delete empty folder?",
++        messageId: "personal-stacks-dialog-delete-empty-message",
++        messageFallback: `Delete empty folder “${name}”?`,
++        messageArgs: { name },
++        confirmId: "personal-stacks-dialog-delete-confirm",
++        confirmFallback: "Delete folder",
++        onConfirm: () =>
++          this.manager.deleteStack?.(group, stackId, { closeTabs: false }),
++      });
++      return;
++    }
++    const tabCount = tabs.length;
++    const dialog = this.#createDialog(
++      "personal-stacks-dialog-delete-title",
++      "Delete folder?",
++      { name }
++    );
++    const message = l10n(
++      h("p", { class: "personal-dialog-message" }),
++      "personal-stacks-dialog-delete-message",
++      `Folder “${name}” has ${tabCount} open tabs. What should happen to them?`,
++      { name, tabCount }
++    );
++    const footer = h("div", { class: "personal-dialog-footer" });
++    const cancel = l10n(
++      h("button", { type: "button", class: "personal-dialog-button" }),
++      "personal-groups-dialog-cancel",
++      "Cancel"
++    );
++    cancel.addEventListener("click", () => this.closeDialogs());
++    const leave = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-dialog-button personal-dialog-button-primary",
++      }),
++      "personal-stacks-dialog-delete-leave",
++      "Leave tabs outside folder"
++    );
++    leave.addEventListener("click", event => {
++      event.preventDefault();
++      this.closeDialogs();
++      this.manager.deleteStack?.(group, stackId, { closeTabs: false });
++    });
++    const close = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-dialog-button personal-dialog-button-danger",
++      }),
++      "personal-stacks-dialog-delete-close",
++      "Close tabs and delete folder"
++    );
++    close.addEventListener("click", event => {
++      event.preventDefault();
++      this.closeDialogs();
++      this.manager.deleteStack?.(group, stackId, { closeTabs: true });
++    });
++    footer.append(cancel, leave, close);
++    dialog.append(message, footer);
++    cancel.focus();
++  }
++
+   #createStackIconSwatches(initialIcon) {
+     const initial = STACK_ICONS.includes(initialIcon) ? initialIcon : "";
+     let selectedIcon = initial;
+@@ -3752,7 +3668,12 @@ export class PersonalGroupsUI {
+     });
+   }
+ 
+-  #createDialog(titleId, titleFallback, titleArgs = null) {
++  #createDialog(
++    titleId,
++    titleFallback,
++    titleArgs = null,
++    { onCancel = null } = {}
++  ) {
+     this.closeDialogs();
+     const backdrop = h("div", {
+       class: "personal-groups-dialog-backdrop",
+@@ -3764,6 +3685,7 @@ export class PersonalGroupsUI {
+     });
+     backdrop.append(dialog);
+     this.dialogBackdrop = backdrop;
++    this._dialogCancel = onCancel;
+     const title = l10n(
+       h("h2", { class: "personal-dialog-title" }),
+       titleId,
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 20c7db45fbfe..7de7abb6a47b 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1618,6 +1618,10 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+ 
+ :root {
+   --personal-stack-radius: var(--tab-border-radius, 8px);
++  --personal-stack-underline-height: max(
++    3px,
++    var(--tab-group-line-thickness, 2px)
++  );
+ }
+ 
+ @media -moz-pref("browser.personal.tabs.style", "square") {
+@@ -1637,28 +1641,23 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   max-width: 190px;
+   height: var(--tab-min-height, 36px);
+   min-height: var(--personal-chip-height);
+-  margin-inline: 6px 4px;
+-  padding: 0 calc(var(--personal-chip-padding-inline) + 1px);
+-  border: 1px solid color-mix(in srgb, var(--personal-stack-color) 62%, transparent);
++  margin-inline: 6px 0;
++  padding: 0 calc(var(--personal-chip-padding-inline) + 2px);
++  border: 0;
+   border-radius: var(--personal-stack-radius);
+-  background: color-mix(in srgb, var(--personal-stack-color) 22%, transparent);
++  background: color-mix(in srgb, var(--personal-stack-color) 34%, transparent);
+   color: inherit;
+   font: inherit;
+   font-size: var(--personal-ui-font-size, inherit);
+   line-height: 1;
+   white-space: nowrap;
+-  cursor: grab;
++  cursor: pointer;
+   user-select: none;
+   -moz-window-dragging: no-drag;
+ }
+ 
+ .personal-stack-header:hover {
+-  border-color: color-mix(in srgb, var(--personal-stack-color) 78%, transparent);
+-  background: color-mix(in srgb, var(--personal-stack-color) 32%, transparent);
+-}
+-
+-.personal-stack-header:active {
+-  cursor: grabbing;
++  background: color-mix(in srgb, var(--personal-stack-color) 44%, transparent);
+ }
+ 
+ .personal-stack-header:focus-visible {
+@@ -1666,18 +1665,32 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   outline-offset: 2px;
+ }
+ 
+-.personal-stack-header-dragover {
+-  outline: 2px solid color-mix(in srgb, var(--personal-stack-color) 70%, transparent);
+-  outline-offset: 2px;
++.personal-stack-header-collapsed {
++  background: color-mix(in srgb, var(--personal-stack-color) 40%, transparent);
+ }
+ 
+-.personal-stack-header-dragging {
+-  opacity: 0.68;
++.personal-stack-header-collapsed:hover {
++  background: color-mix(in srgb, var(--personal-stack-color) 48%, transparent);
+ }
+ 
+-.personal-stack-header-collapsed {
+-  border-color: color-mix(in srgb, var(--personal-stack-color) 72%, transparent);
+-  background: color-mix(in srgb, var(--personal-stack-color) 26%, transparent);
++.personal-stack-header::after {
++  content: "";
++  position: absolute;
++  z-index: 4;
++  inset-inline: 0;
++  inset-block-end: var(--tab-group-line-toolbar-border-distance, 1px);
++  height: var(--personal-stack-underline-height);
++  border-end-end-radius: calc(var(--personal-stack-underline-height) / 2);
++  background-color: color-mix(
++    in srgb,
++    var(--personal-stack-color) 88%,
++    transparent
++  );
++  pointer-events: none;
++}
++
++.personal-stack-header-empty::after {
++  display: none;
+ }
+ 
+ .personal-stack-header-name {
+@@ -1688,10 +1701,30 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   color: inherit;
+ }
+ 
+-.personal-stack-header-icon[hidden] {
++.personal-stack-header-icon[hidden],
++.personal-stack-header-dot[hidden],
++.personal-stack-header-name[hidden] {
+   display: none !important;
+ }
+ 
++.personal-stack-header-dot {
++  display: inline-block;
++  flex: 0 0 auto;
++  width: 9px;
++  height: 9px;
++  border-radius: 50%;
++  background-color: color-mix(
++    in srgb,
++    var(--personal-stack-color) 88%,
++    currentColor
++  );
++  box-shadow: 0 0 0 1.5px color-mix(in srgb, currentColor 24%, transparent);
++}
++
++.personal-stack-header-unnamed {
++  gap: 0;
++}
++
+ .personal-stack-header .personal-stack-header-icon {
+   width: 1.1em;
+   height: 1.1em;
+@@ -1707,43 +1740,45 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   > .tab-stack::before {
+   content: "";
+   position: absolute;
+-  inset-block: 3px;
+-  inset-inline: 0;
+   z-index: 4;
+-  box-sizing: border-box;
+-  border-block: 1.5px solid
+-    color-mix(in srgb, var(--personal-stack-color) 58%, transparent);
+-  border-inline: 0 solid
+-    color-mix(in srgb, var(--personal-stack-color) 58%, transparent);
++  inset-inline: calc(-1 * var(--tab-margin-overflow-clip, 2px));
++  inset-block-end: calc(
++    var(--tab-margin-block, 0px) +
++      var(--tab-group-line-toolbar-border-distance, 1px)
++  );
++  height: var(--personal-stack-underline-height);
+   border-radius: 0;
+-  background: color-mix(in srgb, var(--personal-stack-color) 13%, transparent);
++  background-color: color-mix(
++    in srgb,
++    var(--personal-stack-color) 88%,
++    transparent
++  );
+   pointer-events: none;
+ }
+ 
+ #tabbrowser-tabs[orient="horizontal"]
+   tab-group
+-  > .tabbrowser-tab[personal-stack-edge="first"]
++  > .tabbrowser-tab[personal-stack-edge="last"]
+   > .tab-stack::before,
+ #tabbrowser-tabs[orient="horizontal"]
+   tab-group
+   > .tabbrowser-tab[personal-stack-edge="only"]
+   > .tab-stack::before {
+-  border-inline-start-width: 1.5px;
+-  border-start-start-radius: var(--personal-stack-radius);
+-  border-end-start-radius: var(--personal-stack-radius);
++  inset-inline-end: calc(var(--tab-border-radius, 8px) / 2);
++  border-start-end-radius: calc(var(--personal-stack-underline-height) / 2);
++  border-end-end-radius: calc(var(--personal-stack-underline-height) / 2);
+ }
+ 
+-#tabbrowser-tabs[orient="horizontal"]
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge="last"]
+-  > .tab-stack::before,
+-#tabbrowser-tabs[orient="horizontal"]
++#tabbrowser-tabs[orient="vertical"]
+   tab-group
+-  > .tabbrowser-tab[personal-stack-edge="only"]
+-  > .tab-stack::before {
+-  border-inline-end-width: 1.5px;
+-  border-start-end-radius: var(--personal-stack-radius);
+-  border-end-end-radius: var(--personal-stack-radius);
++  > .personal-stack-header::after {
++  inset-block: 0;
++  inset-inline: auto auto;
++  inset-inline-start: 0;
++  width: var(--personal-stack-underline-height);
++  height: auto;
++  border-start-end-radius: calc(var(--personal-stack-underline-height) / 2);
++  border-end-end-radius: calc(var(--personal-stack-underline-height) / 2);
+ }
+ 
+ #tabbrowser-tabs[orient="vertical"]
+@@ -1752,15 +1787,15 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   > .tab-stack::before {
+   content: "";
+   position: absolute;
+-  inset-inline: 2px;
+-  inset-block: 0;
+   z-index: 4;
+-  box-sizing: border-box;
+-  border-inline: 1.5px solid
+-    color-mix(in srgb, var(--personal-stack-color) 58%, transparent);
+-  border-block: 0 solid
+-    color-mix(in srgb, var(--personal-stack-color) 58%, transparent);
+-  background: color-mix(in srgb, var(--personal-stack-color) 13%, transparent);
++  inset-block: calc(-1 * var(--tab-margin-block-vertical, 2px));
++  inset-inline-start: calc(-1 * var(--tab-margin-overflow-clip, 2px));
++  width: var(--personal-stack-underline-height);
++  background-color: color-mix(
++    in srgb,
++    var(--personal-stack-color) 88%,
++    transparent
++  );
+   pointer-events: none;
+ }
+ 
+@@ -1772,9 +1807,9 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   tab-group
+   > .tabbrowser-tab[personal-stack-edge="only"]
+   > .tab-stack::before {
+-  border-block-start-width: 1.5px;
+-  border-start-start-radius: var(--personal-stack-radius);
+-  border-start-end-radius: var(--personal-stack-radius);
++  inset-block-start: var(--tab-margin-block-vertical, 2px);
++  border-start-start-radius: calc(var(--personal-stack-underline-height) / 2);
++  border-start-end-radius: calc(var(--personal-stack-underline-height) / 2);
+ }
+ 
+ #tabbrowser-tabs[orient="vertical"]
+@@ -1785,94 +1820,20 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   tab-group
+   > .tabbrowser-tab[personal-stack-edge="only"]
+   > .tab-stack::before {
+-  border-block-end-width: 1.5px;
+-  border-end-start-radius: var(--personal-stack-radius);
+-  border-end-end-radius: var(--personal-stack-radius);
+-}
+-
+-tab-group[personal-stack-dragging] > .tabbrowser-tab.personal-stack-tab-dragging {
+-  opacity: 0.72;
+-}
+-
+-.personal-stack-drop-indicator {
+-  position: fixed;
+-  z-index: 2147483646;
+-  pointer-events: none;
+-  border-radius: 2px;
+-  background: var(--focus-outline-color, #0061e0);
+-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.35);
+-}
+-
+-.personal-stack-drop-indicator[hidden] {
+-  display: none !important;
+-}
+-
+-.personal-stack-toast {
+-  position: fixed;
+-  left: 50%;
+-  top: 96px;
+-  transform: translateX(-50%);
+-  z-index: 2147483640;
+-  display: flex;
+-  align-items: center;
+-  gap: 16px;
+-  box-sizing: border-box;
+-  max-width: min(620px, calc(100vw - 32px));
+-  padding: 14px 20px;
+-  border: 1px solid var(--arrowpanel-border-color, rgba(255, 255, 255, 0.22));
+-  border-radius: 10px;
+-  background: var(--arrowpanel-background, #2b2a33);
+-  color: var(--arrowpanel-color, inherit);
+-  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.45);
+-  font: inherit;
+-  font-size: 16px;
+-  line-height: 1.35;
+-  -moz-window-dragging: no-drag;
+-}
+-
+-.personal-stack-toast-message {
+-  min-width: 0;
+-  font-weight: 500;
+-}
+-
+-.personal-stack-toast-undo {
+-  flex: 0 0 auto;
+-  padding: 6px 14px;
+-  border: 0;
+-  border-radius: 6px;
+-  background: var(--color-accent-primary, #0061e0);
+-  color: var(--color-white, #fff);
+-  font: inherit;
+-  font-size: 15px;
+-  font-weight: 700;
+-  cursor: pointer;
+-  appearance: none;
+-  -moz-window-dragging: no-drag;
+-}
+-
+-.personal-stack-toast-undo:hover {
+-  background: color-mix(
+-    in srgb,
+-    var(--color-accent-primary, #0061e0) 86%,
+-    black
+-  );
+-}
+-
+-.personal-stack-toast-undo:focus-visible {
+-  outline: 2px solid var(--focus-outline-color, #0061e0);
+-  outline-offset: 2px;
++  inset-block-end: var(--tab-margin-block-vertical, 2px);
++  border-end-start-radius: calc(var(--personal-stack-underline-height) / 2);
++  border-end-end-radius: calc(var(--personal-stack-underline-height) / 2);
+ }
+ 
+ @media (forced-colors: active) {
+   .personal-stack-header {
+-    border-color: CanvasText;
+     background: Canvas;
+     color: CanvasText;
+   }
+ 
++  .personal-stack-header::after,
+   #tabbrowser-tabs tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack::before {
+-    border-color: Highlight;
+-    background: transparent;
++    background-color: Highlight;
+   }
+ }
+ 
+diff --git a/browser/components/personal/content/personal-sync-engine.mjs b/browser/components/personal/content/personal-sync-engine.mjs
+index 7e2c1448799f..b54bc8ad0ec5 100644
+--- a/browser/components/personal/content/personal-sync-engine.mjs
++++ b/browser/components/personal/content/personal-sync-engine.mjs
+@@ -52,6 +52,14 @@ function normalizeStackLabel(value) {
+     .slice(0, MAX_STACK_LABEL_LENGTH);
+ }
+ 
++function normalizeStackSlot(value) {
++  if (value === null || value === undefined || value === "") {
++    return null;
++  }
++  const slot = Number(value);
++  return Number.isFinite(slot) && slot >= 0 ? Math.floor(slot) : null;
++}
++
+ function normalizeStackFields(fields, { deleted = false, updatedAt, deviceId }) {
+   if (deleted) {
+     return {
+@@ -59,6 +67,7 @@ function normalizeStackFields(fields, { deleted = false, updatedAt, deviceId })
+       color: "blue",
+       icon: "",
+       collapsed: false,
++      slot: null,
+       deleted: true,
+       updatedAt: numberOrZero(updatedAt),
+       deviceId: String(deviceId || ""),
+@@ -69,6 +78,7 @@ function normalizeStackFields(fields, { deleted = false, updatedAt, deviceId })
+     color: normalizeStackColor(fields?.color),
+     icon: normalizeStackIcon(fields?.icon),
+     collapsed: Boolean(fields?.collapsed),
++    slot: normalizeStackSlot(fields?.slot),
+     deleted: false,
+     updatedAt: numberOrZero(updatedAt),
+     deviceId: String(deviceId || ""),
+@@ -466,6 +476,7 @@ function stackFieldsFromSnapshot(stack) {
+     color: normalizeStackColor(stack.color),
+     icon: normalizeStackIcon(stack.icon),
+     collapsed: Boolean(stack.collapsed),
++    slot: normalizeStackSlot(stack.slot),
+   };
+ }
+ 
+@@ -476,7 +487,8 @@ function stackFieldsEqual(entry, fields) {
+     entry.label === fields.label &&
+     entry.color === fields.color &&
+     entry.icon === fields.icon &&
+-    Boolean(entry.collapsed) === Boolean(fields.collapsed)
++    Boolean(entry.collapsed) === Boolean(fields.collapsed) &&
++    normalizeStackSlot(entry.slot) === normalizeStackSlot(fields.slot)
+   );
+ }
+ 
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 524fd988ccf8..046c358fa9d6 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -371,18 +371,14 @@ export function collectLocalSnapshot(manager) {
+         order: order++,
+       });
+     }
+-    const syncedStackIds = new Set(
+-      tabs.map(tab => tab.stackId).filter(Boolean)
+-    );
+-    const stacks = localStacks
+-      .filter(stack => syncedStackIds.has(stack.id))
+-      .map(stack => ({
+-        id: stack.id,
+-        label: stack.label,
+-        color: stack.color,
+-        icon: stack.icon,
+-        collapsed: stack.collapsed,
+-      }));
++    const stacks = localStacks.map(stack => ({
++      id: stack.id,
++      label: stack.label,
++      color: stack.color,
++      icon: stack.icon,
++      collapsed: stack.collapsed,
++      slot: stack.slot,
++    }));
+     groups.push({
+       cloudId,
+       label: defaultLabel ? "" : String(group.label || "").trim(),
+@@ -598,6 +594,7 @@ function applyRecordStacks(group, record) {
+       color: entry.color,
+       icon: entry.icon,
+       collapsed: Boolean(entry.collapsed),
++      slot: entry.slot,
+     });
+     if (stack) {
+       next.push(stack);
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index b8fe3f6d4f19..81d5f87b4229 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -101,6 +101,7 @@ class PersonalTabGroupsManager {
+     this._containerObserver = null;
+     this.privateTabs = null;
+     this._reopenQueue = Promise.resolve();
++    this._pendingMoveOrders = new WeakMap();
+   }
+ 
+   get groups() {
+@@ -294,14 +295,14 @@ class PersonalTabGroupsManager {
+       color: stack.color,
+       icon: stack.icon,
+       collapsed: Boolean(stack.collapsed),
++      slot: stack.slot,
+     });
+   }
+ 
+-  #notifyStackDissolved(stack, undo = null) {
+-    if (!stack?.id) {
+-      return;
+-    }
+-    this.ui?.showStackDissolvedToast?.(stack, undo);
++  #nonPinnedTabs(group) {
++    return [...(group?.tabs || [])].filter(
++      tab => !tab.pinned && !tab.hasAttribute(PERSONAL_PINNED)
++    );
+   }
+ 
+   #topLevelGroupChild(group, element) {
+@@ -315,144 +316,190 @@ class PersonalTabGroupsManager {
+     return node?.parentNode === group ? node : null;
+   }
+ 
+-  #restoreSnapshotPosition(group, members, order) {
+-    if (!group?.isConnected || !Array.isArray(order) || !members.length) {
+-      return;
+-    }
+-    const memberSet = new Set(members);
+-    const groupTabs = [...group.tabs];
+-    const validOrder = order.filter(tab => groupTabs.includes(tab));
+-    const firstIndex = validOrder.findIndex(tab => memberSet.has(tab));
+-    if (firstIndex === -1) {
+-      return;
++  #setStackSlot(group, stackId, slot) {
++    if (!group?.isConnected) {
++      return false;
+     }
+-    let anchorBefore = null;
+-    for (let index = firstIndex - 1; index >= 0; index--) {
+-      if (!memberSet.has(validOrder[index])) {
+-        anchorBefore = validOrder[index];
+-        break;
+-      }
++    const stacks = readGroupStacks(group);
++    const index = stacks.findIndex(stack => stack.id === stackId);
++    const normalizedSlot =
++      Number.isFinite(slot) && slot >= 0 ? Math.floor(slot) : null;
++    if (index === -1) {
++      return false;
+     }
+-    let anchorAfter = null;
+-    for (let index = firstIndex; index < validOrder.length; index++) {
+-      if (!memberSet.has(validOrder[index])) {
+-        anchorAfter = validOrder[index];
+-        break;
+-      }
++    const current = stacks[index];
++    const nextCollapsed = normalizedSlot === null ? current.collapsed : false;
++    if (current.slot === normalizedSlot && current.collapsed === nextCollapsed) {
++      return false;
+     }
+-    const beforeNode = anchorBefore
+-      ? this.#topLevelGroupChild(group, anchorBefore)
+-      : null;
+-    const afterNode = anchorAfter
+-      ? this.#topLevelGroupChild(group, anchorAfter)
+-      : null;
+-    if (!beforeNode && !afterNode) {
+-      return;
++    stacks[index] = normalizeStack({
++      ...current,
++      slot: normalizedSlot,
++      collapsed: nextCollapsed,
++    });
++    writeGroupStacks(group, stacks);
++    return true;
++  }
++
++  #insertBlockAtSlot(group, members, slot) {
++    if (!group?.isConnected || !members?.length) {
++      return false;
+     }
+-    const liveMembers = members.filter(
+-      tab => tab?.isConnected && tab.group === group && tab.parentNode === group
++    const memberSet = new Set(members);
++    const others = this.#nonPinnedTabs(group).filter(
++      tab => !memberSet.has(tab)
+     );
+-    if (!liveMembers.length) {
+-      return;
+-    }
++    const index = Math.max(
++      0,
++      Math.min(others.length, Number.isFinite(slot) ? Math.floor(slot) : 0)
++    );
++    const reference = others[index] || null;
++    const referenceNode = reference
++      ? this.#topLevelGroupChild(group, reference)
++      : null;
++    let moved = false;
+     this.suppressEvents++;
+     try {
+-      if (beforeNode) {
+-        let reference = beforeNode.nextSibling;
+-        for (const tab of liveMembers) {
+-          group.insertBefore(tab, reference);
+-          reference = tab.nextSibling;
++      for (const tab of members) {
++        if (
++          !tab?.isConnected ||
++          tab.group !== group ||
++          tab.parentNode !== group
++        ) {
++          continue;
+         }
+-      } else if (afterNode) {
+-        for (const tab of liveMembers) {
+-          group.insertBefore(tab, afterNode);
++        if (referenceNode) {
++          group.insertBefore(tab, referenceNode);
++        } else {
++          group.appendChild(tab);
+         }
++        moved = true;
+       }
+     } catch (error) {
+-      console.error("PersonalTabGroups: cannot restore folder position", error);
++      console.error("PersonalTabGroups: cannot place folder at slot", error);
+     } finally {
+       this.suppressEvents--;
+     }
+-    gBrowser.tabContainer._invalidateCachedTabs?.();
++    if (moved) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++    }
++    return moved;
+   }
+ 
+-  #restoreDissolvedStack(group, stack, tabs = [], { order = null } = {}) {
+-    if (!group?.isConnected || !stack?.id) {
++  #appendTabsToStackBlock(group, tabs, existingMembers) {
++    if (!group?.isConnected || !tabs?.length || !existingMembers?.length) {
+       return false;
+     }
+-    const snapshot = this.#stackSnapshot(stack);
+-    if (!snapshot) {
++    const last = existingMembers[existingMembers.length - 1];
++    if (last?.parentNode !== group) {
+       return false;
+     }
+-    const stacks = readGroupStacks(group);
+-    if (!stacks.some(item => item.id === snapshot.id)) {
+-      stacks.push(snapshot);
+-      writeGroupStacks(group, stacks);
+-    }
+-    const restoredTabs = [];
+-    for (const tab of tabs) {
+-      if (tab?.isConnected && tab.group === group && isStackableTab(tab)) {
+-        setTabStackId(tab, snapshot.id);
+-        restoredTabs.push(tab);
++    let moved = false;
++    this.suppressEvents++;
++    try {
++      const reference = last.nextSibling;
++      for (const tab of tabs) {
++        if (
++          !tab?.isConnected ||
++          tab.group !== group ||
++          tab.parentNode !== group ||
++          tab === last
++        ) {
++          continue;
++        }
++        group.insertBefore(tab, reference);
++        moved = true;
+       }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot append folder tabs", error);
++    } finally {
++      this.suppressEvents--;
+     }
+-    if (!getTabsForStack(group, snapshot.id).length) {
+-      writeGroupStacks(
+-        group,
+-        readGroupStacks(group).filter(item => item.id !== snapshot.id)
+-      );
+-      return false;
++    if (moved) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
+     }
+-    if (order && restoredTabs.length) {
+-      this.#restoreSnapshotPosition(group, restoredTabs, order);
++    return moved;
++  }
++
++  #stackSlotOnRemoval(group, stackId, removedSet = null) {
++    const groupTabs = [...(group?.tabs || [])];
++    const members = groupTabs.filter(tab => getTabStackId(tab) === stackId);
++    const first =
++      members.find(tab => !removedSet?.has(tab) && !tab.closing) ||
++      members[0] ||
++      null;
++    if (!first) {
++      return null;
+     }
+-    this.#ensureStackContiguous(group, snapshot.id);
+-    this.#notifyStacksChanged(group);
+-    return true;
++    let slot = 0;
++    for (const tab of groupTabs) {
++      if (tab === first) {
++        break;
++      }
++      if (tab.pinned || tab.hasAttribute(PERSONAL_PINNED)) {
++        continue;
++      }
++      if (removedSet?.has(tab) || tab.closing) {
++        continue;
++      }
++      slot++;
++    }
++    return slot;
+   }
+ 
+-  #findRemovedStacks(group, beforeStacks) {
++  #rememberStackSlotsBeforeRemoval(group, removeTabs) {
+     if (!group?.isConnected) {
+-      return [];
++      return false;
++    }
++    const removeSet = new Set(removeTabs || []);
++    if (!removeSet.size) {
++      return false;
++    }
++    const stacks = readGroupStacks(group);
++    let changed = false;
++    for (const stack of stacks) {
++      const members = getTabsForStack(group, stack.id);
++      if (!members.length) {
++        continue;
++      }
++      const remaining = members.filter(tab => !removeSet.has(tab));
++      if (remaining.length) {
++        continue;
++      }
++      const slot = this.#stackSlotOnRemoval(group, stack.id, removeSet);
++      if (slot !== null && (stack.slot !== slot || stack.collapsed)) {
++        stack.slot = slot;
++        stack.collapsed = false;
++        changed = true;
++      }
++    }
++    if (changed) {
++      writeGroupStacks(group, stacks);
+     }
+-    const afterIds = new Set(readGroupStacks(group).map(stack => stack.id));
+-    return beforeStacks.filter(stack => !afterIds.has(stack.id));
++    return changed;
+   }
+ 
+-  moveStackBefore(group, stackId, reference = null) {
+-    const stack = lookupStackById(group, stackId);
+-    if (!group?.isConnected || !stack) {
++  #rememberSlotForClosingTab(tab) {
++    const group = tab?.group;
++    if (!group?.isConnected) {
+       return false;
+     }
+-    const members = getTabsForStack(group, stack.id);
+-    if (!members.length) {
++    const stackId = getTabStackId(tab);
++    if (!stackId) {
+       return false;
+     }
+-    let ref = reference;
+-    if (ref && (ref.parentNode !== group || members.includes(ref))) {
+-      ref = null;
++    const stack = lookupStackById(group, stackId);
++    if (!stack) {
++      return false;
+     }
+-    this.suppressEvents++;
+-    try {
+-      for (const tab of members) {
+-        if (!tab?.isConnected || tab.group !== group) {
+-          continue;
+-        }
+-        if (ref?.isConnected && ref.parentNode === group && ref !== tab) {
+-          group.insertBefore(tab, ref);
+-        } else {
+-          group.appendChild(tab);
+-        }
+-      }
+-    } catch (error) {
+-      console.error("PersonalTabGroups: cannot move folder", error);
+-    } finally {
+-      this.suppressEvents--;
++    const remaining = getTabsForStack(group, stack.id).filter(
++      member => member !== tab
++    );
++    if (remaining.length) {
++      return false;
+     }
+-    gBrowser.tabContainer._invalidateCachedTabs?.();
+-    this.#ensureStackContiguous(group, stack.id);
+-    this.#notifyStacksChanged(group);
+-    return true;
++    const slot = this.#stackSlotOnRemoval(group, stack.id);
++    return slot !== null && this.#setStackSlot(group, stack.id, slot);
+   }
+ 
+   async moveStackToGroup(group, stackId, target) {
+@@ -468,7 +515,7 @@ class PersonalTabGroupsManager {
+     }
+     const members = getTabsForStack(group, stack.id);
+     const snapshot = this.#stackSnapshot(stack);
+-    if (!members.length || !snapshot) {
++    if (!snapshot) {
+       return false;
+     }
+     const targetContainer = this.getGroupContainerId(target);
+@@ -510,16 +557,18 @@ class PersonalTabGroupsManager {
+           movedTabs.push(movedTab);
+         }
+       }
+-      const sourceStacks = readGroupStacks(group).filter(
+-        item => item.id !== snapshot.id
+-      );
+-      writeGroupStacks(group, sourceStacks);
+-      if (movedTabs.length) {
++      if (members.length === 0 || movedTabs.length) {
++        const sourceStacks = readGroupStacks(group).filter(
++          item => item.id !== snapshot.id
++        );
++        writeGroupStacks(group, sourceStacks);
+         const targetStacks = readGroupStacks(target).filter(
+           item => item.id !== snapshot.id
+         );
+         targetStacks.push(snapshot);
+         writeGroupStacks(target, targetStacks);
++      }
++      if (movedTabs.length) {
+         this.#sortPinnedTabs(target);
+         this.#ensureStackContiguous(target, snapshot.id);
+       }
+@@ -528,10 +577,6 @@ class PersonalTabGroupsManager {
+     } finally {
+       this.suppressEvents--;
+     }
+-    if (!movedTabs.length) {
+-      this.ui?.scheduleUpdate();
+-      return false;
+-    }
+     cleanupGroupStacks(group);
+     cleanupGroupStacks(target);
+     if (selectedMoved) {
+@@ -602,12 +647,24 @@ class PersonalTabGroupsManager {
+       return;
+     }
+     const stacks = readGroupStacks(group);
+-    if (!stacks.some(item => item.id === snapshot.id)) {
++    let existing = stacks.find(item => item.id === snapshot.id) || null;
++    if (!existing) {
++      existing = snapshot;
+       stacks.push(snapshot);
+       writeGroupStacks(group, stacks);
+     }
+     if (isStackableTab(tab)) {
++      const slot = existing.slot;
++      const previousMembers = getTabsForStack(group, snapshot.id).filter(
++        member => member !== tab
++      );
+       setTabStackId(tab, snapshot.id);
++      if (!previousMembers.length && slot !== null) {
++        this.#insertBlockAtSlot(group, [tab], slot);
++      } else if (previousMembers.length) {
++        this.#appendTabsToStackBlock(group, [tab], previousMembers);
++      }
++      this.#setStackSlot(group, snapshot.id, null);
+       this.#ensureStackContiguous(group, snapshot.id);
+     }
+     this.#notifyStacksChanged(group);
+@@ -653,9 +710,6 @@ class PersonalTabGroupsManager {
+     if (!stack) {
+       return null;
+     }
+-    if (!stack.label) {
+-      stack.label = this.defaultStackLabel || DEFAULT_STACK_LABEL;
+-    }
+     stacks.push(stack);
+     writeGroupStacks(group, stacks);
+     for (const tab of members) {
+@@ -666,6 +720,36 @@ class PersonalTabGroupsManager {
+     return stack;
+   }
+ 
++  createEmptyStack(group, options = {}) {
++    if (!group?.isConnected) {
++      return null;
++    }
++    const stacks = readGroupStacks(group);
++    const usedColors = new Set(stacks.map(stack => stack.color));
++    const color = normalizeStackColor(
++      options.color ||
++        STACK_COLORS.find(candidate => !usedColors.has(candidate)) ||
++        "blue"
++    );
++    const slot = this.#nonPinnedTabs(group).length;
++    const stack = normalizeStack({
++      id: makeStackId(),
++      label: this.defaultStackLabel || DEFAULT_STACK_LABEL,
++      color,
++      icon: "folder",
++      collapsed: false,
++      slot,
++      ...options,
++    });
++    if (!stack) {
++      return null;
++    }
++    stacks.push(stack);
++    writeGroupStacks(group, stacks);
++    this.#notifyStacksChanged(group);
++    return stack;
++  }
++
+   updateStack(group, stackId, patch = {}) {
+     const id = normalizeStackId(stackId);
+     const stacks = readGroupStacks(group);
+@@ -681,9 +765,6 @@ class PersonalTabGroupsManager {
+     if (!updated) {
+       return null;
+     }
+-    if (!updated.label) {
+-      updated.label = this.defaultStackLabel || DEFAULT_STACK_LABEL;
+-    }
+     stacks[index] = updated;
+     writeGroupStacks(group, stacks);
+     this.#notifyStacksChanged(group);
+@@ -765,12 +846,15 @@ class PersonalTabGroupsManager {
+     if (!stack) {
+       return false;
+     }
++    const members = getTabsForStack(group, stack.id);
++    if (!members.length) {
++      return false;
++    }
+     const next = Boolean(collapsed);
+     if (stack.collapsed === next) {
+       return true;
+     }
+     if (next) {
+-      const members = getTabsForStack(group, stack.id);
+       const selected = gBrowser.selectedTab;
+       if (selected && members.includes(selected)) {
+         if (group !== this.activeGroup) {
+@@ -817,7 +901,7 @@ class PersonalTabGroupsManager {
+ 
+   addTabsToStack(tabs, group, stackId) {
+     const stack = lookupStackById(group, stackId);
+-    if (!stack) {
++    if (!group?.isConnected || !stack) {
+       return false;
+     }
+     const candidates = [...new Set(tabs || [])].filter(
+@@ -826,15 +910,26 @@ class PersonalTabGroupsManager {
+     if (!candidates.length) {
+       return false;
+     }
+-    let changed = false;
+-    for (const tab of candidates) {
+-      if (getTabStackId(tab) !== stack.id) {
+-        setTabStackId(tab, stack.id);
+-        changed = true;
++    const previousMembers = getTabsForStack(group, stack.id);
++    const wasEmpty = !previousMembers.length;
++    const slot = stack.slot;
++    const added = candidates.filter(tab => getTabStackId(tab) !== stack.id);
++    if (!added.length) {
++      return false;
++    }
++    for (const tab of added) {
++      setTabStackId(tab, stack.id);
++    }
++    const orderedAdded = [...group.tabs].filter(tab => added.includes(tab));
++    if (wasEmpty) {
++      if (slot !== null) {
++        this.#insertBlockAtSlot(group, orderedAdded, slot);
+       }
++    } else {
++      this.#appendTabsToStackBlock(group, orderedAdded, previousMembers);
+     }
+-    if (!changed) {
+-      return false;
++    if (stack.slot !== null) {
++      this.#setStackSlot(group, stack.id, null);
+     }
+     if (stack.collapsed && candidates.includes(gBrowser.selectedTab)) {
+       this.updateStack(group, stack.id, { collapsed: false });
+@@ -846,15 +941,19 @@ class PersonalTabGroupsManager {
+   }
+ 
+   removeTabsFromStack(tabs) {
+-    const groups = new Set();
++    const groups = new Map();
+     let changed = false;
+     for (const tab of new Set(tabs || [])) {
+       const stackId = getTabStackId(tab);
+       if (!stackId) {
+         continue;
+       }
+-      if (tab.group) {
+-        groups.add(tab.group);
++      const group = tab.group;
++      if (group?.isConnected) {
++        if (!groups.has(group)) {
++          groups.set(group, []);
++        }
++        groups.get(group).push(tab);
+       }
+       setTabStackId(tab, "");
+       changed = true;
+@@ -862,7 +961,8 @@ class PersonalTabGroupsManager {
+     if (!changed) {
+       return false;
+     }
+-    for (const group of groups) {
++    for (const [group, removedTabs] of groups) {
++      this.#rememberStackSlotsBeforeRemoval(group, removedTabs);
+       cleanupGroupStacks(group);
+     }
+     this.sync?.notifyLocalChange();
+@@ -872,16 +972,17 @@ class PersonalTabGroupsManager {
+ 
+   removeAllTabsFromStack(group, stackId) {
+     const stack = lookupStackById(group, stackId);
+-    if (!stack) {
++    if (!group?.isConnected || !stack) {
++      return false;
++    }
++    const tabs = getTabsForStack(group, stack.id);
++    if (!tabs.length) {
+       return false;
+     }
+-    for (const tab of getTabsForStack(group, stack.id)) {
++    this.#rememberStackSlotsBeforeRemoval(group, tabs);
++    for (const tab of tabs) {
+       setTabStackId(tab, "");
+     }
+-    writeGroupStacks(
+-      group,
+-      readGroupStacks(group).filter(item => item.id !== stack.id)
+-    );
+     this.#notifyStacksChanged(group);
+     return true;
+   }
+@@ -893,9 +994,9 @@ class PersonalTabGroupsManager {
+     }
+     const tabs = getTabsForStack(group, stack.id);
+     if (!tabs.length) {
+-      this.removeAllTabsFromStack(group, stack.id);
+       return false;
+     }
++    this.#rememberStackSlotsBeforeRemoval(group, tabs);
+     const wasActive = group === this.activeGroup;
+     this.suppressEvents++;
+     try {
+@@ -909,10 +1010,6 @@ class PersonalTabGroupsManager {
+     for (const tab of tabs) {
+       setTabStackId(tab, "");
+     }
+-    writeGroupStacks(
+-      group,
+-      readGroupStacks(group).filter(item => item.id !== stack.id)
+-    );
+     if (!group.isConnected) {
+       this.ui?.scheduleUpdate();
+       return true;
+@@ -924,15 +1021,67 @@ class PersonalTabGroupsManager {
+     return true;
+   }
+ 
++  deleteStack(group, stackId, { closeTabs = false } = {}) {
++    const stack = lookupStackById(group, stackId);
++    if (!group?.isConnected || !stack) {
++      return false;
++    }
++    const tabs = getTabsForStack(group, stack.id);
++    const wasActive = group === this.activeGroup;
++    if (closeTabs && tabs.length) {
++      this.suppressEvents++;
++      try {
++        gBrowser.removeTabs(tabs, {
++          closeWindowWithLastTab: false,
++          animate: false,
++        });
++      } finally {
++        this.suppressEvents--;
++      }
++      for (const tab of tabs) {
++        setTabStackId(tab, "");
++      }
++      writeGroupStacks(
++        group,
++        readGroupStacks(group).filter(item => item.id !== stack.id)
++      );
++      if (!group.isConnected) {
++        this.sync?.notifyLocalChange();
++        this.ui?.scheduleUpdate();
++        return true;
++      }
++      if (wasActive && group === this.activeGroup && !group.tabs.length) {
++        this.#keepGroupActiveWithTab(group);
++      }
++    } else {
++      for (const tab of tabs) {
++        setTabStackId(tab, "");
++      }
++      writeGroupStacks(
++        group,
++        readGroupStacks(group).filter(item => item.id !== stack.id)
++      );
++    }
++    this.#notifyStacksChanged(group);
++    return true;
++  }
++
+   #previousOrderForMove(tab, detail) {
+-    const group = tab?.group;
+     const previousState = detail?.previousTabState;
++    if (!previousState || !Number.isFinite(previousState.tabIndex)) {
++      return null;
++    }
++    let group = tab?.group;
+     if (
+       !group?.isConnected ||
+-      !previousState ||
+-      previousState.tabGroupId !== group.id ||
+-      !Number.isFinite(previousState.tabIndex)
++      group.id !== previousState.tabGroupId
+     ) {
++      group =
++        [...gBrowser.tabGroups].find(
++          item => item?.isConnected && item.id === previousState.tabGroupId
++        ) || null;
++    }
++    if (!group?.isConnected) {
+       return null;
+     }
+     const groupTabs = [...group.tabs];
+@@ -949,106 +1098,70 @@ class PersonalTabGroupsManager {
+     return [...rest.slice(0, relative), tab, ...rest.slice(relative)];
+   }
+ 
++  #restoreTabPositionFromOrder(group, tab, order) {
++    if (
++      !group?.isConnected ||
++      !tab?.isConnected ||
++      tab.group !== group ||
++      tab.parentNode !== group ||
++      !Array.isArray(order)
++    ) {
++      return false;
++    }
++    const index = order.indexOf(tab);
++    if (index === -1) {
++      return false;
++    }
++    const valid = item =>
++      item?.isConnected && item.group === group && item !== tab;
++    const before = [...order.slice(0, index)].reverse().find(valid) || null;
++    const after = order.slice(index + 1).find(valid) || null;
++    const beforeNode = before
++      ? this.#topLevelGroupChild(group, before)
++      : null;
++    const afterNode = after ? this.#topLevelGroupChild(group, after) : null;
++    let moved = false;
++    this.suppressEvents++;
++    try {
++      if (afterNode && afterNode !== tab && tab.nextSibling !== afterNode) {
++        group.insertBefore(tab, afterNode);
++        moved = true;
++      } else if (
++        !afterNode &&
++        beforeNode &&
++        beforeNode !== tab &&
++        beforeNode.nextSibling !== tab
++      ) {
++        group.insertBefore(tab, beforeNode.nextSibling);
++        moved = true;
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot restore folder tab position", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    if (moved) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++    }
++    return moved;
++  }
++
+   #reconcileStackAfterMove(
+     tab,
+-    { showToast = true, fromDrag = false, previousOrder = null } = {}
++    { fromDrag = false, previousOrder = null } = {}
+   ) {
+     const group = tab?.group;
+     if (!group?.isConnected || !tab?.isConnected) {
+       return;
+     }
+-    const snapshotOrder = previousOrder || [...group.tabs];
+-    const beforeStacks = readGroupStacks(group).map(stack => ({
+-      stack,
+-      tabs: getTabsForStack(group, stack.id),
+-    }));
+-    let joinedStackId = "";
+-    if (fromDrag) {
+-      const groupTabs = [...group.tabs];
+-      const tabIndex = groupTabs.indexOf(tab);
+-      const currentStackId = getTabStackId(tab);
+-      for (const stack of readGroupStacks(group)) {
+-        if (stack.id === currentStackId) {
+-          continue;
+-        }
+-        const members = getTabsForStack(group, stack.id).filter(
+-          member => member !== tab
+-        );
+-        if (members.length < 2) {
+-          continue;
+-        }
+-        const indices = members
+-          .map(member => groupTabs.indexOf(member))
+-          .filter(index => index >= 0);
+-        if (!indices.length) {
+-          continue;
+-        }
+-        const first = Math.min(...indices);
+-        const last = Math.max(...indices);
+-        if (tabIndex > first && tabIndex < last) {
+-          setTabStackId(tab, stack.id);
+-          joinedStackId = stack.id;
+-          break;
+-        }
+-      }
+-    }
+     const stackId = getTabStackId(tab);
+-    if (stackId) {
+-      const stack = lookupStackById(group, stackId);
+-      if (!stack) {
+-        setTabStackId(tab, "");
+-      } else if (fromDrag && stackId !== joinedStackId) {
+-        const members = getTabsForStack(group, stackId);
+-        if (members.length > 1) {
+-          const groupTabs = [...group.tabs];
+-          const index = groupTabs.indexOf(tab);
+-          const previous = groupTabs[index - 1];
+-          const next = groupTabs[index + 1];
+-          const adjacent =
+-            getTabStackId(previous) === stackId ||
+-            getTabStackId(next) === stackId;
+-          if (!adjacent) {
+-            setTabStackId(tab, "");
+-          }
+-        } else if (members.length === 1) {
+-          setTabStackId(tab, "");
+-        }
+-      }
++    if (fromDrag && stackId && lookupStackById(group, stackId)) {
++      this.#restoreTabPositionFromOrder(group, tab, previousOrder);
+     }
+     for (const stack of readGroupStacks(group)) {
+       this.#ensureStackContiguous(group, stack.id);
+     }
+     cleanupGroupStacks(group);
+-    const removed = this.#findRemovedStacks(
+-      group,
+-      beforeStacks.map(item => item.stack)
+-    );
+-    if (removed.length && showToast) {
+-      for (const stack of removed) {
+-        const entry = beforeStacks.find(item => item.stack.id === stack.id);
+-        const tabs = entry?.tabs || [];
+-        const undo =
+-          tabs.some(candidate => candidate?.isConnected) &&
+-          tabs.some(candidate => candidate?.group === group)
+-            ? () => {
+-                if (!group?.isConnected) {
+-                  return;
+-                }
+-                const live = tabs.filter(
+-                  candidate =>
+-                    candidate?.isConnected && candidate.group === group
+-                );
+-                if (!live.length && tab?.isConnected && tab.group === group) {
+-                  live.push(tab);
+-                }
+-                this.#restoreDissolvedStack(group, stack, live, {
+-                  order: snapshotOrder,
+-                });
+-              }
+-            : null;
+-        this.#notifyStackDissolved(stack, undo);
+-      }
+-    }
+     this.#notifyStacksChanged(group);
+   }
+ 
+@@ -2538,7 +2651,17 @@ class PersonalTabGroupsManager {
+   }
+ 
+   #handleTabClose(tab) {
+-    if (!this.initialized || this.suppressEvents) {
++    if (!this.initialized) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (!this.suppressEvents && tab?.group?.isConnected && getTabStackId(tab)) {
++      if (this.#rememberSlotForClosingTab(tab)) {
++        this.sync?.notifyLocalChange();
++        this.ui?.scheduleUpdate();
++      }
++    }
++    if (this.suppressEvents) {
+       this.ui?.scheduleUpdate();
+       return;
+     }
+@@ -2754,9 +2877,14 @@ class PersonalTabGroupsManager {
+         return;
+       }
+       if (this.#isGroupableTab(tab) && !tab.group) {
++        const previousOrder = this._pendingMoveOrders.get(tab) || null;
+         this.#adoptTab(tab);
+         if (tab.group && getTabStackId(tab)) {
+-          this.#reconcileStackAfterMove(tab, { fromDrag: true });
++          this._pendingMoveOrders.delete(tab);
++          this.#reconcileStackAfterMove(tab, {
++            fromDrag: true,
++            previousOrder,
++          });
+         }
+       }
+     };
+@@ -2810,7 +2938,8 @@ class PersonalTabGroupsManager {
+       return;
+     }
+     let activateAfter = false;
+-    if (getTabStackId(tab)) {
++    const previousStackId = getTabStackId(tab);
++    if (previousStackId && !lookupStackById(group, previousStackId)) {
+       setTabStackId(tab, "");
+     }
+     this.suppressEvents++;
+@@ -2859,7 +2988,15 @@ class PersonalTabGroupsManager {
+   }
+ 
+   #handleTabMove(tab, detail = null) {
+-    if (!this.initialized || this.suppressEvents || !tab?.group) {
++    if (!this.initialized || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (!tab?.group) {
++      const pendingOrder = this.#previousOrderForMove(tab, detail);
++      if (pendingOrder) {
++        this._pendingMoveOrders.set(tab, pendingOrder);
++      }
+       this.ui?.scheduleUpdate();
+       return;
+     }
+@@ -2881,13 +3018,19 @@ class PersonalTabGroupsManager {
+       if (this.suppressEvents) {
+         return;
+       }
++      this.ui?.endTabDragCollapse?.();
+       const previousOrder = fromDrag
+         ? this.#previousOrderForMove(tab, detail)
+         : null;
++      const pendingOrder = this._pendingMoveOrders.get(tab) || null;
++      this._pendingMoveOrders.delete(tab);
+       this.suppressEvents++;
+       try {
+         this.#sortPinnedTabs(tab.group);
+-        this.#reconcileStackAfterMove(tab, { fromDrag, previousOrder });
++        this.#reconcileStackAfterMove(tab, {
++          fromDrag,
++          previousOrder: previousOrder || pendingOrder,
++        });
+       } finally {
+         this.suppressEvents--;
+       }
+diff --git a/browser/components/personal/content/personal-tab-stacks.mjs b/browser/components/personal/content/personal-tab-stacks.mjs
+index ee06a5c06c65..26d358a8b2e8 100644
+--- a/browser/components/personal/content/personal-tab-stacks.mjs
++++ b/browser/components/personal/content/personal-tab-stacks.mjs
+@@ -72,12 +72,15 @@ export function normalizeStack(raw, fallback = {}) {
+   if (!id) {
+     return null;
+   }
++  const rawSlot = Number(raw.slot ?? fallback.slot);
+   return {
+     id,
+     label: normalizeStackLabel(raw.label ?? fallback.label ?? ""),
+     color: normalizeStackColor(raw.color ?? fallback.color ?? "blue"),
+     icon: normalizeStackIcon(raw.icon ?? fallback.icon ?? ""),
+     collapsed: Boolean(raw.collapsed ?? fallback.collapsed ?? false),
++    slot:
++      Number.isFinite(rawSlot) && rawSlot >= 0 ? Math.floor(rawSlot) : null,
+   };
+ }
+ 
+@@ -231,19 +234,8 @@ export function cleanupGroupStacks(group) {
+       changed = true;
+     }
+   }
+-  const used = new Set();
+-  for (const tab of [...group.tabs]) {
+-    const id = getTabStackId(tab);
+-    if (id && isStackableTab(tab)) {
+-      used.add(id);
+-    }
+-  }
+-  const filtered = stacks.filter(stack => used.has(stack.id));
+-  if (filtered.length !== stacks.length) {
+-    changed = true;
+-  }
+   if (changed) {
+-    writeStacks(group, filtered);
++    writeStacks(group, stacks);
+   }
+   return changed;
+ }
+diff --git a/browser/components/personal/content/personal-tabs.css b/browser/components/personal/content/personal-tabs.css
+index 96e0a2fc447d..a9744bdfc363 100644
+--- a/browser/components/personal/content/personal-tabs.css
++++ b/browser/components/personal/content/personal-tabs.css
+@@ -432,16 +432,3 @@
+     }
+   }
+ }
+-
+-
+-/* Tab folders: keep the folder outline continuous, without inner separators. */
+-
+-#tabbrowser-tabs[orient="horizontal"] .tabbrowser-tab[personal-stack-edge]:has(+ .tabbrowser-tab[personal-stack-edge]) > .tab-stack::after {
+-  display: none !important;
+-}
+-
+-@media -moz-pref("browser.personal.tabs.style", "square") {
+-  #tabbrowser-tabs[orient="horizontal"] .tabbrowser-tab[personal-stack-edge]:has(+ .tabbrowser-tab[personal-stack-edge]):not([selected], [multiselected]) > .tab-stack > .tab-background {
+-    box-shadow: none !important;
+-  }
+-}
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index f57a4f7a0b8a..792b06bc417b 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -645,5 +645,12 @@ personal-stacks-icon-trash =
+     .aria-label = Trash
+ personal-stacks-menu-move = Move folder to…
+ personal-stacks-move-title = Move folder to…
+-personal-stacks-toast-dissolved = Folder “{ $name }” was dissolved
+-personal-stacks-toast-undo = Undo
++personal-stacks-menu-create = Create folder
++personal-stacks-menu-delete = Delete folder
++personal-stacks-dialog-delete-title = Delete folder “{ $name }”?
++personal-stacks-dialog-delete-empty-title = Delete empty folder?
++personal-stacks-dialog-delete-empty-message = Delete empty folder “{ $name }”?
++personal-stacks-dialog-delete-message = Folder “{ $name }” has { $tabCount } open tabs. What should happen to them?
++personal-stacks-dialog-delete-confirm = Delete folder
++personal-stacks-dialog-delete-leave = Leave tabs outside folder
++personal-stacks-dialog-delete-close = Close tabs and delete folder

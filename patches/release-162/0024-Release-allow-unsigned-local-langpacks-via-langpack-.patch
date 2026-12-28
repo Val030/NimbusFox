@@ -1,0 +1,31 @@
+From 968140ab292ad0c8c3a13badbe012004fbc921b1 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 13:15:09 +0300
+Subject: [PATCH 024/158] Release: allow unsigned local langpacks via langpack
+ signing preference
+
+---
+ .../mozapps/extensions/internal/AddonSettings.sys.mjs  | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/toolkit/mozapps/extensions/internal/AddonSettings.sys.mjs b/toolkit/mozapps/extensions/internal/AddonSettings.sys.mjs
+index 09bb0adc9717..34552c71f340 100644
+--- a/toolkit/mozapps/extensions/internal/AddonSettings.sys.mjs
++++ b/toolkit/mozapps/extensions/internal/AddonSettings.sys.mjs
+@@ -31,7 +31,15 @@ function makeConstant(name, value) {
+ 
+ if (AppConstants.MOZ_REQUIRE_SIGNING && !Cu.isInAutomation) {
+   makeConstant("REQUIRE_SIGNING", true);
+-  makeConstant("LANGPACKS_REQUIRE_SIGNING", true);
++  // Personal Browser: local language packs are built unsigned. Allow the
++  // langpack-specific preference to control signing even in Release builds,
++  // while keeping signing required for all other add-on types.
++  XPCOMUtils.defineLazyPreferenceGetter(
++    AddonSettings,
++    "LANGPACKS_REQUIRE_SIGNING",
++    PREF_LANGPACK_SIGNATURES,
++    true
++  );
+ } else {
+   XPCOMUtils.defineLazyPreferenceGetter(
+     AddonSettings,

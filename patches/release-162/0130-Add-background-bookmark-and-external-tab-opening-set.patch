@@ -1,0 +1,89 @@
+From 5269dd411b8270fb51a47ba76653be4e554e5cae Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 16:46:43 +0300
+Subject: [PATCH 130/158] Add background bookmark and external tab opening
+ settings to NimbusFox
+
+---
+ .../personal/content/personal-sync-prefs.mjs  |  2 ++
+ .../preferences/config/nimbus-fox.mjs         | 22 +++++++++++++++++++
+ browser/locales/en-US/browser/personal.ftl    |  6 +++++
+ 3 files changed, 30 insertions(+)
+
+diff --git a/browser/components/personal/content/personal-sync-prefs.mjs b/browser/components/personal/content/personal-sync-prefs.mjs
+index a96386f42cd0..7b20204829da 100644
+--- a/browser/components/personal/content/personal-sync-prefs.mjs
++++ b/browser/components/personal/content/personal-sync-prefs.mjs
+@@ -9,6 +9,8 @@ const MOZILLA_SYNC_PREF_PREFIX = "services.sync.prefs.sync.";
+ const EXTRA_PREFS = new Set([
+   "browser.uidensity",
+   "browser.tabs.loadUILinkInTab",
++  "browser.tabs.loadUILinkInBackground",
++  "browser.tabs.loadDivertedInBackground",
+   "browser.tabs.insertAfterCurrent",
+   "browser.tabs.insertAfterCurrentExceptPinned",
+   "browser.tabs.selectMRUOnClose",
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 732f876945f0..9b7ba9785718 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -100,6 +100,8 @@ Preferences.addAll([
+   { id: TAB_MIN_WIDTH_PREF, type: "int" },
+   { id: "browser.tabs.insertAfterCurrent", type: "bool" },
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
++  { id: "browser.tabs.loadUILinkInBackground", type: "bool" },
++  { id: "browser.tabs.loadDivertedInBackground", type: "bool" },
+   { id: "browser.tabs.selectMRUOnClose", type: "bool" },
+   { id: "browser.tabs.closeTabByDblclick", type: "bool" },
+   { id: "browser.personal.ui.fontSize", type: "int" },
+@@ -143,6 +145,16 @@ Preferences.addSetting({
+   pref: "browser.tabs.loadUILinkInTab",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabBookmarksInBackground",
++  pref: "browser.tabs.loadUILinkInBackground",
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabDivertedInBackground",
++  pref: "browser.tabs.loadDivertedInBackground",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabSelectLastActiveOnClose",
+   pref: "browser.tabs.selectMRUOnClose",
+@@ -511,6 +523,16 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-tabs-bookmarks-next-to-active",
+         control: "moz-checkbox",
+       },
++      {
++        id: "nimbusFoxTabBookmarksInBackground",
++        l10nId: "personal-nimbusfox-tabs-bookmarks-in-background",
++        control: "moz-checkbox",
++      },
++      {
++        id: "nimbusFoxTabDivertedInBackground",
++        l10nId: "personal-nimbusfox-tabs-diverted-in-background",
++        control: "moz-checkbox",
++      },
+       {
+         id: "nimbusFoxTabSelectLastActiveOnClose",
+         l10nId: "personal-nimbusfox-tabs-select-last-active",
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 79b697417ef4..9998371075b8 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -146,6 +146,12 @@ personal-nimbusfox-tabs-insert-after-current =
+ personal-nimbusfox-tabs-bookmarks-next-to-active =
+     .label = Open bookmarks next to the active tab
+     .description = Clicking a bookmark opens it in a new tab right after the current one. Also applies to history items in the sidebar and Library.
++personal-nimbusfox-tabs-bookmarks-in-background =
++    .label = Open bookmarks in the background
++    .description = New tabs opened from bookmarks and history in the toolbar, sidebar, or Library load without switching to them. Works with “Open bookmarks next to the active tab”.
++personal-nimbusfox-tabs-diverted-in-background =
++    .label = Open external and target="_blank" links in the background
++    .description = Tabs opened from other apps, by target="_blank" links, or by window.open() stay in the background instead of taking focus.
+ personal-nimbusfox-tabs-select-last-active =
+     .label = Switch to the last active tab on close
+     .description = Return to the tab you were on before the closed one instead of the adjacent tab.

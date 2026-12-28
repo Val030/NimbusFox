@@ -1,0 +1,346 @@
+From d8dfe702849429bdc28370b43f02154f443fbe17 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 16:16:07 +0300
+Subject: [PATCH 005/158] Stage 2: add tabbrowser and sessionstore hooks for
+ personal groups
+
+---
+ browser/base/content/main-popupset.js         | 32 +++++++++
+ .../sessionstore/TabAttributes.sys.mjs        |  2 +-
+ .../sessionstore/TabGroupState.sys.mjs        | 21 +++++-
+ .../components/tabbrowser/Tabbrowser.sys.mjs  | 71 ++++++++++++++-----
+ .../tabbrowser/content/tab-context-menu.js    | 27 +++----
+ .../tabbrowser/content/tabgroup.mjs           | 26 ++++---
+ 6 files changed, 138 insertions(+), 41 deletions(-)
+
+diff --git a/browser/base/content/main-popupset.js b/browser/base/content/main-popupset.js
+index 52b8ef2f5483..b1ffd1d33cdc 100644
+--- a/browser/base/content/main-popupset.js
++++ b/browser/base/content/main-popupset.js
+@@ -92,6 +92,14 @@ document.addEventListener(
+           );
+           break;
+         case "context_pinTab":
++          if (
++            window.PersonalTabGroups?.setTabsPinned(
++              TabContextMenu.contextTabs,
++              true
++            )
++          ) {
++            break;
++          }
+           gBrowser.pinTab(TabContextMenu.contextTab, {
+             metricsContext: lazy.TabMetrics.userTriggeredContext(
+               lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
+@@ -99,6 +107,14 @@ document.addEventListener(
+           });
+           break;
+         case "context_unpinTab":
++          if (
++            window.PersonalTabGroups?.setTabsPinned(
++              TabContextMenu.contextTabs,
++              false
++            )
++          ) {
++            break;
++          }
+           gBrowser.unpinTab(TabContextMenu.contextTab, {
+             metricsContext: lazy.TabMetrics.userTriggeredContext(
+               lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
+@@ -106,6 +122,14 @@ document.addEventListener(
+           });
+           break;
+         case "context_pinSelectedTabs":
++          if (
++            window.PersonalTabGroups?.setTabsPinned(
++              TabContextMenu.contextTabs,
++              true
++            )
++          ) {
++            break;
++          }
+           gBrowser.pinMultiSelectedTabs({
+             metricsContext: lazy.TabMetrics.userTriggeredContext(
+               lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
+@@ -113,6 +137,14 @@ document.addEventListener(
+           });
+           break;
+         case "context_unpinSelectedTabs":
++          if (
++            window.PersonalTabGroups?.setTabsPinned(
++              TabContextMenu.contextTabs,
++              false
++            )
++          ) {
++            break;
++          }
+           gBrowser.unpinMultiSelectedTabs({
+             metricsContext: lazy.TabMetrics.userTriggeredContext(
+               lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
+diff --git a/browser/components/sessionstore/TabAttributes.sys.mjs b/browser/components/sessionstore/TabAttributes.sys.mjs
+index f5a5f83ded3b..57caca3b97aa 100644
+--- a/browser/components/sessionstore/TabAttributes.sys.mjs
++++ b/browser/components/sessionstore/TabAttributes.sys.mjs
+@@ -3,7 +3,7 @@
+  * You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ // Tab attributes which are persisted & restored by SessionStore.
+-const PERSISTED_ATTRIBUTES = ["customizemode"];
++const PERSISTED_ATTRIBUTES = ["customizemode", "personal-pinned"];
+ 
+ // A set of tab attributes to persist. We will read a given list of tab
+ // attributes when collecting tab data and will re-set those attributes when
+diff --git a/browser/components/sessionstore/TabGroupState.sys.mjs b/browser/components/sessionstore/TabGroupState.sys.mjs
+index cc64fa43f5e1..ca4796e61039 100644
+--- a/browser/components/sessionstore/TabGroupState.sys.mjs
++++ b/browser/components/sessionstore/TabGroupState.sys.mjs
+@@ -18,6 +18,14 @@
+  *   User-selected color name for the tab group's label/icons.
+  * @property {boolean} collapsed
+  *   Whether the tab group is collapsed or expanded in the tab strip.
++ * @property {boolean} [personalActive]
++ *   Whether this group is the active personal group workspace.
++ * @property {boolean} [personalPinnedToPanel]
++ *   Whether this group is shown as a chip on the horizontal panel.
++ * @property {boolean} [personalCloud]
++ *   Reserved: whether this group is linked to a cloud account.
++ * @property {string} [personalCloudId]
++ *   Reserved: remote identifier of the cloud-linked group.
+  * @property {boolean} [saveOnWindowClose]
+  *   Whether the tab group is to be saved when its window closes. Left out of
+  *   the abbreviated state handed to external callers.
+@@ -92,13 +100,24 @@ class _TabGroupState {
+    *   Serialized tab group data
+    */
+   collect(tabGroup) {
+-    return {
++    let data = {
+       id: tabGroup.id,
+       name: tabGroup.label,
+       color: tabGroup.color,
+       collapsed: tabGroup.collapsed,
++      personalActive: tabGroup.hasAttribute("personal-active"),
++      personalPinnedToPanel:
++        tabGroup.getAttribute("personal-pinned-to-panel") !== "false",
+       saveOnWindowClose: tabGroup.saveOnWindowClose,
+     };
++    if (tabGroup.hasAttribute("personal-cloud")) {
++      data.personalCloud = true;
++    }
++    let cloudId = tabGroup.getAttribute("personal-cloud-id");
++    if (cloudId) {
++      data.personalCloudId = cloudId;
++    }
++    return data;
+   }
+ 
+   /**
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 6787ab6028be..765a72c41637 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4278,9 +4278,13 @@ export class Tabbrowser {
+    * @returns {MozTabbrowserTabGroup}
+    */
+   #createTabGroup(id, color, collapsed, label = "", adopting = false) {
+-    let group = this.document.createXULElement("tab-group", {
+-      is: "tab-group",
+-    });
++    let group = /** @type {MozTabbrowserTabGroup} */ (
++      this.document.createXULElement("tab-group", {
++        is: "tab-group",
++      })
++    );
++    // Tab groups are kept in the DOM even when empty.
++    group.setAttribute("personal-keep-empty", "true");
+     group.id = id;
+     group.collapsed = collapsed;
+     group.color = color;
+@@ -4289,6 +4293,28 @@ export class Tabbrowser {
+     return group;
+   }
+ 
++  #createPersonalGroupFromStateData(stateData) {
++    let group = this.#createTabGroup(
++      stateData.id,
++      stateData.color,
++      stateData.collapsed,
++      stateData.name
++    );
++    if (stateData.personalActive) {
++      group.setAttribute("personal-active", "true");
++    }
++    if (stateData.personalPinnedToPanel === false) {
++      group.setAttribute("personal-pinned-to-panel", "false");
++    }
++    if (stateData.personalCloud) {
++      group.setAttribute("personal-cloud", "true");
++    }
++    if (stateData.personalCloudId) {
++      group.setAttribute("personal-cloud-id", stateData.personalCloudId);
++    }
++    return group;
++  }
++
+   /**
+    * Adds a new tab group.
+    *
+@@ -4322,16 +4348,18 @@ export class Tabbrowser {
+       label = "",
+       insertBefore = null,
+       adopting = false,
++      allowEmpty = false,
+       metricsContext = this.TabMetrics.UNKNOWN_CONTEXT,
+     } = {}
+   ) {
+     if (
+-      !tabsAndSplitViews?.length ||
+-      tabsAndSplitViews.some(
+-        tabOrSplitView =>
+-          !Tabbrowser.isTab(tabOrSplitView) &&
+-          !Tabbrowser.isSplitViewWrapper(tabOrSplitView)
+-      )
++      (!tabsAndSplitViews?.length && !allowEmpty) ||
++      (tabsAndSplitViews?.length &&
++        tabsAndSplitViews.some(
++          tabOrSplitView =>
++            !Tabbrowser.isTab(tabOrSplitView) &&
++            !Tabbrowser.isSplitViewWrapper(tabOrSplitView)
++        ))
+     ) {
+       throw new Error("Cannot create tab group with zero tabs or split views");
+     }
+@@ -4349,11 +4377,11 @@ export class Tabbrowser {
+     }
+     let group = this.#createTabGroup(id, color, false, label, adopting);
+     this.tabContainer.insertBefore(group, insertBefore?.group ?? insertBefore);
+-    group.addTabs(tabsAndSplitViews, metricsContext);
++    group.addTabs(tabsAndSplitViews ?? [], metricsContext);
+ 
+     // Bail out if the group is empty at this point. This can happen if all
+     // provided tabs are pinned and therefore cannot be grouped.
+-    if (!group.tabs.length) {
++    if (!group.tabs.length && !allowEmpty) {
+       group.remove();
+       return null;
+     }
+@@ -5218,11 +5246,8 @@ export class Tabbrowser {
+         // if this is the first time encountering a tab group, create its
+         // DOM node once and place it in the tabs bar fragment
+         if (!tabGroup.node) {
+-          tabGroup.node = this.#createTabGroup(
+-            tabGroup.stateData.id,
+-            tabGroup.stateData.color,
+-            tabGroup.stateData.collapsed,
+-            tabGroup.stateData.name
++          tabGroup.node = this.#createPersonalGroupFromStateData(
++            tabGroup.stateData
+           );
+           tabsFragment.appendChild(tabGroup.node);
+         }
+@@ -5251,6 +5276,16 @@ export class Tabbrowser {
+       tab.initialize();
+     }
+ 
++    // Restore empty tab groups too.
++    for (const tabGroup of tabGroupWorkingData.values()) {
++      if (!tabGroup.node) {
++        tabGroup.node = this.#createPersonalGroupFromStateData(
++          tabGroup.stateData
++        );
++        tabsFragment.appendChild(tabGroup.node);
++      }
++    }
++
+     // inject the top-level tab and tab group DOM nodes
+     this.tabContainer.appendChild(tabsFragment);
+ 
+@@ -6573,6 +6608,10 @@ export class Tabbrowser {
+       isLastTab ||
+       aTab.pinned ||
+       !isVisibleTab ||
++      // Personal tab groups hide inactive groups and show per-group pinned
++      // tabs with fixed widths; skip the native closing animation so tab
++      // removal always completes synchronously for grouped tabs.
++      aTab.group?.hasAttribute("personal-keep-empty") ||
+       this._removingTabs.size >
+         3 /* don't want lots of concurrent animations */ ||
+       !aTab.hasAttribute(
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index 068b070c96b0..cf4d291f18d2 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -881,21 +881,24 @@ var TabContextMenu = {
+     let hasAboutOpenTabsTab = this.contextTabs.some(
+       t => t.linkedBrowser.currentURI.spec === "about:opentabs"
+     );
+-    let contextPinTab = document.getElementById("context_pinTab");
++    let isPersonalPinned = tab =>
++      tab.hasAttribute("personal-pinned") || tab.pinned;
++    let contextPinTab = byId("context_pinTab");
+     contextPinTab.hidden =
+-      this.contextTab.pinned || this.multiselected || hasAboutOpenTabsTab;
+-    let contextUnpinTab = document.getElementById("context_unpinTab");
+-    contextUnpinTab.hidden = !this.contextTab.pinned || this.multiselected;
+-    let contextPinSelectedTabs = document.getElementById(
+-      "context_pinSelectedTabs"
+-    );
++      isPersonalPinned(this.contextTab) ||
++      this.multiselected ||
++      hasAboutOpenTabsTab;
++    let contextUnpinTab = byId("context_unpinTab");
++    contextUnpinTab.hidden =
++      !isPersonalPinned(this.contextTab) || this.multiselected;
++    let contextPinSelectedTabs = byId("context_pinSelectedTabs");
+     contextPinSelectedTabs.hidden =
+-      this.contextTab.pinned || !this.multiselected || hasAboutOpenTabsTab;
+-    let contextUnpinSelectedTabs = document.getElementById(
+-      "context_unpinSelectedTabs"
+-    );
++      isPersonalPinned(this.contextTab) ||
++      !this.multiselected ||
++      hasAboutOpenTabsTab;
++    let contextUnpinSelectedTabs = byId("context_unpinSelectedTabs");
+     contextUnpinSelectedTabs.hidden =
+-      !this.contextTab.pinned || !this.multiselected;
++      !isPersonalPinned(this.contextTab) || !this.multiselected;
+ 
+     // Build Ask Chat items. The classic layout shows the full ask-chat submenu
+     // (#context_askChat); the alt layout shows only a flat "Summarize Page" item
+diff --git a/browser/components/tabbrowser/content/tabgroup.mjs b/browser/components/tabbrowser/content/tabgroup.mjs
+index ed39d6fad829..74177ce6adfe 100644
+--- a/browser/components/tabbrowser/content/tabgroup.mjs
++++ b/browser/components/tabbrowser/content/tabgroup.mjs
+@@ -257,17 +257,21 @@ export class MozTabbrowserTabGroup extends MozXULElement {
+     if (!this.#tabChangeObserver) {
+       this.#tabChangeObserver = new window.MutationObserver(mutations => {
+         if (!this.tabs.length) {
+-          this.dispatchEvent(
+-            new CustomEvent("TabGroupRemoved", {
+-              bubbles: true,
+-              detail: { adopting: this.#removedByAdoption },
+-            })
+-          );
+-          this.remove();
+-          Services.obs.notifyObservers(
+-            /** @type {nsISupports} */ (this),
+-            "browser-tabgroup-removed-from-dom"
+-          );
++          if (!this.hasAttribute("personal-keep-empty")) {
++            this.dispatchEvent(
++              new CustomEvent("TabGroupRemoved", {
++                bubbles: true,
++                detail: { adopting: this.#removedByAdoption },
++              })
++            );
++            this.remove();
++            Services.obs.notifyObservers(
++              /** @type {nsISupports} */ (this),
++              "browser-tabgroup-removed-from-dom"
++            );
++          } else {
++            this.hasActiveTab = false;
++          }
+         } else {
+           let tabs = this.tabs;
+           let tabCount = tabs.length;

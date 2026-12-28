@@ -1,0 +1,732 @@
+From c598095ebf292b83ffca539685c60b52db4c9fa2 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 21 Dec 2026 00:39:23 +0300
+Subject: [PATCH 069/158] Add tab suspension with auto timer, manual menu
+ action and settings
+
+---
+ browser/app/profile/firefox.js                |   5 +
+ browser/base/content/browser-main.js          |   1 +
+ browser/base/content/main-popupset.inc.xhtml  |   3 +
+ .../personal/content/personal-suspended.svg   |   6 +
+ .../content/personal-tab-suspension.mjs       | 393 ++++++++++++++++++
+ .../personal/content/personal-tabs.css        |  31 ++
+ browser/components/personal/jar.mn            |   2 +
+ .../preferences/config/nimbus-fox.mjs         |  86 ++++
+ browser/components/preferences/preferences.js |   1 +
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |  15 +-
+ browser/locales/en-US/browser/personal.ftl    |  25 ++
+ 11 files changed, 567 insertions(+), 1 deletion(-)
+ create mode 100644 browser/components/personal/content/personal-suspended.svg
+ create mode 100644 browser/components/personal/content/personal-tab-suspension.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index f1a6dfbecc6b..7b4719cb5779 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1227,6 +1227,11 @@ pref("browser.personal.tabs.style", "classic");
+ // Protect pinned tabs (native and personal-group pinned) from wheel/Ctrl+W.
+ pref("browser.personal.tabs.protectPinned", true);
+ 
++// Personal browser: automatic/manual suspension of inactive tabs.
++pref("browser.personal.tabs.suspend.enabled", true);
++pref("browser.personal.tabs.suspend.timeoutMinutes", 30);
++pref("browser.personal.tabs.suspend.protectPinned", true);
++
+ // Personal browser: native mouse gestures.
+ pref("browser.personal.gestures.enabled", true);
+ pref("browser.personal.gestures.nativeHook", true);
+diff --git a/browser/base/content/browser-main.js b/browser/base/content/browser-main.js
+index 51531e6d8d00..1c7d9ec9caf5 100644
+--- a/browser/base/content/browser-main.js
++++ b/browser/base/content/browser-main.js
+@@ -27,6 +27,7 @@
+   ChromeUtils.importESModule("chrome://browser/content/tabbrowser/tabs.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/tabbrowser/tabsplitview.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-tab-groups.mjs", { global: "current" });
++  ChromeUtils.importESModule("chrome://browser/content/personal/personal-tab-suspension.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-mouse-gestures.mjs", { global: "current" });
+   Services.scriptloader.loadSubScript("chrome://browser/content/places/places-menupopup.js", this);
+   Services.scriptloader.loadSubScript("chrome://browser/content/search/autocomplete-popup.js", this);
+diff --git a/browser/base/content/main-popupset.inc.xhtml b/browser/base/content/main-popupset.inc.xhtml
+index 35ed71bc7a36..4d980d90961e 100644
+--- a/browser/base/content/main-popupset.inc.xhtml
++++ b/browser/base/content/main-popupset.inc.xhtml
+@@ -80,6 +80,9 @@
+               data-lazy-l10n-id="tab-context-unload-n-tabs"
+               data-l10n-args='{"tabCount": 1}'
+               data-alt-l10n-id="tab-context-unload-tabs"/>
++    <menuitem id="context_personalSuspendTab"
++              data-l10n-id="personal-tab-context-suspend"
++              hidden="true"/>
+     <menuitem id="context_duplicateTab" data-lazy-l10n-id="duplicate-tab" data-alt-l10n-id="duplicate-tab2"/>
+     <menuitem id="context_duplicateTabs" data-lazy-l10n-id="duplicate-tabs" data-alt-l10n-id="duplicate-tabs2"/>
+     <menuitem id="context_togglePrivateTab" data-l10n-id="personal-tab-context-toggle-private" data-l10n-args='{"isPrivate": false}'/>
+diff --git a/browser/components/personal/content/personal-suspended.svg b/browser/components/personal/content/personal-suspended.svg
+new file mode 100644
+index 000000000000..8815aeec8071
+--- /dev/null
++++ b/browser/components/personal/content/personal-suspended.svg
+@@ -0,0 +1,6 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
++  <path fill="context-fill" d="M10.7 1.3a6.9 6.9 0 1 0 4.2 10.6 5.8 5.8 0 0 1-4.2-10.6Z"/>
++</svg>
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+new file mode 100644
+index 000000000000..f23d51c4ed82
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -0,0 +1,393 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* global Services */
++
++import { isPrivateTab } from "chrome://browser/content/personal/personal-containers.mjs";
++
++const lazy = {};
++ChromeUtils.defineESModuleGetters(lazy, {
++  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
++  webrtcUI: "resource:///modules/webrtcUI.sys.mjs",
++});
++
++export const PREF_TAB_SUSPEND_ENABLED = "browser.personal.tabs.suspend.enabled";
++export const PREF_TAB_SUSPEND_TIMEOUT =
++  "browser.personal.tabs.suspend.timeoutMinutes";
++export const PREF_TAB_SUSPEND_PROTECT_PINNED =
++  "browser.personal.tabs.suspend.protectPinned";
++
++export const ATTR_TAB_SUSPENDED = "personal-suspended";
++
++const ALLOWED_TIMEOUT_MINUTES = [5, 15, 30, 60];
++const DEFAULT_TIMEOUT_MINUTES = 30;
++const SCAN_INTERVAL_MS = 30_000;
++const SUSPEND_MENU_ID = "context_personalSuspendTab";
++const NATIVE_UNLOAD_MENU_ID = "context_unloadTab";
++
++export function normalizeTabSuspendTimeout(value) {
++  const minutes = Number.parseInt(value, 10);
++  return ALLOWED_TIMEOUT_MINUTES.includes(minutes)
++    ? minutes
++    : DEFAULT_TIMEOUT_MINUTES;
++}
++
++export class PersonalTabSuspensionManager {
++  constructor(win) {
++    this.win = win;
++    this._timer = 0;
++    this._menuCandidates = [];
++    this._initialized = false;
++    this._onTabSelect = null;
++    this._onTabAttrModified = null;
++    this._onPopupShowing = null;
++    this._onMenuCommand = null;
++    this._onUnload = null;
++  }
++
++  get gBrowser() {
++    return this.win.gBrowser;
++  }
++
++  get document() {
++    return this.win.document;
++  }
++
++  get enabled() {
++    try {
++      return Services.prefs.getBoolPref(PREF_TAB_SUSPEND_ENABLED, true);
++    } catch (error) {
++      return true;
++    }
++  }
++
++  get timeoutMinutes() {
++    try {
++      return normalizeTabSuspendTimeout(
++        Services.prefs.getIntPref(
++          PREF_TAB_SUSPEND_TIMEOUT,
++          DEFAULT_TIMEOUT_MINUTES
++        )
++      );
++    } catch (error) {
++      return DEFAULT_TIMEOUT_MINUTES;
++    }
++  }
++
++  get protectPinned() {
++    try {
++      return Services.prefs.getBoolPref(PREF_TAB_SUSPEND_PROTECT_PINNED, true);
++    } catch (error) {
++      return true;
++    }
++  }
++
++  init() {
++    if (this._initialized || this.win.closed || !this.gBrowser) {
++      return;
++    }
++    this._initialized = true;
++
++    const tabContainer = this.gBrowser.tabContainer;
++    this._onTabSelect = () => this.#handleTabSelected();
++    this._onTabAttrModified = event =>
++      this.#handleTabAttrModified(event.target);
++    tabContainer.addEventListener("TabSelect", this._onTabSelect);
++    tabContainer.addEventListener("TabAttrModified", this._onTabAttrModified);
++
++    const popup = this.document.getElementById("tabContextMenu");
++    if (popup) {
++      this._onPopupShowing = event => this.#updateContextMenu(event.target);
++      popup.addEventListener("popupshowing", this._onPopupShowing);
++      const menuItem = this.document.getElementById(SUSPEND_MENU_ID);
++      if (menuItem) {
++        this._onMenuCommand = () => {
++          const candidates = this._menuCandidates;
++          this._menuCandidates = [];
++          this.suspendTabs(candidates, { manual: true });
++        };
++        menuItem.addEventListener("command", this._onMenuCommand);
++      }
++    }
++
++    this.#cleanupStaleMarkers();
++    this._timer = this.win.setInterval(() => {
++      this.suspendInactiveTabs();
++    }, SCAN_INTERVAL_MS);
++    this._onUnload = () => this.destroy();
++    this.win.addEventListener("unload", this._onUnload, { once: true });
++  }
++
++  destroy() {
++    if (this._timer) {
++      this.win.clearInterval(this._timer);
++      this._timer = 0;
++    }
++    const tabContainer = this.gBrowser?.tabContainer;
++    if (tabContainer) {
++      tabContainer.removeEventListener("TabSelect", this._onTabSelect);
++      tabContainer.removeEventListener("TabAttrModified", this._onTabAttrModified);
++    }
++    const popup = this.document.getElementById("tabContextMenu");
++    if (popup && this._onPopupShowing) {
++      popup.removeEventListener("popupshowing", this._onPopupShowing);
++    }
++    const menuItem = this.document.getElementById(SUSPEND_MENU_ID);
++    if (menuItem && this._onMenuCommand) {
++      menuItem.removeEventListener("command", this._onMenuCommand);
++    }
++    this.win.removeEventListener("unload", this._onUnload);
++    this._initialized = false;
++    this._menuCandidates = [];
++  }
++
++  #cleanupStaleMarkers() {
++    for (const tab of this.gBrowser.tabs) {
++      if (
++        tab.hasAttribute(ATTR_TAB_SUSPENDED) &&
++        !tab.hasAttribute("pending")
++      ) {
++        tab.removeAttribute(ATTR_TAB_SUSPENDED);
++      }
++    }
++  }
++
++  #handleTabSelected() {
++    const tab = this.gBrowser.selectedTab;
++    if (tab?.hasAttribute(ATTR_TAB_SUSPENDED)) {
++      tab.removeAttribute(ATTR_TAB_SUSPENDED);
++    }
++  }
++
++  #handleTabAttrModified(tab) {
++    if (
++      tab?.hasAttribute(ATTR_TAB_SUSPENDED) &&
++      !tab.hasAttribute("pending")
++    ) {
++      tab.removeAttribute(ATTR_TAB_SUSPENDED);
++    }
++  }
++
++  #getContextTabs(popup) {
++    const trigger = popup.triggerNode;
++    const triggerTab =
++      trigger?.tab || trigger?.closest?.("tab") || trigger?._personalTab;
++    if (triggerTab) {
++      return triggerTab.multiselected
++        ? [...this.gBrowser.selectedTabs]
++        : [triggerTab];
++    }
++    const contextMenu = this.win.TabContextMenu;
++    if (contextMenu?.contextTabs?.length) {
++      return [...contextMenu.contextTabs];
++    }
++    return this.gBrowser.selectedTab ? [this.gBrowser.selectedTab] : [];
++  }
++
++  #updateContextMenu(popup) {
++    const nativeUnload = this.document.getElementById(NATIVE_UNLOAD_MENU_ID);
++    if (nativeUnload) {
++      nativeUnload.hidden = true;
++    }
++    const menuItem = this.document.getElementById(SUSPEND_MENU_ID);
++    if (!menuItem) {
++      return;
++    }
++    const tabs = this.#getContextTabs(popup);
++    const candidates = tabs.filter(tab =>
++      this.canSuspendTab(tab, { manual: true })
++    );
++    this._menuCandidates = candidates;
++    menuItem.hidden = !candidates.length;
++    menuItem.disabled = !candidates.length;
++    const l10nId =
++      tabs.length > 1
++        ? "personal-tab-context-suspend-selected"
++        : "personal-tab-context-suspend";
++    if (menuItem.getAttribute("data-l10n-id") !== l10nId) {
++      menuItem.setAttribute("data-l10n-id", l10nId);
++    }
++  }
++
++  #findReplacementTab(tab, exclude = []) {
++    const excluded = new Set([tab, ...exclude]);
++    return (
++      this.gBrowser.visibleTabs.find(
++        candidate =>
++          candidate?.isConnected &&
++          !excluded.has(candidate) &&
++          !candidate.closing &&
++          !candidate.hidden &&
++          !candidate.selected &&
++          candidate.group === tab.group &&
++          !candidate.hasAttribute(ATTR_TAB_SUSPENDED) &&
++          !candidate.hasAttribute("pending") &&
++          candidate !== this.win.FirefoxViewHandler?.tab
++      ) || null
++    );
++  }
++
++  canSuspendTab(tab, { manual = false, exclude = [] } = {}) {
++    if (!tab || !tab.isConnected || tab.closing) {
++      return false;
++    }
++    if (
++      tab.hasAttribute(ATTR_TAB_SUSPENDED) ||
++      tab.hasAttribute("pending") ||
++      tab.hasAttribute("discarded")
++    ) {
++      return false;
++    }
++    const browser = tab.linkedBrowser;
++    if (!browser?.isConnected || !browser.isRemoteBrowser) {
++      return false;
++    }
++    if (isPrivateTab(tab) || lazy.PrivateBrowsingUtils.isBrowserPrivate(browser)) {
++      return false;
++    }
++    if (this.protectPinned && (tab.pinned || tab.hasAttribute("personal-pinned"))) {
++      return false;
++    }
++    if (tab.undiscardable) {
++      return false;
++    }
++    const url = browser.currentURI?.spec || "";
++    if (!/^(https?|file|ftp):/i.test(url)) {
++      return false;
++    }
++    if (tab.soundPlaying || tab.hasAttribute("soundplaying")) {
++      return false;
++    }
++    if (tab.pictureinpicture || tab.hasAttribute("pictureinpicture")) {
++      return false;
++    }
++    if (tab.hasAttribute("sharing")) {
++      return false;
++    }
++    try {
++      if (
++        lazy.webrtcUI.browserHasStreams(browser) ||
++        browser.browsingContext?.currentWindowGlobal?.hasActivePeerConnections()
++      ) {
++        return false;
++      }
++    } catch (error) {
++      // If we cannot determine sharing state, prefer not to suspend.
++      return false;
++    }
++    if (tab.hasAttribute("busy") || browser.webProgress?.isLoadingDocument) {
++      return false;
++    }
++    if (tab.splitview?.hasActiveTab) {
++      return false;
++    }
++    if (tab.selected) {
++      if (!manual) {
++        return false;
++      }
++      if (!this.#findReplacementTab(tab, exclude)) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  async suspendTab(tab, { manual = false, exclude = [] } = {}) {
++    if (!this.canSuspendTab(tab, { manual, exclude })) {
++      return false;
++    }
++    if (tab.selected) {
++      const replacement = this.#findReplacementTab(tab, exclude);
++      if (!replacement) {
++        return false;
++      }
++      this.gBrowser.selectedTab = replacement;
++      if (tab.selected) {
++        return false;
++      }
++    }
++    try {
++      await this.gBrowser.prepareDiscardBrowser(tab);
++    } catch (error) {
++      // Flushing tab state is best-effort; discardBrowser re-checks eligibility.
++    }
++    if (
++      !tab.isConnected ||
++      tab.closing ||
++      tab.selected ||
++      tab.hasAttribute(ATTR_TAB_SUSPENDED) ||
++      tab.hasAttribute("pending")
++    ) {
++      return false;
++    }
++    let discarded = false;
++    try {
++      discarded = this.gBrowser.discardBrowser(tab, {
++        forceDiscard: false,
++        renderDiscarded: true,
++      });
++    } catch (error) {
++      discarded = false;
++    }
++    if (!discarded) {
++      return false;
++    }
++    tab.setAttribute(ATTR_TAB_SUSPENDED, "true");
++    return true;
++  }
++
++  async suspendTabs(tabs, { manual = false } = {}) {
++    const list = [...new Set(tabs || [])];
++    const suspended = [];
++    for (const tab of list) {
++      if (await this.suspendTab(tab, { manual, exclude: list })) {
++        suspended.push(tab);
++      }
++    }
++    return suspended;
++  }
++
++  async suspendInactiveTabs(now = Date.now()) {
++    if (!this.enabled || this.win.closed) {
++      return [];
++    }
++    const timeoutMs = this.timeoutMinutes * 60 * 1000;
++    const candidates = [];
++    for (const tab of this.gBrowser.tabs) {
++      if (now - tab.lastAccessed < timeoutMs) {
++        continue;
++      }
++      if (!this.canSuspendTab(tab)) {
++        continue;
++      }
++      candidates.push(tab);
++    }
++    return this.suspendTabs(candidates);
++  }
++}
++
++function initPersonalTabSuspension() {
++  if (window.PersonalTabSuspension || window.closed || !window.gBrowser) {
++    return;
++  }
++  const manager = new PersonalTabSuspensionManager(window);
++  window.PersonalTabSuspension = manager;
++  manager.init();
++}
++
++function schedulePersonalTabSuspensionInit() {
++  Promise.resolve(window.delayedStartupPromise)
++    .then(() => initPersonalTabSuspension())
++    .catch(error => {
++      console.error("PersonalTabSuspension: init failed", error);
++    });
++}
++
++if (document.readyState === "complete") {
++  schedulePersonalTabSuspensionInit();
++} else {
++  window.addEventListener("load", schedulePersonalTabSuspensionInit, {
++    once: true,
++  });
++}
+diff --git a/browser/components/personal/content/personal-tabs.css b/browser/components/personal/content/personal-tabs.css
+index 36c130b6cc25..cdfc0a79030b 100644
+--- a/browser/components/personal/content/personal-tabs.css
++++ b/browser/components/personal/content/personal-tabs.css
+@@ -125,6 +125,37 @@
+   }
+ }
+ 
++/* Personal browser: suspended (discarded) tabs. */
++.tabbrowser-tab[personal-suspended] .tab-icon-image {
++  opacity: 0.5;
++  filter: grayscale(100%);
++}
++
++.tabbrowser-tab[personal-suspended]:not([selected]) .tab-label {
++  opacity: 0.6;
++}
++
++.tabbrowser-tab[personal-suspended] .tab-icon-stack {
++  position: relative;
++}
++
++.tabbrowser-tab[personal-suspended] .tab-icon-stack::after {
++  content: "";
++  position: absolute;
++  inset-inline-end: -2px;
++  inset-block-end: -2px;
++  width: 11px;
++  height: 11px;
++  background-image: url("chrome://browser/content/personal/personal-suspended.svg");
++  background-repeat: no-repeat;
++  background-position: center;
++  background-size: 11px 11px;
++  -moz-context-properties: fill;
++  fill: currentColor;
++  opacity: 0.9;
++  pointer-events: none;
++}
++
+ @media -moz-pref("browser.personal.tabs.style", "square") {
+   :root {
+     --tab-border-radius: 0px;
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index c5b3711b6c5d..1d130ef27d87 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -4,6 +4,8 @@
+ 
+ browser.jar:
+   content/browser/personal/personal-tab-groups.mjs       (content/personal-tab-groups.mjs)
++  content/browser/personal/personal-tab-suspension.mjs   (content/personal-tab-suspension.mjs)
++  content/browser/personal/personal-suspended.svg        (content/personal-suspended.svg)
+   content/browser/personal/personal-containers.mjs       (content/personal-containers.mjs)
+   content/browser/personal/personal-private-tabs.mjs     (content/personal-private-tabs.mjs)
+   content/browser/personal/personal-groups-ui.mjs        (content/personal-groups-ui.mjs)
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index ec2d1755bd39..e350a629dfa5 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -41,9 +41,27 @@ const TAB_MIN_WIDTH_NO_SHRINK = 225;
+ const TAB_MIN_WIDTH_MIN = 50;
+ const TAB_MIN_WIDTH_MAX = 225;
+ 
++const PREF_TAB_SUSPEND_ENABLED = "browser.personal.tabs.suspend.enabled";
++const PREF_TAB_SUSPEND_TIMEOUT =
++  "browser.personal.tabs.suspend.timeoutMinutes";
++const PREF_TAB_SUSPEND_PROTECT_PINNED =
++  "browser.personal.tabs.suspend.protectPinned";
++const TAB_SUSPEND_TIMEOUT_DEFAULT = 30;
++const TAB_SUSPEND_TIMEOUTS = [5, 15, 30, 60];
++
++function normalizeTabSuspendTimeout(value) {
++  const minutes = Number.parseInt(value, 10);
++  return TAB_SUSPEND_TIMEOUTS.includes(minutes)
++    ? minutes
++    : TAB_SUSPEND_TIMEOUT_DEFAULT;
++}
++
+ Preferences.addAll([
+   { id: "browser.personal.tabs.style", type: "string" },
+   { id: "browser.personal.tabs.protectPinned", type: "bool" },
++  { id: PREF_TAB_SUSPEND_ENABLED, type: "bool" },
++  { id: PREF_TAB_SUSPEND_TIMEOUT, type: "int" },
++  { id: PREF_TAB_SUSPEND_PROTECT_PINNED, type: "bool" },
+   { id: TAB_MIN_WIDTH_PREF, type: "int" },
+   { id: "browser.tabs.insertAfterCurrent", type: "bool" },
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+@@ -91,6 +109,35 @@ Preferences.addSetting({
+   pref: "browser.personal.tabs.protectPinned",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendEnabled",
++  pref: PREF_TAB_SUSPEND_ENABLED,
++});
++
++const TAB_SUSPEND_DEP_IDS = ["nimbusFoxTabSuspendEnabled"];
++const tabSuspendDependentsDisabled = ({ nimbusFoxTabSuspendEnabled }) =>
++  !nimbusFoxTabSuspendEnabled.value;
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendTimeout",
++  pref: PREF_TAB_SUSPEND_TIMEOUT,
++  deps: TAB_SUSPEND_DEP_IDS,
++  disabled: tabSuspendDependentsDisabled,
++  get(value) {
++    return String(normalizeTabSuspendTimeout(value ?? TAB_SUSPEND_TIMEOUT_DEFAULT));
++  },
++  set(value) {
++    return normalizeTabSuspendTimeout(value);
++  },
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendProtectPinned",
++  pref: PREF_TAB_SUSPEND_PROTECT_PINNED,
++  deps: TAB_SUSPEND_DEP_IDS,
++  disabled: tabSuspendDependentsDisabled,
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxAutoplay",
+   pref: "media.autoplay.default",
+@@ -364,6 +411,45 @@ SettingGroupManager.registerGroups({
+       },
+     ],
+   },
++  nimbusFoxTabSuspend: {
++    l10nId: "personal-nimbusfox-tab-suspend-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxTabSuspendEnabled",
++        l10nId: "personal-nimbusfox-tab-suspend-enabled",
++        control: "moz-checkbox",
++      },
++      {
++        id: "nimbusFoxTabSuspendTimeout",
++        l10nId: "personal-nimbusfox-tab-suspend-timeout",
++        control: "moz-select",
++        options: [
++          {
++            value: "5",
++            l10nId: "personal-tab-suspend-timeout-5",
++          },
++          {
++            value: "15",
++            l10nId: "personal-tab-suspend-timeout-15",
++          },
++          {
++            value: "30",
++            l10nId: "personal-tab-suspend-timeout-30",
++          },
++          {
++            value: "60",
++            l10nId: "personal-tab-suspend-timeout-60",
++          },
++        ],
++      },
++      {
++        id: "nimbusFoxTabSuspendProtectPinned",
++        l10nId: "personal-nimbusfox-tab-suspend-protect-pinned",
++        control: "moz-checkbox",
++      },
++    ],
++  },
+   nimbusFoxTopBar: {
+     l10nId: "personal-nimbusfox-topbar-group",
+     headingLevel: 2,
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index f87bb80df588..091c17025b81 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -403,6 +403,7 @@ const CONFIG_PANES = Object.freeze({
+     groupIds: [
+       "nimbusFoxTabs",
+       "nimbusFoxTabBehavior",
++      "nimbusFoxTabSuspend",
+       "nimbusFoxTopBar",
+       "nimbusFoxVideo",
+       "nimbusFoxGestures",
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 663d60a3fd1e..07fbe11e939d 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -66,7 +66,10 @@ const lazy = XPCOMUtils.declareLazy({
+   TabGroupsToolbarButton:
+     "moz-src:///browser/components/tabbrowser/TabGroupsToolbarButton.sys.mjs",
+   tabLocalization: () =>
+-    new Localization(["browser/tabbrowser.ftl", "branding/brand.ftl"], true),
++    new Localization(
++      ["browser/tabbrowser.ftl", "browser/personal.ftl", "branding/brand.ftl"],
++      true
++    ),
+   TabMetrics: "moz-src:///browser/components/tabbrowser/TabMetrics.sys.mjs",
+   TabStateFlusher:
+     "moz-src:///browser/components/sessionstore/TabStateFlusher.sys.mjs",
+@@ -9900,6 +9903,16 @@ export class Tabbrowser {
+       );
+       labelArray.push(audioPlayingString);
+     }
++
++    if (tab.hasAttribute("personal-suspended")) {
++      let suspendedString = this.tabLocalization.formatValueSync(
++        "personal-tab-suspended-tooltip"
++      );
++      if (suspendedString) {
++        labelArray.push(suspendedString);
++      }
++    }
++
+     return labelArray.join("\n");
+   }
+ 
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 8e7c0a3eed21..8ef6f9f3d8c3 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -135,6 +135,26 @@ personal-nimbusfox-tabs-select-last-active =
+ personal-nimbusfox-tabs-protect-pinned =
+     .label = Protect pinned tabs from closing
+     .description = Do not close pinned tabs (regular and in groups) with the mouse wheel or Ctrl+W. Unpin them to close.
++personal-nimbusfox-tab-suspend-group =
++    .label = Suspend tabs
++    .description = Unloads inactive tabs from memory to save RAM. Changes apply immediately.
++personal-nimbusfox-tab-suspend-enabled =
++    .label = Suspend inactive tabs
++    .description = Automatically unloads inactive tabs after the selected time. Active, loading, playing media, picture-in-picture, sharing, private and protected pinned tabs are never suspended. Click a tab to restore it.
++personal-nimbusfox-tab-suspend-timeout =
++    .label = Inactivity time
++    .description = How many minutes an inactive tab waits before being suspended.
++personal-tab-suspend-timeout-5 =
++    .label = 5 minutes
++personal-tab-suspend-timeout-15 =
++    .label = 15 minutes
++personal-tab-suspend-timeout-30 =
++    .label = 30 minutes
++personal-tab-suspend-timeout-60 =
++    .label = 1 hour
++personal-nimbusfox-tab-suspend-protect-pinned =
++    .label = Leave pinned tabs alone
++    .description = Pinned tabs (regular and in groups) are never suspended.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips, and address bar display.
+@@ -452,6 +472,11 @@ personal-toolbar-context-new-private-window =
+     .label = New private window
+ personal-context-open-link-private-tab =
+     .label = Open Link in New Private Tab
++personal-tab-context-suspend =
++    .label = Suspend Tab
++personal-tab-context-suspend-selected =
++    .label = Suspend Selected Tabs
++personal-tab-suspended-tooltip = Suspended — click to restore
+ personal-private-tab-info-panel-title = You’re in a Private Tab
+ personal-about-private-browsing-subheader = We’ll erase every search and sign-in when you close all your Private Tabs and Windows. { -brand-short-name }’s built-in protections are on here too, like blocking trackers.
+ personal-about-private-browsing-body = Closing all your Private Tabs and Windows deletes your cookies, history, and site data.

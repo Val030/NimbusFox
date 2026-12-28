@@ -1,0 +1,975 @@
+From 6e096623687f938811c5858ba4019da553919bb4 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 22:25:01 +0300
+Subject: [PATCH 065/158] Make gestures load-independent via native hook and
+ add always-full URL setting
+
+---
+ browser/app/profile/firefox.js                |   3 +-
+ .../actors/PersonalMouseGesturesChild.sys.mjs |   5 +
+ .../content/personal-gesture-hook.mjs         | 213 ++++++++++++++
+ .../content/personal-gestures-data.mjs        |   2 +
+ .../content/personal-mouse-gestures.mjs       | 259 ++++++++++++++++++
+ browser/components/personal/jar.mn            |   1 +
+ .../personal/win/personal-gesture-hook.c      | 251 +++++++++++++++++
+ .../preferences/config/nimbus-fox.mjs         |  17 ++
+ .../urlbar/content/UrlbarInputBase.mjs        |   9 +
+ browser/locales/en-US/browser/personal.ftl    |   5 +-
+ 10 files changed, 763 insertions(+), 2 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-gesture-hook.mjs
+ create mode 100644 browser/components/personal/win/personal-gesture-hook.c
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 15c3e0aff766..b34f52103ea3 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -706,7 +706,7 @@ pref("browser.urlbar.smartbar.maxResults", 7);
+ // is longer than this.
+ pref("browser.urlbar.maxCharsForSearchSuggestions", 100);
+ 
+-pref("browser.urlbar.trimURLs", true);
++pref("browser.urlbar.trimURLs", false);
+ pref("browser.urlbar.trimHttps", false);
+ pref("browser.urlbar.trimWww", false);
+ pref("browser.urlbar.untrimOnUserInteraction.featureGate", false);
+@@ -1229,6 +1229,7 @@ pref("browser.personal.tabs.protectPinned", true);
+ 
+ // Personal browser: native mouse gestures.
+ pref("browser.personal.gestures.enabled", true);
++pref("browser.personal.gestures.nativeHook", true);
+ pref("browser.personal.gestures.showTrail", true);
+ pref("browser.personal.gestures.showHint", false);
+ pref("browser.personal.gestures.showCancelZone", true);
+diff --git a/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs b/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+index 10ef0cdb737d..71dd1015c108 100644
+--- a/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
++++ b/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+@@ -79,6 +79,11 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+   }
+ 
+   didDestroy() {
++    if (this.#tracking || this.#active) {
++      try {
++        this.sendAsyncMessage("PersonalMouseGestures:Cancel", {});
++      } catch {}
++    }
+     this.#removeListeners();
+     this.#reset();
+   }
+diff --git a/browser/components/personal/content/personal-gesture-hook.mjs b/browser/components/personal/content/personal-gesture-hook.mjs
+new file mode 100644
+index 000000000000..b3dc2ef152c7
+--- /dev/null
++++ b/browser/components/personal/content/personal-gesture-hook.mjs
+@@ -0,0 +1,213 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* global ChromeUtils, Ci, Services, ctypes */
++
++const HOOK_DLL_NAME = "personal-gesture-hook.dll";
++
++export const GESTURE_EVENT_RDOWN = 1;
++export const GESTURE_EVENT_MOVE = 2;
++export const GESTURE_EVENT_RUP = 3;
++
++let gApi = null;
++let gApiInitFailed = false;
++let gApiInitError = "";
++
++function getHookDllFile() {
++  for (const key of ["GreD", "CurProcD"]) {
++    try {
++      const file = Services.dirsvc.get(key, Ci.nsIFile).clone();
++      file.append(HOOK_DLL_NAME);
++      if (file.exists()) {
++        return file;
++      }
++    } catch {}
++  }
++  return null;
++}
++
++function getApi() {
++  if (gApi) {
++    return gApi;
++  }
++  if (gApiInitFailed || Services.appinfo.OS !== "WINNT") {
++    return null;
++  }
++  try {
++    const file = getHookDllFile();
++    if (!file) {
++      gApiInitFailed = true;
++      return null;
++    }
++    const { ctypes: c } = ChromeUtils.importESModule(
++      "resource://gre/modules/ctypes.sys.mjs"
++    );
++    const user32 = c.open("user32.dll");
++    const library = c.open(file.path);
++    gApi = {
++      user32,
++      library,
++      getForegroundWindow: user32.declare(
++        "GetForegroundWindow",
++        c.winapi_abi,
++        c.voidptr_t
++      ),
++      start: library.declare(
++        "StartPersonalGestureHook",
++        c.winapi_abi,
++        c.int,
++        c.voidptr_t
++      ),
++      stop: library.declare(
++        "StopPersonalGestureHook",
++        c.winapi_abi,
++        c.void_t,
++        c.voidptr_t
++      ),
++      poll: library.declare(
++        "PollPersonalGestureEvent",
++        c.winapi_abi,
++        c.int,
++        c.uint32_t.ptr,
++        c.int32_t.ptr,
++        c.int32_t.ptr
++      ),
++      getDebug: library.declare(
++        "GetPersonalGestureHookDebug",
++        c.winapi_abi,
++        c.void_t,
++        c.voidptr_t
++      ),
++      typeValue: c.uint32_t(0),
++      xValue: c.int32_t(0),
++      yValue: c.int32_t(0),
++      debugArray: c.uint32_t.array(6)(),
++    };
++    return gApi;
++  } catch (error) {
++    gApiInitFailed = true;
++    gApiInitError = String(error) + "\n" + (error?.stack || "");
++    try {
++      console.error("WindowsPersonalGestureHook init:", error);
++    } catch {}
++    return null;
++  }
++}
++
++/**
++ * Poll-based wrapper around personal-gesture-hook.dll. The DLL observes
++ * right-button mouse events in a dedicated native thread; the manager drains
++ * the buffer from requestAnimationFrame in the parent process. No JS callback
++ * ever runs inside the Windows hook.
++ */
++export class WindowsPersonalGestureHook {
++  constructor() {
++    this._target = null;
++    this._api = null;
++    this.lastError = "";
++  }
++
++  get debugInfo() {
++    const api = getApi();
++    let dllDebug = null;
++    try {
++      if (api) {
++        api.getDebug(api.debugArray.address());
++        dllDebug = Array.from(api.debugArray);
++      }
++    } catch {}
++    return {
++      apiAvailable: !!api,
++      initFailed: gApiInitFailed,
++      initError: gApiInitError,
++      lastError: this.lastError,
++      target: this._target,
++      dllDebug,
++    };
++  }
++
++  get supported() {
++    return Services.appinfo.OS === "WINNT";
++  }
++
++  get active() {
++    return !!this._target;
++  }
++
++  start() {
++    if (!this.supported) {
++      return false;
++    }
++    const api = getApi();
++    if (!api) {
++      this.lastError = "api-unavailable";
++      return false;
++    }
++    try {
++      const target = api.getForegroundWindow();
++      if (!target) {
++        this.lastError = "no-foreground-window";
++        return false;
++      }
++      if (!api.start(target)) {
++        this.lastError = "dll-start-failed";
++        return false;
++      }
++      this._api = api;
++      this._target = target;
++      this.lastError = "";
++      return true;
++    } catch (error) {
++      this.lastError = String(error);
++      try {
++        console.error("WindowsPersonalGestureHook.start:", error);
++      } catch {}
++      return false;
++    }
++  }
++
++  stop() {
++    if (!this._target) {
++      return;
++    }
++    const api = this._api;
++    const target = this._target;
++    this._target = null;
++    this._api = null;
++    try {
++      api?.stop(target);
++    } catch {}
++  }
++
++  /**
++   * Drain buffered native events. Calls callback(type, x, y) for each event
++   * in order and returns the number of processed events.
++   */
++  poll(callback) {
++    const api = this._api;
++    if (!this._target || !api) {
++      return 0;
++    }
++    let count = 0;
++    try {
++      while (count < 512) {
++        const ok = api.poll(
++          api.typeValue.address(),
++          api.xValue.address(),
++          api.yValue.address()
++        );
++        if (!ok) {
++          break;
++        }
++        callback(api.typeValue.value, api.xValue.value, api.yValue.value);
++        count++;
++      }
++    } catch (error) {
++      try {
++        console.error("WindowsPersonalGestureHook.poll:", error);
++      } catch {}
++    }
++    return count;
++  }
++}
+diff --git a/browser/components/personal/content/personal-gestures-data.mjs b/browser/components/personal/content/personal-gestures-data.mjs
+index 05df966eebbf..f99c12e4e81d 100644
+--- a/browser/components/personal/content/personal-gestures-data.mjs
++++ b/browser/components/personal/content/personal-gestures-data.mjs
+@@ -17,6 +17,8 @@ export const PREF_GESTURES_SENSITIVITY =
+ export const PREF_GESTURES_MAP = "browser.personal.gestures.map";
+ export const PREF_GESTURES_BLACKLIST =
+   "browser.personal.gestures.blacklist";
++export const PREF_GESTURES_NATIVE_HOOK =
++  "browser.personal.gestures.nativeHook";
+ 
+ export const DEFAULT_GESTURE_THRESHOLD = 24;
+ export const MIN_GESTURE_THRESHOLD = 12;
+diff --git a/browser/components/personal/content/personal-mouse-gestures.mjs b/browser/components/personal/content/personal-mouse-gestures.mjs
+index ad43251c2b15..d07edde2a79d 100644
+--- a/browser/components/personal/content/personal-mouse-gestures.mjs
++++ b/browser/components/personal/content/personal-mouse-gestures.mjs
+@@ -14,10 +14,13 @@ import {
+   GestureRecognizer,
+   GESTURE_ACTIONS,
+   getActionHintL10nId,
++  isUrlBlacklisted,
+   normalizeGestureMap,
+   normalizeTrailColor,
++  PREF_GESTURES_BLACKLIST,
+   PREF_GESTURES_ENABLED,
+   PREF_GESTURES_MAP,
++  PREF_GESTURES_NATIVE_HOOK,
+   PREF_GESTURES_SENSITIVITY,
+   PREF_GESTURES_SHOW_CANCEL_ZONE,
+   PREF_GESTURES_SHOW_HINT,
+@@ -26,12 +29,19 @@ import {
+   PREF_GESTURES_TRAIL_THICKNESS,
+   RELOAD_BYPASS_HINT_L10N_ID,
+ } from "chrome://browser/content/personal/personal-gestures-data.mjs";
++import {
++  GESTURE_EVENT_MOVE,
++  GESTURE_EVENT_RDOWN,
++  GESTURE_EVENT_RUP,
++  WindowsPersonalGestureHook,
++} from "chrome://browser/content/personal/personal-gesture-hook.mjs";
+ 
+ const TRAIL_HIDE_DELAY_MS = 120;
+ const HINT_OFFSET_X = 16;
+ const HINT_OFFSET_Y = 18;
+ const CANCEL_ZONE_L10N_ID = "personal-gesture-cancel-zone";
+ const NO_ACTION_L10N_ID = "personal-gesture-hint-no-action";
++const NATIVE_START_THRESHOLD_PX = 6;
+ 
+ export class PersonalMouseGesturesManager {
+   constructor(win) {
+@@ -47,12 +57,52 @@ export class PersonalMouseGesturesManager {
+     this._clearTimer = 0;
+     this._labels = new Map();
+     this._labelsPromise = this._preloadLabels();
++    this._nativeHook = null;
++    this._nativeActive = false;
++    this._nativeRaf = 0;
++    this._nativeState = null;
+     this._onUnload = () => this.destroy();
++    this._onActivate = () => this._startNativeHook();
++    this._onDeactivate = () => this._stopNativeHook({ cancelGesture: true });
++    this._onTabSelect = () => this._cancelActiveGesture();
++    this._onNativePrefChange = () => {
++      if (!Services.prefs.getBoolPref(PREF_GESTURES_NATIVE_HOOK, true)) {
++        this._stopNativeHook({ cancelGesture: true });
++      } else if (this._isWindowActive()) {
++        this._startNativeHook();
++      }
++      if (!Services.prefs.getBoolPref(PREF_GESTURES_ENABLED, true)) {
++        this._cancelActiveGesture();
++      }
++    };
++    this._progressListener = {
++      onLocationChange: aWebProgress => {
++        if (aWebProgress?.isTopLevel) {
++          this._cancelActiveGesture();
++        }
++      },
++    };
++    this._onNativeFrame = this._onNativeFrame.bind(this);
+     this.win.addEventListener("unload", this._onUnload, { once: true });
+     this.win.addEventListener("keydown", this._onKeyDown, true);
++    this.win.addEventListener("activate", this._onActivate);
++    this.win.addEventListener("deactivate", this._onDeactivate);
++    this.win.gBrowser?.tabContainer?.addEventListener(
++      "TabSelect",
++      this._onTabSelect
++    );
++    this.win.gBrowser?.addTabsProgressListener?.(this._progressListener);
++    try {
++      Services.prefs.addObserver(PREF_GESTURES_NATIVE_HOOK, this._onNativePrefChange);
++      Services.prefs.addObserver(PREF_GESTURES_ENABLED, this._onNativePrefChange);
++    } catch {}
++    this._initNativeHook();
+   }
+ 
+   destroy() {
++    this._stopNativeHook({ cancelGesture: false });
++    this._nativeState = null;
++    this._nativeHook = null;
+     this._cancelClearTimer();
+     this._gesture = null;
+     this._hideOverlays(false);
+@@ -69,9 +119,192 @@ export class PersonalMouseGesturesManager {
+     try {
+       this.win.removeEventListener("unload", this._onUnload);
+       this.win.removeEventListener("keydown", this._onKeyDown, true);
++      this.win.removeEventListener("activate", this._onActivate);
++      this.win.removeEventListener("deactivate", this._onDeactivate);
++      this.win.gBrowser?.tabContainer?.removeEventListener(
++        "TabSelect",
++        this._onTabSelect
++      );
++      this.win.gBrowser?.removeTabsProgressListener?.(this._progressListener);
++      Services.prefs.removeObserver(PREF_GESTURES_NATIVE_HOOK, this._onNativePrefChange);
++      Services.prefs.removeObserver(PREF_GESTURES_ENABLED, this._onNativePrefChange);
+     } catch {}
+   }
+ 
++  _isWindowActive() {
++    try {
++      return Services.focus.activeWindow === this.win;
++    } catch {
++      return false;
++    }
++  }
++
++  _initNativeHook() {
++    if (Services.appinfo.OS !== "WINNT") {
++      return;
++    }
++    try {
++      this._nativeHook = new WindowsPersonalGestureHook();
++    } catch {
++      this._nativeHook = null;
++      return;
++    }
++    if (this._isWindowActive()) {
++      this._startNativeHook();
++    }
++  }
++
++  _startNativeHook() {
++    if (this._nativeActive || !this._nativeHook) {
++      return;
++    }
++    if (!Services.prefs.getBoolPref(PREF_GESTURES_NATIVE_HOOK, true)) {
++      return;
++    }
++    if (!this._isWindowActive()) {
++      return;
++    }
++    if (!this._nativeHook.start()) {
++      return;
++    }
++    this._nativeActive = true;
++    this._nativeState = null;
++    if (!this._nativeRaf) {
++      this._nativeRaf = this.win.requestAnimationFrame(this._onNativeFrame);
++    }
++  }
++
++  _stopNativeHook({ cancelGesture = false } = {}) {
++    if (this._nativeRaf) {
++      try {
++        this.win.cancelAnimationFrame(this._nativeRaf);
++      } catch {}
++      this._nativeRaf = 0;
++    }
++    if (this._nativeHook?.active) {
++      this._nativeHook.stop();
++    }
++    this._nativeActive = false;
++    this._nativeState = null;
++    if (cancelGesture) {
++      this._cancelActiveGesture();
++    }
++  }
++
++  _cancelActiveGesture() {
++    this._nativeState = null;
++    if (this._gesture) {
++      this.handleCancel();
++    }
++  }
++
++  _onNativeFrame() {
++    this._nativeRaf = 0;
++    if (!this._nativeActive || !this._nativeHook) {
++      return;
++    }
++    this._nativeHook.poll((type, x, y) =>
++      this._handleNativeEvent(type, x, y)
++    );
++    if (this._nativeActive) {
++      this._nativeRaf = this.win.requestAnimationFrame(this._onNativeFrame);
++    }
++  }
++
++  _handleNativeEvent(type, physicalX, physicalY) {
++    const dpr = this.win.devicePixelRatio || 1;
++    const screenX = physicalX / dpr;
++    const screenY = physicalY / dpr;
++    const point = this._toClientPoint(screenX, screenY);
++    switch (type) {
++      case GESTURE_EVENT_RDOWN:
++        this._handleNativeDown(point, screenX, screenY);
++        break;
++      case GESTURE_EVENT_MOVE:
++        this._handleNativeMove(screenX, screenY);
++        break;
++      case GESTURE_EVENT_RUP:
++        this._handleNativeUp(screenX, screenY);
++        break;
++    }
++  }
++
++  _handleNativeDown(point, screenX, screenY) {
++    if (!Services.prefs.getBoolPref(PREF_GESTURES_ENABLED, true)) {
++      return;
++    }
++    const gBrowser = this.gBrowser;
++    const browser = gBrowser?.selectedBrowser;
++    if (!browser) {
++      return;
++    }
++    const rect = browser.getBoundingClientRect();
++    if (
++      point.x < rect.left ||
++      point.x > rect.right ||
++      point.y < rect.top ||
++      point.y > rect.bottom
++    ) {
++      return;
++    }
++    const href = gBrowser.currentURI?.spec || "";
++    if (
++      href.startsWith("about:preferences") ||
++      href.startsWith("about:settings")
++    ) {
++      return;
++    }
++    let blacklist = "";
++    try {
++      blacklist = Services.prefs.getStringPref(PREF_GESTURES_BLACKLIST, "");
++    } catch {}
++    if (blacklist && isUrlBlacklisted(href, blacklist)) {
++      return;
++    }
++    if (this._gesture) {
++      this.handleCancel();
++    }
++    this._nativeState = {
++      tracking: true,
++      active: false,
++      startX: screenX,
++      startY: screenY,
++    };
++  }
++
++  _handleNativeMove(screenX, screenY) {
++    const state = this._nativeState;
++    if (!state?.tracking) {
++      return;
++    }
++    if (!state.active) {
++      if (
++        Math.hypot(screenX - state.startX, screenY - state.startY) <
++        NATIVE_START_THRESHOLD_PX
++      ) {
++        return;
++      }
++      state.active = true;
++      this._startGesture({
++        screenX: state.startX,
++        screenY: state.startY,
++        linkUrl: null,
++      });
++    }
++    if (this._gesture) {
++      this._moveGesture({ screenX, screenY });
++    }
++  }
++
++  _handleNativeUp(screenX, screenY) {
++    const state = this._nativeState;
++    this._nativeState = null;
++    if (!state?.tracking || !state.active) {
++      return;
++    }
++    this._endGesture({ screenX, screenY });
++  }
++
+   get gBrowser() {
+     return this.win.gBrowser;
+   }
+@@ -90,6 +323,11 @@ export class PersonalMouseGesturesManager {
+       hintLabel: this._hintLabel?.textContent || "",
+       cancelZoneActive: !!this._cancelZone?.hasAttribute("active"),
+       cancelZoneOver: !!this._cancelZone?.hasAttribute("over"),
++      nativeHookActive: this._nativeActive,
++      nativeHookAvailable: !!this._nativeHook,
++      currentPoint: this._gesture?.currentPoint
++        ? { ...this._gesture.currentPoint }
++        : null,
+     };
+   }
+ 
+@@ -125,6 +363,13 @@ export class PersonalMouseGesturesManager {
+   }
+ 
+   handleStart(data) {
++    if (this._nativeActive) {
++      return;
++    }
++    this._startGesture(data);
++  }
++
++  _startGesture(data) {
+     if (!Services.prefs.getBoolPref(PREF_GESTURES_ENABLED, true)) {
+       return;
+     }
+@@ -191,6 +436,13 @@ export class PersonalMouseGesturesManager {
+   }
+ 
+   handleMove(data) {
++    if (this._nativeActive) {
++      return;
++    }
++    this._moveGesture(data);
++  }
++
++  _moveGesture(data) {
+     if (!this._gesture || this._gesture.cancelled) {
+       return;
+     }
+@@ -215,6 +467,13 @@ export class PersonalMouseGesturesManager {
+   }
+ 
+   handleEnd(data) {
++    if (this._nativeActive) {
++      return;
++    }
++    this._endGesture(data);
++  }
++
++  _endGesture(data) {
+     if (!this._gesture) {
+       return;
+     }
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 3da26dd134da..c5b3711b6c5d 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -11,6 +11,7 @@ browser.jar:
+   content/browser/personal/personal-tabs.css             (content/personal-tabs.css)
+   content/browser/personal/personal-gestures-data.mjs    (content/personal-gestures-data.mjs)
+   content/browser/personal/personal-mouse-gestures.mjs   (content/personal-mouse-gestures.mjs)
++  content/browser/personal/personal-gesture-hook.mjs     (content/personal-gesture-hook.mjs)
+   content/browser/personal/personal-mouse-gestures.css   (content/personal-mouse-gestures.css)
+   content/browser/personal/personal-tab-style-nova.svg   (content/personal-tab-style-nova.svg)
+   content/browser/personal/personal-tab-style-classic.svg (content/personal-tab-style-classic.svg)
+diff --git a/browser/components/personal/win/personal-gesture-hook.c b/browser/components/personal/win/personal-gesture-hook.c
+new file mode 100644
+index 000000000000..d23906caecc9
+--- /dev/null
++++ b/browser/components/personal/win/personal-gesture-hook.c
+@@ -0,0 +1,251 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/*
++ * Tiny native helper for Personal Browser mouse gestures.
++ *
++ * A low-level mouse hook observes right-button events in a dedicated thread
++ * with its own message loop and appends them to a small ring buffer. The
++ * browser chrome polls the buffer through ctypes, so gesture recognition and
++ * trail rendering keep working even while a page's content process is busy
++ * loading or executing scripts. The hook never swallows events.
++ */
++
++#include <windows.h>
++#include <stdint.h>
++
++#define EVENT_BUFFER_SIZE 2048
++
++/* Event types shared with personal-gesture-hook.mjs. */
++#define GESTURE_EVENT_RDOWN 1
++#define GESTURE_EVENT_MOVE 2
++#define GESTURE_EVENT_RUP 3
++
++typedef struct {
++  uint32_t type;
++  int32_t x;
++  int32_t y;
++  uint32_t time;
++} PersonalGestureEvent;
++
++static HINSTANCE gInstance = NULL;
++static SRWLOCK gLock = SRWLOCK_INIT;
++static PersonalGestureEvent gEvents[EVENT_BUFFER_SIZE];
++static int gHead = 0;
++static int gTail = 0;
++static int gCount = 0;
++
++static HHOOK gHook = NULL;
++static HANDLE gThread = NULL;
++static DWORD gThreadId = 0;
++static HANDLE gReadyEvent = NULL;
++static int gHookOk = 0;
++static volatile HWND gTarget = NULL;
++static volatile LONG gCallbackCount = 0;
++static volatile LONG gForegroundMatchCount = 0;
++static volatile LONG gPushedCount = 0;
++
++static void PushEvent(uint32_t aType, LONG aX, LONG aY) {
++  AcquireSRWLockExclusive(&gLock);
++  if (gCount == EVENT_BUFFER_SIZE) {
++    gTail = (gTail + 1) % EVENT_BUFFER_SIZE;
++    gCount--;
++  }
++  gEvents[gHead].type = aType;
++  gEvents[gHead].x = aX;
++  gEvents[gHead].y = aY;
++  gEvents[gHead].time = GetTickCount();
++  gHead = (gHead + 1) % EVENT_BUFFER_SIZE;
++  gCount++;
++  ReleaseSRWLockExclusive(&gLock);
++}
++
++static void ClearEvents(void) {
++  AcquireSRWLockExclusive(&gLock);
++  gHead = 0;
++  gTail = 0;
++  gCount = 0;
++  ReleaseSRWLockExclusive(&gLock);
++}
++
++static int IsOwnForegroundWindow(void) {
++  HWND foreground = GetForegroundWindow();
++  if (!foreground) {
++    return 0;
++  }
++  DWORD processId = 0;
++  GetWindowThreadProcessId(foreground, &processId);
++  return processId == GetCurrentProcessId();
++}
++
++static LRESULT CALLBACK PersonalGestureHookProc(int aCode, WPARAM aWParam,
++                                                LPARAM aLParam) {
++  if (aCode == HC_ACTION) {
++    InterlockedIncrement(&gCallbackCount);
++  }
++  if (aCode == HC_ACTION && IsOwnForegroundWindow()) {
++    InterlockedIncrement(&gForegroundMatchCount);
++    MSLLHOOKSTRUCT* info = (MSLLHOOKSTRUCT*)aLParam;
++    if (info) {
++      if (aWParam == WM_RBUTTONDOWN) {
++        // Mirror the content-actor rule: no gestures with Ctrl/Alt/Win.
++        if (!(GetKeyState(VK_CONTROL) & 0x8000) &&
++            !(GetKeyState(VK_MENU) & 0x8000) &&
++            !(GetKeyState(VK_LWIN) & 0x8000) &&
++            !(GetKeyState(VK_RWIN) & 0x8000)) {
++          PushEvent(GESTURE_EVENT_RDOWN, info->pt.x, info->pt.y);
++          InterlockedIncrement(&gPushedCount);
++        }
++      } else if (aWParam == WM_MOUSEMOVE) {
++        if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) {
++          PushEvent(GESTURE_EVENT_MOVE, info->pt.x, info->pt.y);
++          InterlockedIncrement(&gPushedCount);
++        }
++      } else if (aWParam == WM_RBUTTONUP) {
++        PushEvent(GESTURE_EVENT_RUP, info->pt.x, info->pt.y);
++        InterlockedIncrement(&gPushedCount);
++      }
++    }
++  }
++  // Always pass the event through; gestures only observe.
++  return CallNextHookEx(NULL, aCode, aWParam, aLParam);
++}
++
++static DWORD WINAPI PersonalGestureHookThread(LPVOID aUnused) {
++  (void)aUnused;
++  gThreadId = GetCurrentThreadId();
++  MSG msg;
++  // Make sure the thread queue exists before signalling readiness.
++  PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
++  gHook = SetWindowsHookExW(WH_MOUSE_LL, PersonalGestureHookProc, gInstance, 0);
++  gHookOk = gHook ? 1 : 0;
++  if (gReadyEvent) {
++    SetEvent(gReadyEvent);
++  }
++  if (gHook) {
++    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
++      TranslateMessage(&msg);
++      DispatchMessageW(&msg);
++    }
++    UnhookWindowsHookEx(gHook);
++    gHook = NULL;
++  }
++  return 0;
++}
++
++__declspec(dllexport) int WINAPI StartPersonalGestureHook(HWND aTarget) {
++  HWND target = aTarget ? aTarget : GetForegroundWindow();
++  if (!target) {
++    return 0;
++  }
++  if (gThread) {
++    // Another browser window became active: retarget the existing hook.
++    gTarget = target;
++    return 1;
++  }
++  gTarget = target;
++  ClearEvents();
++  gHookOk = 0;
++  gReadyEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
++  if (!gReadyEvent) {
++    gTarget = NULL;
++    return 0;
++  }
++  gThread = CreateThread(NULL, 0, PersonalGestureHookThread, NULL, 0, NULL);
++  if (!gThread) {
++    CloseHandle(gReadyEvent);
++    gReadyEvent = NULL;
++    gTarget = NULL;
++    return 0;
++  }
++  WaitForSingleObject(gReadyEvent, 3000);
++  CloseHandle(gReadyEvent);
++  gReadyEvent = NULL;
++  if (!gHookOk) {
++    if (gThreadId) {
++      PostThreadMessageW(gThreadId, WM_QUIT, 0, 0);
++    }
++    WaitForSingleObject(gThread, 3000);
++    CloseHandle(gThread);
++    gThread = NULL;
++    gThreadId = 0;
++    gTarget = NULL;
++    return 0;
++  }
++  return 1;
++}
++
++__declspec(dllexport) void WINAPI StopPersonalGestureHook(HWND aTarget) {
++  if (!gThread) {
++    return;
++  }
++  if (aTarget && gTarget && aTarget != gTarget) {
++    // Another window owns the hook now.
++    return;
++  }
++  gTarget = NULL;
++  if (gThreadId) {
++    PostThreadMessageW(gThreadId, WM_QUIT, 0, 0);
++  }
++  WaitForSingleObject(gThread, 3000);
++  CloseHandle(gThread);
++  gThread = NULL;
++  gThreadId = 0;
++  gHook = NULL;
++  gHookOk = 0;
++  ClearEvents();
++}
++
++__declspec(dllexport) int WINAPI PollPersonalGestureEvent(uint32_t* aOutType,
++                                                          int32_t* aOutX,
++                                                          int32_t* aOutY) {
++  AcquireSRWLockExclusive(&gLock);
++  if (gCount == 0) {
++    ReleaseSRWLockExclusive(&gLock);
++    return 0;
++  }
++  PersonalGestureEvent event = gEvents[gTail];
++  gTail = (gTail + 1) % EVENT_BUFFER_SIZE;
++  gCount--;
++  ReleaseSRWLockExclusive(&gLock);
++  if (aOutType) {
++    *aOutType = event.type;
++  }
++  if (aOutX) {
++    *aOutX = event.x;
++  }
++  if (aOutY) {
++    *aOutY = event.y;
++  }
++  return 1;
++}
++
++__declspec(dllexport) void WINAPI GetPersonalGestureHookDebug(
++    uint32_t* aOut) {
++  if (!aOut) {
++    return;
++  }
++  aOut[0] = (uint32_t)InterlockedCompareExchange(&gCallbackCount, 0, 0);
++  aOut[1] =
++      (uint32_t)InterlockedCompareExchange(&gForegroundMatchCount, 0, 0);
++  aOut[2] = (uint32_t)InterlockedCompareExchange(&gPushedCount, 0, 0);
++  AcquireSRWLockExclusive(&gLock);
++  aOut[3] = (uint32_t)gCount;
++  ReleaseSRWLockExclusive(&gLock);
++  aOut[4] = (uint32_t)GetCurrentProcessId();
++  HWND fg = GetForegroundWindow();
++  DWORD fgPid = 0;
++  if (fg) {
++    GetWindowThreadProcessId(fg, &fgPid);
++  }
++  aOut[5] = (uint32_t)fgPid;
++}
++
++BOOL WINAPI DllMain(HINSTANCE aInstance, DWORD aReason, LPVOID aReserved) {
++  (void)aReserved;
++  if (aReason == DLL_PROCESS_ATTACH) {
++    gInstance = aInstance;
++  }
++  return TRUE;
++}
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index ca2a1539ae99..1f7aef08faf3 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -49,6 +49,7 @@ Preferences.addAll([
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+   { id: "browser.tabs.selectMRUOnClose", type: "bool" },
+   { id: "browser.personal.ui.fontSize", type: "int" },
++  { id: "browser.urlbar.trimURLs", type: "bool" },
+   { id: PREF_GESTURES_ENABLED, type: "bool" },
+   { id: PREF_GESTURES_SHOW_TRAIL, type: "bool" },
+   { id: PREF_GESTURES_SHOW_HINT, type: "bool" },
+@@ -101,6 +102,17 @@ Preferences.addSetting({
+   },
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxFullUrl",
++  pref: "browser.urlbar.trimURLs",
++  get(value) {
++    return !value;
++  },
++  set(value) {
++    return !value;
++  },
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxGesturesEnabled",
+   pref: PREF_GESTURES_ENABLED,
+@@ -356,6 +368,11 @@ SettingGroupManager.registerGroups({
+     l10nId: "personal-nimbusfox-topbar-group",
+     headingLevel: 2,
+     items: [
++      {
++        id: "nimbusFoxFullUrl",
++        l10nId: "personal-nimbusfox-full-url",
++        control: "moz-toggle",
++      },
+       {
+         id: "personalTopBarFontSize",
+         l10nId: "personal-preferences-topbar-font",
+diff --git a/browser/components/urlbar/content/UrlbarInputBase.mjs b/browser/components/urlbar/content/UrlbarInputBase.mjs
+index bbb4d8828eee..c4ede96a8322 100644
+--- a/browser/components/urlbar/content/UrlbarInputBase.mjs
++++ b/browser/components/urlbar/content/UrlbarInputBase.mjs
+@@ -915,6 +915,15 @@ ${
+       case "keyword.enabled":
+         this.updatePlaceholder();
+         break;
++      case "trimURLs":
++        if (this.#isAddressbar) {
++          this.setValue(this.untrimmedValue, {
++            allowTrim: !this.focused,
++            valueIsTyped: this.valueIsTyped,
++          });
++          this.formatValue();
++        }
++        break;
+     }
+   }
+ 
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 298161b35458..8e7c0a3eed21 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -137,7 +137,10 @@ personal-nimbusfox-tabs-protect-pinned =
+     .description = Do not close pinned tabs (regular and in groups) with the mouse wheel or Ctrl+W. Unpin them to close.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+-    .description = Font size of tab titles and tab group chips.
++    .description = Font size of tab titles and tab group chips, and address bar display.
++personal-nimbusfox-full-url =
++    .label = Always show the full address
++    .description = Show the full URL in the address bar, including https:// and the trailing slash. When off, the address is shortened (for example to www.youtube.com).
+ personal-nimbusfox-video-group =
+     .label = Video
+     .description = Video playback on websites. Changes apply immediately.

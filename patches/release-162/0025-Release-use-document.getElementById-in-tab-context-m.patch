@@ -1,0 +1,58 @@
+From 9efe956e71ca4c70c227515d6e0dfd67546a8d0b Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 13:17:56 +0300
+Subject: [PATCH 025/158] Release: use document.getElementById in tab context
+ menu hooks
+
+---
+ .../tabbrowser/content/tab-context-menu.js    | 20 ++++++++++++-------
+ 1 file changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index 6afd7cd7dabf..99ef42160c53 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -673,9 +673,11 @@ var TabContextMenu = {
+       savedGroupsToMoveTo = personalGroupsMode
+         ? []
+         : this._getSavedGroupsToMoveTo();
+-      byId("context_moveTabToSavedGroup").hidden = personalGroupsMode;
+-      byId("context_addTabToSavedGroup").hidden = personalGroupsMode;
+-      byId("add-tab-to-group-separator").hidden =
++      document.getElementById("context_moveTabToSavedGroup").hidden =
++        personalGroupsMode;
++      document.getElementById("context_addTabToSavedGroup").hidden =
++        personalGroupsMode;
++      document.getElementById("add-tab-to-group-separator").hidden =
+         personalGroupsMode && !openGroupsToMoveTo.length;
+ 
+       // Show the Add To Group menuitem for the altmenu
+@@ -905,20 +907,24 @@ var TabContextMenu = {
+     );
+     let isPersonalPinned = tab =>
+       tab.hasAttribute("personal-pinned") || tab.pinned;
+-    let contextPinTab = byId("context_pinTab");
++    let contextPinTab = document.getElementById("context_pinTab");
+     contextPinTab.hidden =
+       isPersonalPinned(this.contextTab) ||
+       this.multiselected ||
+       hasAboutOpenTabsTab;
+-    let contextUnpinTab = byId("context_unpinTab");
++    let contextUnpinTab = document.getElementById("context_unpinTab");
+     contextUnpinTab.hidden =
+       !isPersonalPinned(this.contextTab) || this.multiselected;
+-    let contextPinSelectedTabs = byId("context_pinSelectedTabs");
++    let contextPinSelectedTabs = document.getElementById(
++      "context_pinSelectedTabs"
++    );
+     contextPinSelectedTabs.hidden =
+       isPersonalPinned(this.contextTab) ||
+       !this.multiselected ||
+       hasAboutOpenTabsTab;
+-    let contextUnpinSelectedTabs = byId("context_unpinSelectedTabs");
++    let contextUnpinSelectedTabs = document.getElementById(
++      "context_unpinSelectedTabs"
++    );
+     contextUnpinSelectedTabs.hidden =
+       !isPersonalPinned(this.contextTab) || !this.multiselected;
+ 

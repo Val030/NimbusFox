@@ -1,0 +1,826 @@
+From 2a39635f664c9042943454557b0d48eb5c3f6e66 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 21 Dec 2026 13:25:54 +0300
+Subject: [PATCH 071/158] Fix suspended tab URL, sync, form detection and menu
+ updates
+
+---
+ browser/base/content/browser-places.js        |  17 +-
+ browser/base/content/browser-sets.js          |  10 +-
+ browser/base/content/nsContextMenu.sys.mjs    |   5 +-
+ .../components/DesktopActorRegistry.sys.mjs   |   6 +
+ .../actors/PersonalTabSuspensionChild.sys.mjs | 177 +++++++++++++-----
+ .../PersonalTabSuspensionParent.sys.mjs       |  18 +-
+ .../personal/content/personal-sync-groups.mjs |  12 ++
+ .../content/personal-tab-suspension-data.mjs  |  44 +++++
+ .../content/personal-tab-suspension.mjs       | 140 ++++++++------
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |  27 ++-
+ 10 files changed, 344 insertions(+), 112 deletions(-)
+
+diff --git a/browser/base/content/browser-places.js b/browser/base/content/browser-places.js
+index 56a05f81b92d..844f2f378ab7 100644
+--- a/browser/base/content/browser-places.js
++++ b/browser/base/content/browser-places.js
+@@ -427,7 +427,9 @@ var PlacesCommandHook = {
+    */
+   async bookmarkPage() {
+     let browser = gBrowser.selectedBrowser;
+-    let url = URL.fromURI(Services.io.createExposableURI(browser.currentURI));
++    let tab = gBrowser.selectedTab;
++    let pageURI = gBrowser.getURIForTab(tab) || browser.currentURI;
++    let url = URL.fromURI(Services.io.createExposableURI(pageURI));
+     let info = await PlacesUtils.bookmarks.fetch({ url });
+     let isNewBookmark = !info;
+     let showEditUI = !isNewBookmark || StarUI.showForNewBookmarks;
+@@ -448,10 +450,13 @@ var PlacesCommandHook = {
+ 
+       try {
+         if (isErrorPage) {
+-          let entry = await PlacesUtils.history.fetch(browser.currentURI);
++          let entry = await PlacesUtils.history.fetch(pageURI);
+           if (entry) {
+             info.title = entry.title;
+           }
++        } else if (tab?.hasAttribute?.("personal-suspended")) {
++          info.title =
++            tab.getAttribute("personal-suspended-title") || tab.label || "";
+         } else {
+           info.title = browser.contentTitle;
+         }
+@@ -555,8 +560,12 @@ var PlacesCommandHook = {
+ 
+     tabs.forEach(tab => {
+       let browser = tab.linkedBrowser;
+-      let uri = browser.currentURI;
+-      let title = browser.contentTitle || tab.label;
++      let uri = gBrowser.getURIForTab(tab) || browser.currentURI;
++      let title = tab.hasAttribute("personal-suspended")
++        ? tab.getAttribute("personal-suspended-title") ||
++          tab.label ||
++          uri.spec
++        : browser.contentTitle || tab.label || uri.spec;
+       let spec = uri.spec;
+       if (!(spec in uniquePages)) {
+         uniquePages[spec] = null;
+diff --git a/browser/base/content/browser-sets.js b/browser/base/content/browser-sets.js
+index 4a595aae8747..bfd6384ab169 100644
+--- a/browser/base/content/browser-sets.js
++++ b/browser/base/content/browser-sets.js
+@@ -210,14 +210,20 @@ document.addEventListener(
+           case "Browser:DuplicateTab":
+             BrowserCommands.duplicateTab();
+             break;
+-          case "Browser:CopyTabURL":
++          case "Browser:CopyTabURL": {
++            let tab = gBrowser.selectedTab;
++            let title =
++              tab?.getAttribute("personal-suspended-title") ||
++              tab?.label ||
++              gBrowser.selectedBrowser.contentTitle;
+             BrowserUtils.copyLink(
+               BrowserUtils.getExposableURI(gBrowser.currentURI, {
+                 stripTracking: true,
+               }).displaySpec,
+-              gBrowser.selectedBrowser.contentTitle
++              title
+             );
+             break;
++          }
+           case "Browser:NextTab":
+             gBrowser.tabContainer.advanceSelectedTab(
+               1,
+diff --git a/browser/base/content/nsContextMenu.sys.mjs b/browser/base/content/nsContextMenu.sys.mjs
+index 78158d0e07d0..aa92f8144a0e 100644
+--- a/browser/base/content/nsContextMenu.sys.mjs
++++ b/browser/base/content/nsContextMenu.sys.mjs
+@@ -170,6 +170,9 @@ export class nsContextMenu {
+         gBrowser && gBrowser.getTabForBrowser
+           ? gBrowser.getTabForBrowser(this.browser)
+           : undefined;
++      let pageURI = this.browser
++        ? gBrowser?.getURIForTab?.(tab) || this.browser.currentURI
++        : null;
+ 
+       let subject = {
+         menu: aXulMenu,
+@@ -190,7 +193,7 @@ export class nsContextMenu {
+         passwordRevealed: this.passwordRevealed,
+         srcUrl: this.originalMediaURL,
+         frameUrl: this.contentData ? this.contentData.docLocation : undefined,
+-        pageUrl: this.browser ? this.browser.currentURI.spec : undefined,
++        pageUrl: pageURI ? pageURI.spec : undefined,
+         linkText: this.linkTextStr,
+         linkUrl: this.linkURL,
+         linkURI: this.linkURI,
+diff --git a/browser/components/DesktopActorRegistry.sys.mjs b/browser/components/DesktopActorRegistry.sys.mjs
+index 98ce468380bc..7c8b3051565e 100644
+--- a/browser/components/DesktopActorRegistry.sys.mjs
++++ b/browser/components/DesktopActorRegistry.sys.mjs
+@@ -540,6 +540,12 @@ let JSWINDOWACTORS = {
+     child: {
+       esModuleURI:
+         "moz-src:///browser/components/personal/actors/PersonalTabSuspensionChild.sys.mjs",
++      events: {
++        input: { capture: true, mozSystemGroup: true },
++        change: { capture: true, mozSystemGroup: true },
++        submit: { capture: true, mozSystemGroup: true },
++        reset: { capture: true, mozSystemGroup: true },
++      },
+     },
+     allFrames: false,
+     safeForUntrustedWebProcess: true,
+diff --git a/browser/components/personal/actors/PersonalTabSuspensionChild.sys.mjs b/browser/components/personal/actors/PersonalTabSuspensionChild.sys.mjs
+index 9b2d0b328b75..4866785deb0e 100644
+--- a/browser/components/personal/actors/PersonalTabSuspensionChild.sys.mjs
++++ b/browser/components/personal/actors/PersonalTabSuspensionChild.sys.mjs
+@@ -6,6 +6,38 @@ const YOUTUBE_SEEK_TIMEOUT_MS = 20_000;
+ const YOUTUBE_SEEK_INTERVAL_MS = 250;
+ 
+ export class PersonalTabSuspensionChild extends JSWindowActorChild {
++  #dirtyFields = new Set();
++  #lastDirty = false;
++
++  handleEvent(event) {
++    if (!event?.isTrusted) {
++      return;
++    }
++    try {
++      const type = event.type;
++      if (type === "submit" || type === "reset") {
++        const path = event.composedPath?.() || [];
++        const target = path[0] || event.target;
++        this.#clearDirtyForForm(target?.nodeType === 1 ? target : null);
++        return;
++      }
++      if (type !== "input" && type !== "change") {
++        return;
++      }
++      const path = event.composedPath?.() || [];
++      let target = path[0] || event.target;
++      if (target?.nodeType === 3) {
++        target = target.parentElement;
++      }
++      if (this.#isTrackableField(target)) {
++        this.#dirtyFields.add(target);
++        this.#notifyDirtyChanged();
++      }
++    } catch (error) {
++      // Ignore malformed event targets.
++    }
++  }
++
+   receiveMessage(message) {
+     switch (message.name) {
+       case "PersonalTabSuspension:GetState":
+@@ -34,10 +66,100 @@ export class PersonalTabSuspensionChild extends JSWindowActorChild {
+         )
+       ),
+       youtubeTime: this.#getYouTubeTime(win, doc),
+-      hasFormChanges: this.#hasFormChanges(doc),
++      hasFormChanges: this.#computeDirty(),
+     };
+   }
+ 
++  #isTrackableField(element) {
++    if (!element || element.nodeType !== 1) {
++      return false;
++    }
++    if (element.isContentEditable) {
++      return true;
++    }
++    const tag = element.localName;
++    if (tag === "textarea" || tag === "select") {
++      return true;
++    }
++    if (tag !== "input") {
++      return false;
++    }
++    const type = String(element.type || "text").toLowerCase();
++    return !(
++      type === "hidden" ||
++      type === "submit" ||
++      type === "button" ||
++      type === "reset" ||
++      type === "image"
++    );
++  }
++
++  #isFieldDirty(element) {
++    if (!element?.isConnected) {
++      return false;
++    }
++    if (element.isContentEditable) {
++      return Boolean((element.textContent || "").trim());
++    }
++    const tag = element.localName;
++    if (tag === "input") {
++      const type = String(element.type || "text").toLowerCase();
++      if (type === "checkbox" || type === "radio") {
++        return element.checked !== element.defaultChecked;
++      }
++      return Boolean(element.value) && element.value !== element.defaultValue;
++    }
++    if (tag === "textarea") {
++      return Boolean(element.value) && element.value !== element.defaultValue;
++    }
++    if (tag === "select") {
++      for (const option of element.options) {
++        if (option.selected !== option.defaultSelected) {
++          return true;
++        }
++      }
++    }
++    return false;
++  }
++
++  #computeDirty() {
++    let dirty = false;
++    for (const element of [...this.#dirtyFields]) {
++      if (!this.#isFieldDirty(element)) {
++        this.#dirtyFields.delete(element);
++        continue;
++      }
++      dirty = true;
++    }
++    return dirty;
++  }
++
++  #notifyDirtyChanged() {
++    const dirty = this.#computeDirty();
++    if (dirty === this.#lastDirty) {
++      return;
++    }
++    this.#lastDirty = dirty;
++    try {
++      this.sendAsyncMessage("PersonalTabSuspension:FormDirty", { dirty });
++    } catch (error) {
++      // Parent actor may be gone during navigation.
++    }
++  }
++
++  #clearDirtyForForm(form) {
++    if (!form) {
++      this.#dirtyFields.clear();
++    } else {
++      for (const element of [...this.#dirtyFields]) {
++        if (form.contains(element)) {
++          this.#dirtyFields.delete(element);
++        }
++      }
++    }
++    this.#notifyDirtyChanged();
++  }
++
+   #getYouTubeTime(win, doc) {
+     if (!this.#isYouTube(win)) {
+       return null;
+@@ -70,53 +192,6 @@ export class PersonalTabSuspensionChild extends JSWindowActorChild {
+     }
+   }
+ 
+-  #hasFormChanges(doc) {
+-    try {
+-      for (const element of doc.querySelectorAll("input, textarea, select")) {
+-        if (element.disabled || element.readOnly) {
+-          continue;
+-        }
+-        const tag = element.localName;
+-        if (tag === "input") {
+-          const type = String(element.type || "text").toLowerCase();
+-          if (
+-            type === "hidden" ||
+-            type === "submit" ||
+-            type === "button" ||
+-            type === "reset" ||
+-            type === "image" ||
+-            type === "file"
+-          ) {
+-            continue;
+-          }
+-          if (type === "checkbox" || type === "radio") {
+-            if (element.checked !== element.defaultChecked) {
+-              return true;
+-            }
+-          } else if (
+-            element.value &&
+-            element.value !== element.defaultValue
+-          ) {
+-            return true;
+-          }
+-        } else if (tag === "textarea") {
+-          if (element.value && element.value !== element.defaultValue) {
+-            return true;
+-          }
+-        } else if (tag === "select") {
+-          for (const option of element.options) {
+-            if (option.selected !== option.defaultSelected) {
+-              return true;
+-            }
+-          }
+-        }
+-      }
+-    } catch (error) {
+-      return false;
+-    }
+-    return false;
+-  }
+-
+   #restoreState(data) {
+     const win = this.contentWindow;
+     const doc = win?.document;
+@@ -124,7 +199,11 @@ export class PersonalTabSuspensionChild extends JSWindowActorChild {
+       return false;
+     }
+ 
+-    if (data.restoreScroll && Number.isFinite(data.scrollY) && data.scrollY > 0) {
++    if (
++      data.restoreScroll &&
++      Number.isFinite(data.scrollY) &&
++      data.scrollY > 0
++    ) {
+       const targetY = data.scrollY;
+       const apply = () => {
+         try {
+diff --git a/browser/components/personal/actors/PersonalTabSuspensionParent.sys.mjs b/browser/components/personal/actors/PersonalTabSuspensionParent.sys.mjs
+index 42060c005f88..89280a535cba 100644
+--- a/browser/components/personal/actors/PersonalTabSuspensionParent.sys.mjs
++++ b/browser/components/personal/actors/PersonalTabSuspensionParent.sys.mjs
+@@ -2,4 +2,20 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
+  * You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+-export class PersonalTabSuspensionParent extends JSWindowActorParent {}
++export class PersonalTabSuspensionParent extends JSWindowActorParent {
++  receiveMessage(message) {
++    if (message.name !== "PersonalTabSuspension:FormDirty") {
++      return null;
++    }
++    const browser = this.manager.rootFrameLoader?.ownerElement;
++    const win = browser?.documentGlobal;
++    const tab = win?.gBrowser?.getTabForBrowser(browser);
++    if (tab) {
++      win.PersonalTabSuspension?.handleFormDirty(
++        tab,
++        Boolean(message.data?.dirty)
++      );
++    }
++    return null;
++  }
++}
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 50d3456d31b7..011ba9fb80dd 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -3,6 +3,10 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ import { tabsInOrder } from "chrome://browser/content/personal/personal-sync-engine.mjs";
++import {
++  ATTR_TAB_SUSPENDED,
++  getSuspendedTabURL,
++} from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
+ import {
+   ATTR_GROUP_CONTAINER,
+   ATTR_GROUP_ICON,
+@@ -72,6 +76,10 @@ export function isSyncableTab(tab) {
+ 
+ export function getTabSyncedUrl(tab) {
+   try {
++    const suspendedURL = getSuspendedTabURL(tab);
++    if (suspendedURL) {
++      return suspendedURL;
++    }
+     return tab?.linkedBrowser?.currentURI?.spec || "";
+   } catch (error) {
+     return "";
+@@ -438,6 +446,10 @@ function reconcileGroupTabs(manager, group, record) {
+       continue;
+     }
+     if (tab?.isConnected && tab.group === group && record.tabs[syncId]?.deleted) {
++      // A suspended tab may temporarily have an about:blank browser.
++      if (tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
++        continue;
++      }
+       removeTabQuietly(tab);
+     }
+   }
+diff --git a/browser/components/personal/content/personal-tab-suspension-data.mjs b/browser/components/personal/content/personal-tab-suspension-data.mjs
+index fdd93787b1f6..4ad0426cbc97 100644
+--- a/browser/components/personal/content/personal-tab-suspension-data.mjs
++++ b/browser/components/personal/content/personal-tab-suspension-data.mjs
+@@ -24,6 +24,50 @@ export const PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME =
+ export const PREF_TAB_SUSPEND_PROTECT_FORMS =
+   "browser.personal.tabs.suspend.protectForms";
+ 
++export const ATTR_TAB_SUSPENDED = "personal-suspended";
++export const ATTR_TAB_SUSPENDED_URL = "personal-suspended-url";
++export const ATTR_TAB_SUSPENDED_TITLE = "personal-suspended-title";
++
++export function getSuspendedTabURL(tab) {
++  if (!tab?.hasAttribute?.(ATTR_TAB_SUSPENDED)) {
++    return "";
++  }
++  return tab.getAttribute(ATTR_TAB_SUSPENDED_URL) || "";
++}
++
++export function getSuspendedTabTitle(tab) {
++  if (!tab?.hasAttribute?.(ATTR_TAB_SUSPENDED)) {
++    return "";
++  }
++  return tab.getAttribute(ATTR_TAB_SUSPENDED_TITLE) || "";
++}
++
++export function setSuspendedTabData(tab, url, title) {
++  if (!tab) {
++    return;
++  }
++  tab.setAttribute(ATTR_TAB_SUSPENDED, "true");
++  if (url) {
++    tab.setAttribute(ATTR_TAB_SUSPENDED_URL, url);
++  } else {
++    tab.removeAttribute(ATTR_TAB_SUSPENDED_URL);
++  }
++  if (title) {
++    tab.setAttribute(ATTR_TAB_SUSPENDED_TITLE, title);
++  } else {
++    tab.removeAttribute(ATTR_TAB_SUSPENDED_TITLE);
++  }
++}
++
++export function clearSuspendedTabData(tab) {
++  if (!tab) {
++    return;
++  }
++  tab.removeAttribute(ATTR_TAB_SUSPENDED);
++  tab.removeAttribute(ATTR_TAB_SUSPENDED_URL);
++  tab.removeAttribute(ATTR_TAB_SUSPENDED_TITLE);
++}
++
+ export const TAB_SUSPEND_TIMEOUTS_SECONDS = [
+   15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 28800, 43200,
+   86400,
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index cca4275a5129..e174e72a474b 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -6,7 +6,13 @@
+ 
+ import { isPrivateTab } from "chrome://browser/content/personal/personal-containers.mjs";
+ import {
++  ATTR_TAB_SUSPENDED,
++  ATTR_TAB_SUSPENDED_TITLE,
++  ATTR_TAB_SUSPENDED_URL,
++  clearSuspendedTabData,
+   DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS,
++  getSuspendedTabTitle,
++  getSuspendedTabURL,
+   normalizeTabSuspendTimeout,
+   PREF_TAB_SUSPEND_ALLOW_ACTIVE,
+   PREF_TAB_SUSPEND_ALLOW_AUDIO,
+@@ -19,6 +25,7 @@ import {
+   PREF_TAB_SUSPEND_RESTORE_SCROLL,
+   PREF_TAB_SUSPEND_TIMEOUT_MINUTES_LEGACY,
+   PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
++  setSuspendedTabData,
+ } from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
+ 
+ const lazy = {};
+@@ -30,6 +37,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
+ });
+ 
+ export {
++  ATTR_TAB_SUSPENDED,
+   normalizeTabSuspendTimeout,
+   PREF_TAB_SUSPEND_ALLOW_ACTIVE,
+   PREF_TAB_SUSPEND_ALLOW_AUDIO,
+@@ -42,8 +50,6 @@ export {
+   PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
+ };
+ 
+-export const ATTR_TAB_SUSPENDED = "personal-suspended";
+-
+ const SCAN_INTERVAL_MS = 5_000;
+ const TAB_MENU_ID = "tabContextMenu";
+ const SUSPEND_MENU_ID = "context_personalSuspendTab";
+@@ -64,9 +70,9 @@ export class PersonalTabSuspensionManager {
+     this._timer = 0;
+     this._menuCandidates = [];
+     this._pageMenuCandidate = null;
+-    this._menuToken = 0;
+-    this._pageMenuToken = 0;
+     this._tabState = new Map();
++    this._dirtyFormTabs = new Set();
++    this._tabsProgressListener = null;
+     this._initialized = false;
+     this._onTabSelect = null;
+     this._onTabAttrModified = null;
+@@ -256,6 +262,7 @@ export class PersonalTabSuspensionManager {
+       this.#handleTabAttrModified(event.target);
+     this._onTabClose = event => {
+       this._tabState.delete(event.target);
++      this._dirtyFormTabs.delete(event.target);
+       this.#updatePlaceholder();
+     };
+     this._onSSTabRestored = event => this.#handleSSTabRestored(event.target);
+@@ -327,6 +334,15 @@ export class PersonalTabSuspensionManager {
+     );
+ 
+     this.#cleanupStaleMarkers();
++    this._tabsProgressListener = {
++      onLocationChange: browser => {
++        const tab = this.gBrowser.getTabForBrowser(browser);
++        if (tab) {
++          this._dirtyFormTabs.delete(tab);
++        }
++      },
++    };
++    this.gBrowser.addTabsProgressListener(this._tabsProgressListener);
+     this._timer = this.win.setInterval(() => {
+       this.suspendInactiveTabs();
+     }, SCAN_INTERVAL_MS);
+@@ -335,6 +351,17 @@ export class PersonalTabSuspensionManager {
+     this.#updatePlaceholder();
+   }
+ 
++  handleFormDirty(tab, dirty) {
++    if (!tab?.isConnected) {
++      return;
++    }
++    if (dirty) {
++      this._dirtyFormTabs.add(tab);
++    } else {
++      this._dirtyFormTabs.delete(tab);
++    }
++  }
++
+   destroy() {
+     if (this._timer) {
+       this.win.clearInterval(this._timer);
+@@ -347,6 +374,14 @@ export class PersonalTabSuspensionManager {
+       tabContainer.removeEventListener("TabClose", this._onTabClose);
+       tabContainer.removeEventListener("SSTabRestored", this._onSSTabRestored);
+     }
++    if (this._tabsProgressListener && this.gBrowser) {
++      try {
++        this.gBrowser.removeTabsProgressListener(this._tabsProgressListener);
++      } catch (error) {
++        // Browser may already be going away.
++      }
++      this._tabsProgressListener = null;
++    }
+     const popup = this.document.getElementById(TAB_MENU_ID);
+     if (popup && this._onPopupShowing) {
+       popup.removeEventListener("popupshowing", this._onPopupShowing);
+@@ -390,6 +425,7 @@ export class PersonalTabSuspensionManager {
+     this._initialized = false;
+     this._menuCandidates = [];
+     this._tabState.clear();
++    this._dirtyFormTabs.clear();
+   }
+ 
+   #setupPlaceholder() {
+@@ -422,11 +458,20 @@ export class PersonalTabSuspensionManager {
+ 
+   #cleanupStaleMarkers() {
+     for (const tab of this.gBrowser.tabs) {
+-      if (
+-        tab.hasAttribute(ATTR_TAB_SUSPENDED) &&
+-        !tab.hasAttribute("pending")
+-      ) {
+-        tab.removeAttribute(ATTR_TAB_SUSPENDED);
++      const hasData =
++        tab.hasAttribute(ATTR_TAB_SUSPENDED_URL) ||
++        tab.hasAttribute(ATTR_TAB_SUSPENDED_TITLE);
++      if (tab.hasAttribute(ATTR_TAB_SUSPENDED) && tab.hasAttribute("pending")) {
++        if (!tab.hasAttribute(ATTR_TAB_SUSPENDED_URL)) {
++          const url = this.#getTabURL(tab);
++          if (url && !url.startsWith("about:")) {
++            setSuspendedTabData(tab, url, tab.label || url);
++          }
++        }
++        continue;
++      }
++      if (tab.hasAttribute(ATTR_TAB_SUSPENDED) || hasData) {
++        clearSuspendedTabData(tab);
+       }
+     }
+   }
+@@ -454,8 +499,9 @@ export class PersonalTabSuspensionManager {
+     }
+     if (restored) {
+       this.#hidePlaceholder();
++      this._dirtyFormTabs.delete(tab);
+       if (!tab.hasAttribute("pending") && tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
+-        tab.removeAttribute(ATTR_TAB_SUSPENDED);
++        clearSuspendedTabData(tab);
+         this.#scheduleRestoreState(tab);
+       }
+     }
+@@ -468,7 +514,7 @@ export class PersonalTabSuspensionManager {
+       tab?.hasAttribute(ATTR_TAB_SUSPENDED) &&
+       (!this.keepSuspendedOnSelect || !tab.hasAttribute("pending"))
+     ) {
+-      tab.removeAttribute(ATTR_TAB_SUSPENDED);
++      clearSuspendedTabData(tab);
+       this.#scheduleRestoreState(tab);
+     }
+     this.#updatePlaceholder();
+@@ -478,8 +524,9 @@ export class PersonalTabSuspensionManager {
+   }
+ 
+   #syncPlaceholderUrlBar(tab) {
+-    const state = this._tabState.get(tab);
+-    const url = state?.url || this.#getTabURL(tab);
++    const state = this._tabState.get(tab) || {};
++    const url =
++      state.url || getSuspendedTabURL(tab) || this.#getTabURL(tab);
+     if (!url || !this.win.gURLBar?.setURI) {
+       return;
+     }
+@@ -498,7 +545,7 @@ export class PersonalTabSuspensionManager {
+       tab?.hasAttribute(ATTR_TAB_SUSPENDED) &&
+       !tab.hasAttribute("pending")
+     ) {
+-      tab.removeAttribute(ATTR_TAB_SUSPENDED);
++      clearSuspendedTabData(tab);
+       this.#scheduleRestoreState(tab);
+     }
+     this.#updatePlaceholder();
+@@ -508,8 +555,12 @@ export class PersonalTabSuspensionManager {
+     if (!tab) {
+       return;
+     }
+-    if (tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
+-      tab.removeAttribute(ATTR_TAB_SUSPENDED);
++    if (
++      tab.hasAttribute(ATTR_TAB_SUSPENDED) ||
++      tab.hasAttribute(ATTR_TAB_SUSPENDED_URL) ||
++      tab.hasAttribute(ATTR_TAB_SUSPENDED_TITLE)
++    ) {
++      clearSuspendedTabData(tab);
+     }
+     this.#scheduleRestoreState(tab);
+     this.#updatePlaceholder();
+@@ -533,8 +584,14 @@ export class PersonalTabSuspensionManager {
+       return;
+     }
+     const state = this._tabState.get(tab) || {};
+-    const url = state.url || this.#getTabURL(tab);
+-    const title = state.title || tab.label || url;
++    const url =
++      state.url || getSuspendedTabURL(tab) || this.#getTabURL(tab);
++    const title =
++      state.title ||
++      getSuspendedTabTitle(tab) ||
++      tab.getAttribute("personal-suspended-title") ||
++      tab.label ||
++      url;
+     if (this._placeholderTitle) {
+       this._placeholderTitle.textContent = title;
+     }
+@@ -667,17 +724,6 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
+-  async #canSuspendTabFully(tab, options = {}) {
+-    if (!this.canSuspendTab(tab, options)) {
+-      return false;
+-    }
+-    if (!this.protectForms) {
+-      return true;
+-    }
+-    const state = await this.#collectTabState(tab);
+-    return !state?.hasFormChanges;
+-  }
+-
+   #getContextTabs(popup) {
+     const trigger = popup.triggerNode;
+     const triggerTab =
+@@ -694,8 +740,7 @@ export class PersonalTabSuspensionManager {
+     return this.gBrowser.selectedTab ? [this.gBrowser.selectedTab] : [];
+   }
+ 
+-  async #updateContextMenu(popup) {
+-    const token = ++this._menuToken;
++  #updateContextMenu(popup) {
+     const nativeUnload = this.document.getElementById(NATIVE_UNLOAD_MENU_ID);
+     if (nativeUnload) {
+       nativeUnload.hidden = true;
+@@ -705,18 +750,9 @@ export class PersonalTabSuspensionManager {
+       return;
+     }
+     const tabs = this.#getContextTabs(popup);
+-    const candidates = [];
+-    for (const tab of tabs) {
+-      if (await this.#canSuspendTabFully(tab, { manual: true })) {
+-        if (token !== this._menuToken) {
+-          return;
+-        }
+-        candidates.push(tab);
+-      }
+-      if (token !== this._menuToken) {
+-        return;
+-      }
+-    }
++    const candidates = tabs.filter(tab =>
++      this.canSuspendTab(tab, { manual: true })
++    );
+     this._menuCandidates = candidates;
+     menuItem.hidden = !candidates.length;
+     menuItem.disabled = !candidates.length;
+@@ -729,18 +765,14 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
+-  async #updatePageContextMenu(popup) {
+-    const token = ++this._pageMenuToken;
++  #updatePageContextMenu(popup) {
+     const item = this.document.getElementById(PAGE_MENU_ID);
+     const separator = this.document.getElementById(PAGE_MENU_SEPARATOR_ID);
+     if (!item) {
+       return;
+     }
+     const tab = this.gBrowser.selectedTab;
+-    const can = !!tab && (await this.#canSuspendTabFully(tab, { manual: true }));
+-    if (token !== this._pageMenuToken) {
+-      return;
+-    }
++    const can = !!tab && this.canSuspendTab(tab, { manual: true });
+     this._pageMenuCandidate = can ? tab : null;
+     item.hidden = !can;
+     item.disabled = !can;
+@@ -781,6 +813,9 @@ export class PersonalTabSuspensionManager {
+     if (!tab || !tab.isConnected || tab.closing) {
+       return false;
+     }
++    if (this.protectForms && this._dirtyFormTabs.has(tab)) {
++      return false;
++    }
+     if (
+       tab.hasAttribute(ATTR_TAB_SUSPENDED) ||
+       tab.hasAttribute("pending") ||
+@@ -857,12 +892,9 @@ export class PersonalTabSuspensionManager {
+     const title = tab.label || url;
+ 
+     let contentState = null;
+-    if (this.protectForms || this.keepYouTubeTime || this.restoreScroll) {
++    if (this.keepYouTubeTime || this.restoreScroll) {
+       contentState = await this.#collectTabState(tab);
+     }
+-    if (this.protectForms && contentState?.hasFormChanges) {
+-      return false;
+-    }
+     if (
+       !tab.isConnected ||
+       tab.closing ||
+@@ -915,7 +947,7 @@ export class PersonalTabSuspensionManager {
+     if (!discarded) {
+       return false;
+     }
+-    tab.setAttribute(ATTR_TAB_SUSPENDED, "true");
++    setSuspendedTabData(tab, url, title);
+     this._tabState.set(tab, {
+       url,
+       title,
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 07fbe11e939d..3b3f4775fffb 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -1117,11 +1117,36 @@ export class Tabbrowser {
+     return this.selectedBrowser.gotoIndex(index);
+   }
+ 
++  /**
++   * Returns the effective URI of a tab, including the saved URL of a
++   * suspended tab that is showing a placeholder instead of its real browser.
++   *
++   * @param {MozTabbrowserTab} aTab
++   * @returns {nsIURI|null}
++   */
++  getURIForTab(aTab) {
++    if (aTab?.hasAttribute?.("personal-suspended")) {
++      let suspendedURL = aTab.getAttribute("personal-suspended-url");
++      if (suspendedURL) {
++        try {
++          return Services.io.newURI(suspendedURL);
++        } catch (error) {
++          // Fall through to the current browser URI.
++        }
++      }
++    }
++    try {
++      return aTab?.linkedBrowser?.currentURI || null;
++    } catch (error) {
++      return null;
++    }
++  }
++
+   /**
+    * The URI of the page in the selected tab.
+    */
+   get currentURI() {
+-    return this.selectedBrowser.currentURI;
++    return this.getURIForTab(this.selectedTab);
+   }
+ 
+   /**

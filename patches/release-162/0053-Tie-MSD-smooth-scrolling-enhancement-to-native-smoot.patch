@@ -1,0 +1,51 @@
+From d84f7ef081ffd1a7b256d4130203d9c7356fa52d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 02:38:33 +0300
+Subject: [PATCH 053/158] Tie MSD smooth scrolling enhancement to native smooth
+ scrolling switch
+
+Keep the native 'Use smooth scrolling' master switch authoritative. The NimbusFox toggle now depends on useSmoothScrolling: when the native switch is off it is disabled and shown off while preserving the saved msdPhysics.enabled pref, so turning the native switch back on restores MSD automatically. Clarify RU/EN labels and descriptions.
+---
+ .../components/preferences/config/nimbus-fox.mjs    | 13 +++++++++++++
+ browser/locales/en-US/browser/personal.ftl          |  4 ++--
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 1d2abf40542a..d09db76883e2 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -57,6 +57,19 @@ Preferences.addSetting({
+ Preferences.addSetting({
+   id: "nimbusFoxSmoothScroll",
+   pref: "general.smoothScroll.msdPhysics.enabled",
++  deps: ["useSmoothScrolling"],
++  get(value, deps) {
++    // MSD physics only applies while the native "Use smooth scrolling"
++    // master switch is enabled. Keep the underlying pref untouched so turning
++    // the master switch back on restores the user's previous MSD choice.
++    const masterEnabled = deps.useSmoothScrolling?.value ?? true;
++    return Boolean(value) && Boolean(masterEnabled);
++  },
++  set(value) {
++    return Boolean(value);
++  },
++  disabled: deps =>
++    deps.useSmoothScrolling ? !deps.useSmoothScrolling.value : false,
+ });
+ 
+ Preferences.addSetting({
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 0001e2faf270..9d17480d8fa8 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -139,8 +139,8 @@ personal-nimbusfox-scrolling-group =
+     .label = Scrolling
+     .description = Page scrolling smoothness. Changes apply immediately.
+ personal-nimbusfox-smooth-scroll =
+-    .label = Smooth scrolling (Chrome/Yandex-like)
+-    .description = Use inertial MSD physics for wheel and keyboard scrolling.
++    .label = Enhanced smooth scrolling (Chrome/Yandex-like)
++    .description = Extra-smooth wheel and keyboard scrolling (MSD physics). Works when "Use smooth scrolling" is enabled.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips.

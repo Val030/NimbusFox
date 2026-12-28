@@ -1,0 +1,583 @@
+From 290cfa7652cfbde1ee98dd52f87395cd4de0033d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 19 Dec 2026 16:21:22 +0300
+Subject: [PATCH 036/158] Fix group dialog overflow, clear icon and active
+ highlight; unify private text and move container toggle
+
+---
+ .../personal/content/personal-groups-ui.mjs   |  63 ++++++++---
+ .../personal/content/personal-groups.css      | 106 +++++++++++++-----
+ .../preferences/config/containers.mjs         |  73 ++++++++++++
+ .../preferences/config/tabs-browsing.mjs      |  68 -----------
+ .../content/aboutPrivateBrowsing.js           |  30 ++---
+ browser/locales/en-US/browser/personal.ftl    |   4 +-
+ 6 files changed, 216 insertions(+), 128 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 09c31e3c5d9b..15274e16d8e0 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -93,6 +93,16 @@ function groupColorValue(color) {
+   return `var(--tab-group-${color || "gray"}, #5e6a77)`;
+ }
+ 
++function groupColorTextValue(color) {
++  const resolved = GROUP_COLORS.includes(color) ? color : "blue";
++  return `var(--tab-group-${resolved}-text, var(--personal-text))`;
++}
++
++function groupColorHoverValue(color) {
++  const resolved = GROUP_COLORS.includes(color) ? color : "blue";
++  return `var(--tab-group-${resolved}-hover, var(--tab-group-${resolved}, #5e6a77))`;
++}
++
+ export class PersonalGroupsUI {
+   constructor(manager) {
+     this.manager = manager;
+@@ -1545,6 +1555,14 @@ export class PersonalGroupsUI {
+     }
+     const chip = h("button", chipAttrs, []);
+     chip.style.setProperty("--personal-group-color", groupColorValue(group.color));
++    chip.style.setProperty(
++      "--personal-group-color-text",
++      groupColorTextValue(group.color)
++    );
++    chip.style.setProperty(
++      "--personal-group-color-hover",
++      groupColorHoverValue(group.color)
++    );
+     const icon = this.manager.getGroupIcon(group);
+     const appendCustomIcon = () => {
+       if (!icon) {
+@@ -1772,7 +1790,9 @@ export class PersonalGroupsUI {
+       class: "personal-group-dot",
+       "aria-hidden": "true",
+     });
+-    dot.style.setProperty("--personal-group-color", groupColorValue(group.color));
++    const colorValue = groupColorValue(group.color);
++    row.style.setProperty("--personal-group-color", colorValue);
++    dot.style.setProperty("--personal-group-color", colorValue);
+     row.append(dot, h("span", { class: "personal-group-row-name", text: name }));
+     if (this.manager.isContainerGroup(group)) {
+       const containerId = this.manager.getGroupContainerId(group);
+@@ -2246,16 +2266,7 @@ export class PersonalGroupsUI {
+     const initial =
+       initialIcon && initialIcon !== "home" ? String(initialIcon) : "";
+     let selectedIcon = initial;
+-    const swatches = h("div", { class: "personal-icon-swatches" });
+     const picker = h("div", { class: "personal-swatches" });
+-    const clear = l10n(
+-      h("button", {
+-        type: "button",
+-        class: "personal-dialog-button personal-icon-clear",
+-      }),
+-      "personal-groups-dialog-icon-clear",
+-      "No icon"
+-    );
+     const swatchButtons = [];
+     const update = () => {
+       for (const btn of swatchButtons) {
+@@ -2264,8 +2275,30 @@ export class PersonalGroupsUI {
+           String(btn.dataset.icon === selectedIcon)
+         );
+       }
+-      clear.setAttribute("aria-pressed", String(!selectedIcon));
+     };
++    const clear = l10nAttrs(
++      h("button", {
++        type: "button",
++        class:
++          "personal-swatch personal-icon-swatch personal-icon-swatch-clear",
++        "data-icon": "",
++        title: "No icon",
++        "aria-label": "No icon",
++        "aria-pressed": String(!selectedIcon),
++      }),
++      "personal-groups-dialog-icon-clear",
++      { title: "No icon", "aria-label": "No icon" }
++    );
++    clear.append(
++      h("span", { class: "personal-icon-none-glyph", "aria-hidden": "true" })
++    );
++    clear.addEventListener("click", event => {
++      event.preventDefault();
++      selectedIcon = "";
++      update();
++    });
++    swatchButtons.push(clear);
++    picker.append(clear);
+     for (const icon of getContainerIcons()) {
+       const title = getContainerIconLabel(icon);
+       const swatch = h("button", {
+@@ -2290,15 +2323,9 @@ export class PersonalGroupsUI {
+       swatchButtons.push(swatch);
+       picker.append(swatch);
+     }
+-    clear.addEventListener("click", event => {
+-      event.preventDefault();
+-      selectedIcon = "";
+-      update();
+-    });
+-    swatches.append(picker, clear);
+     update();
+     return {
+-      swatches,
++      swatches: picker,
+       getIcon: () => selectedIcon,
+     };
+   }
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 6e353ced6308..f44ef4ca9ea2 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -45,7 +45,10 @@
+   --personal-dialog-button-min-width: 74px;
+   --personal-swatch-size: 26px;
+   --tab-group-violet: light-dark(var(--color-violet-50), var(--color-violet-30));
++  --tab-group-violet-hover: light-dark(var(--color-violet-60), var(--color-violet-40));
+   --tab-group-violet-invert: light-dark(var(--color-violet-30), var(--color-violet-50));
++  --tab-group-violet-text: light-dark(var(--color-white), var(--color-violet-90));
++  --tab-group-violet-text-invert: light-dark(var(--color-violet-90), var(--color-white));
+ }
+ 
+ :root[uidensity="compact"] {
+@@ -285,7 +288,7 @@
+   min-width: 40px;
+ }
+ 
+-.personal-group-chip:hover {
++.personal-group-chip:not(.personal-group-chip-active):hover {
+   background: color-mix(in srgb, var(--personal-group-color) 24%, transparent);
+ }
+ 
+@@ -505,10 +508,34 @@
+   pointer-events: none;
+ }
+ 
+-.personal-group-chip-active {
++.personal-group-chip-active,
++.personal-group-chip-active:hover {
+   border-color: var(--personal-group-color);
+-  background: color-mix(in srgb, var(--personal-group-color) 24%, transparent);
+-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--personal-group-color) 32%, transparent);
++  background: var(--personal-group-color-hover, var(--personal-group-color));
++  color: var(--personal-group-color-text, var(--personal-text));
++  font-weight: var(--font-weight-semibold, 600);
++  box-shadow:
++    0 0 0 1px color-mix(in srgb, var(--personal-group-color) 55%, transparent),
++    0 1px 4px color-mix(in srgb, var(--personal-group-color) 35%, transparent);
++}
++
++.personal-group-chip-active .personal-group-chip-home,
++.personal-group-chip-active .personal-group-chip-icon {
++  fill: var(--personal-group-color-text, currentColor);
++  --identity-icon-color: var(--personal-group-color-text, currentColor);
++}
++
++.personal-group-chip-active .personal-group-chip-color {
++  background: var(--personal-group-color-text, currentColor);
++}
++
++.personal-group-chip-active .personal-group-chip-count {
++  background: color-mix(
++    in srgb,
++    var(--personal-group-color-text, currentColor) 22%,
++    transparent
++  );
++  opacity: 1;
+ }
+ 
+ .personal-group-chip-dragover {
+@@ -922,6 +949,7 @@ tab-group[personal-inactive] {
+ }
+ 
+ .personal-group-row {
++  position: relative;
+   display: flex;
+   align-items: center;
+   gap: 8px;
+@@ -932,13 +960,29 @@ tab-group[personal-inactive] {
+   outline: none;
+ }
+ 
+-.personal-group-row:hover,
+-.personal-group-row:focus-visible {
++.personal-group-row:not(.personal-group-row-active):hover,
++.personal-group-row:not(.personal-group-row-active):focus-visible {
+   background: var(--personal-hover);
+ }
+ 
+ .personal-group-row-active {
+-  background: var(--personal-active);
++  background: color-mix(
++    in srgb,
++    var(--personal-group-color, currentColor) 18%,
++    var(--personal-active)
++  );
++  box-shadow: inset 0 0 0 1px
++    color-mix(in srgb, var(--personal-group-color, transparent) 35%, transparent);
++}
++
++.personal-group-row-active::before {
++  content: "";
++  position: absolute;
++  inset-block: 5px;
++  inset-inline-start: 2px;
++  width: 3px;
++  border-radius: 2px;
++  background: var(--personal-group-color, currentColor);
+ }
+ 
+ .personal-group-dot {
+@@ -1108,7 +1152,9 @@ tab-group[personal-inactive] {
+   box-sizing: border-box;
+   width: min(400px, calc(100vw - 32px));
+   max-height: calc(100vh - 32px);
++  overflow-x: hidden;
+   overflow-y: auto;
++  overscroll-behavior: contain;
+   padding: var(--personal-dialog-padding);
+   border: 1px solid var(--personal-border);
+   border-radius: 12px;
+@@ -1119,6 +1165,12 @@ tab-group[personal-inactive] {
+   font-size: 13px;
+ }
+ 
++.personal-groups-dialog > * {
++  box-sizing: border-box;
++  min-width: 0;
++  max-width: 100%;
++}
++
+ .personal-dialog-title {
+   margin: 0;
+   font-size: 1.15em;
+@@ -1167,6 +1219,7 @@ tab-group[personal-inactive] {
+ }
+ 
+ .personal-swatch {
++  box-sizing: border-box;
+   width: var(--personal-swatch-size);
+   height: var(--personal-swatch-size);
+   padding: 0;
+@@ -1191,17 +1244,6 @@ tab-group[personal-inactive] {
+   outline-offset: 2px;
+ }
+ 
+-.personal-icon-swatches {
+-  display: flex;
+-  flex-direction: column;
+-  align-items: flex-start;
+-  gap: 8px;
+-}
+-
+-.personal-icon-swatches .personal-swatches {
+-  width: 100%;
+-}
+-
+ .personal-icon-swatch {
+   display: inline-flex;
+   align-items: center;
+@@ -1218,16 +1260,27 @@ tab-group[personal-inactive] {
+   --identity-icon-color: var(--personal-text);
+ }
+ 
+-.personal-icon-clear {
+-  min-width: 0;
+-  min-height: calc(var(--personal-dialog-control-height) - 2px);
+-  padding: 4px 10px;
+-  font-size: 0.92em;
++.personal-icon-none-glyph {
++  position: relative;
++  display: block;
++  width: 16px;
++  height: 16px;
++  box-sizing: border-box;
++  border: 1.6px solid currentColor;
++  border-radius: 50%;
++  color: var(--personal-text);
+ }
+ 
+-.personal-icon-clear[aria-pressed="true"] {
+-  border-color: var(--personal-text);
+-  box-shadow: 0 0 0 1px var(--personal-border);
++.personal-icon-none-glyph::after {
++  content: "";
++  position: absolute;
++  top: 50%;
++  left: 50%;
++  width: 19px;
++  height: 1.7px;
++  border-radius: 1px;
++  background: currentColor;
++  transform: translate(-50%, -50%) rotate(-45deg);
+ }
+ 
+ .personal-dialog-link-button {
+@@ -1253,6 +1306,7 @@ tab-group[personal-inactive] {
+ 
+ .personal-dialog-footer {
+   display: flex;
++  flex-wrap: wrap;
+   justify-content: flex-end;
+   gap: 8px;
+   margin-top: 2px;
+diff --git a/browser/components/preferences/config/containers.mjs b/browser/components/preferences/config/containers.mjs
+index 3d64aee48bac..a4159a460111 100644
+--- a/browser/components/preferences/config/containers.mjs
++++ b/browser/components/preferences/config/containers.mjs
+@@ -23,6 +23,66 @@ Preferences.addAll([
+   },
+ ]);
+ 
++Preferences.addSetting({
++  id: "browserContainersCheckbox",
++  pref: "privacy.userContext.enabled",
++  controllingExtensionInfo: {
++    storeId: "privacy.containers",
++    l10nId: "extension-controlling-privacy-containers",
++  },
++  async promptToCloseTabsAndDisable(count, setting) {
++    let [title, message, okButton, cancelButton] =
++      await document.l10n.formatValues([
++        { id: "containers-disable-alert-title" },
++        { id: "containers-disable-alert-desc", args: { tabCount: count } },
++        { id: "containers-disable-alert-ok-button", args: { tabCount: count } },
++        { id: "containers-disable-alert-cancel-button" },
++      ]);
++
++    let buttonFlags =
++      Ci.nsIPrompt.BUTTON_TITLE_IS_STRING * Ci.nsIPrompt.BUTTON_POS_0 +
++      Ci.nsIPrompt.BUTTON_TITLE_IS_STRING * Ci.nsIPrompt.BUTTON_POS_1;
++
++    let rv = Services.prompt.confirmEx(
++      window,
++      title,
++      message,
++      buttonFlags,
++      okButton,
++      cancelButton,
++      null,
++      null,
++      {}
++    );
++
++    // User confirmed - disable containers and close container tabs.
++    if (rv == 0) {
++      await lazy.ContextualIdentityService.closeContainerTabs();
++      setting.pref.value = false;
++    }
++
++    // Keep the checkbox checked when the user opts not to close tabs.
++    return true;
++  },
++  set(val, _, setting) {
++    // When enabling container tabs, just set the pref value.
++    if (val) {
++      return val;
++    }
++
++    // When disabling container tabs, check if there are container tabs currently
++    // open. If there aren't, then proceed with disabling.
++    let count = lazy.ContextualIdentityService.countContainerTabs();
++    if (count == 0) {
++      return false;
++    }
++
++    // When disabling container tabs with container tabs currently open show a
++    // dialog to determine whether or not the tabs should be closed.
++    return this.promptToCloseTabsAndDisable(count, setting);
++  },
++});
++
+ const IDENTITY_CHANGE_TOPICS = [
+   "contextual-identity-created",
+   "contextual-identity-updated",
+@@ -200,10 +260,18 @@ Preferences.addSetting(
+       for (const topic of IDENTITY_CHANGE_TOPICS) {
+         Services.obs.addObserver(this.emitChange, topic);
+       }
++      Services.prefs.addObserver(
++        "privacy.userContext.enabled",
++        this.emitChange
++      );
+       return () => {
+         for (const topic of IDENTITY_CHANGE_TOPICS) {
+           Services.obs.removeObserver(this.emitChange, topic);
+         }
++        Services.prefs.removeObserver(
++          "privacy.userContext.enabled",
++          this.emitChange
++        );
+       };
+     }
+   }
+@@ -381,6 +449,11 @@ SettingGroupManager.registerGroups({
+     supportPage: "containers",
+     headingLevel: 2,
+     items: [
++      {
++        id: "browserContainersCheckbox",
++        l10nId: "browser-containers-enabled-2",
++        supportPage: "containers",
++      },
+       {
+         id: "containers-add-button",
+         control: "moz-button",
+diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/components/preferences/config/tabs-browsing.mjs
+index 5c420448ed01..f64873d94414 100644
+--- a/browser/components/preferences/config/tabs-browsing.mjs
++++ b/browser/components/preferences/config/tabs-browsing.mjs
+@@ -11,8 +11,6 @@ const XPCOMUtils = ChromeUtils.importESModule(
+ 
+ const lazy = XPCOMUtils.declareLazy({
+   AppConstants: "resource://gre/modules/AppConstants.sys.mjs",
+-  ContextualIdentityService:
+-    "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
+   GenAI: "moz-src:///browser/components/genai/GenAI.sys.mjs",
+   LinkPreview: "moz-src:///browser/components/genai/LinkPreview.sys.mjs",
+   ShortcutUtils: "resource://gre/modules/ShortcutUtils.sys.mjs",
+@@ -321,75 +319,14 @@ Preferences.addSetting({
+   deps: ["privacyUserContextUI"],
+   visible: ({ privacyUserContextUI }) => !!privacyUserContextUI.value,
+ });
+-Preferences.addSetting({
+-  id: "browserContainersCheckbox",
+-  pref: "privacy.userContext.enabled",
+-  controllingExtensionInfo: {
+-    storeId: "privacy.containers",
+-    l10nId: "extension-controlling-privacy-containers",
+-  },
+-  async promptToCloseTabsAndDisable(count, setting) {
+-    let [title, message, okButton, cancelButton] =
+-      await document.l10n.formatValues([
+-        { id: "containers-disable-alert-title" },
+-        { id: "containers-disable-alert-desc", args: { tabCount: count } },
+-        { id: "containers-disable-alert-ok-button", args: { tabCount: count } },
+-        { id: "containers-disable-alert-cancel-button" },
+-      ]);
+-
+-    let buttonFlags =
+-      Ci.nsIPrompt.BUTTON_TITLE_IS_STRING * Ci.nsIPrompt.BUTTON_POS_0 +
+-      Ci.nsIPrompt.BUTTON_TITLE_IS_STRING * Ci.nsIPrompt.BUTTON_POS_1;
+-
+-    let rv = Services.prompt.confirmEx(
+-      window,
+-      title,
+-      message,
+-      buttonFlags,
+-      okButton,
+-      cancelButton,
+-      null,
+-      null,
+-      {}
+-    );
+-
+-    // User confirmed - disable containers and close container tabs.
+-    if (rv == 0) {
+-      await lazy.ContextualIdentityService.closeContainerTabs();
+-      setting.pref.value = false;
+-    }
+-
+-    // Keep the checkbox checked when the user opts not to close tabs.
+-    return true;
+-  },
+-  set(val, _, setting) {
+-    // When enabling container tabs, just set the pref value.
+-    if (val) {
+-      return val;
+-    }
+-
+-    // When disabling container tabs, check if there are container tabs currently
+-    // open. If there aren't, then proceed with disabling.
+-    let count = lazy.ContextualIdentityService.countContainerTabs();
+-    if (count == 0) {
+-      return false;
+-    }
+-
+-    // When disabling container tabs with container tabs currently open show a
+-    // dialog to determine whether or not the tabs should be closed.
+-    return this.promptToCloseTabsAndDisable(count, setting);
+-  },
+-});
+ Preferences.addSetting({
+   id: "browserContainersSettings",
+-  deps: ["browserContainersCheckbox"],
+   /**
+    * Displays container panel for customising and adding containers.
+    */
+   onUserClick: () => {
+     window.gotoPref("containers");
+   },
+-  disabled: ({ browserContainersCheckbox }) => !browserContainersCheckbox.value,
+ });
+ 
+ // "Closing" tabs settings
+@@ -759,11 +696,6 @@ SettingGroupManager.registerGroups({
+         l10nId: "tabs-containers-heading",
+         headingLevel: 3,
+         items: [
+-          {
+-            id: "browserContainersCheckbox",
+-            l10nId: "browser-containers-enabled-2",
+-            supportPage: "containers",
+-          },
+           {
+             id: "browserContainersSettings",
+             loadPane: "containers",
+diff --git a/browser/components/privatebrowsing/content/aboutPrivateBrowsing.js b/browser/components/privatebrowsing/content/aboutPrivateBrowsing.js
+index c25965fdd273..7b962e460b47 100644
+--- a/browser/components/privatebrowsing/content/aboutPrivateBrowsing.js
++++ b/browser/components/privatebrowsing/content/aboutPrivateBrowsing.js
+@@ -452,21 +452,21 @@ document.addEventListener("DOMContentLoaded", function () {
+     );
+   }
+ 
+-  if (isPrivateTab) {
+-    const subheader = document.querySelector(".nova-subheader");
+-    if (subheader) {
+-      document.l10n.setAttributes(
+-        subheader,
+-        "personal-about-private-browsing-subheader"
+-      );
+-    }
+-    const infoBody = document.getElementById("info-body");
+-    if (infoBody) {
+-      document.l10n.setAttributes(
+-        infoBody,
+-        "personal-about-private-browsing-body"
+-      );
+-    }
++  // Use the same cleanup wording for private windows and private tabs: both
++  // share the same private container in the personal browser.
++  const sharedSubheader = document.querySelector(".nova-subheader");
++  if (sharedSubheader) {
++    document.l10n.setAttributes(
++      sharedSubheader,
++      "personal-about-private-browsing-subheader"
++    );
++  }
++  const sharedInfoBody = document.getElementById("info-body");
++  if (sharedInfoBody) {
++    document.l10n.setAttributes(
++      sharedInfoBody,
++      "personal-about-private-browsing-body"
++    );
+   }
+ 
+   // Redesign experiment: swap the static mask for the animated intro, played
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 9ec8d9f0000c..8f564b903a46 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -19,7 +19,9 @@ personal-groups-menu-settings = Settings
+ personal-groups-dialog-name = Name
+ personal-groups-dialog-color = Color
+ personal-groups-dialog-icon = Icon
+-personal-groups-dialog-icon-clear = No icon
++personal-groups-dialog-icon-clear =
++    .title = No icon
++    .aria-label = No icon
+ personal-groups-dialog-cancel = Cancel
+ personal-groups-dialog-save = Save
+ personal-groups-dialog-settings-title = Group settings

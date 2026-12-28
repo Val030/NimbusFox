@@ -1,0 +1,285 @@
+From 7cf6d601a9457da003f47f705052e1d0a2a42a6f Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 23:47:45 +0300
+Subject: [PATCH 017/158] Personal groups: content-limited rail resize, bold
+ counts, dot only when unnamed
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 110 +++++++++++++-----
+ .../personal/content/personal-groups.css      |  34 +++---
+ 2 files changed, 96 insertions(+), 48 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 211d7646aaa0..de425ebfd8fa 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -95,6 +95,7 @@ export class PersonalGroupsUI {
+     this._lastResizerClick = null;
+     this._resizeObserver = null;
+     this._railMaxWidth = 0;
++    this._railCap = 0;
+     this._chipsScrollFrame = 0;
+     this._chipsScrollTarget = null;
+     this._dropdownAnchor = null;
+@@ -250,6 +251,9 @@ export class PersonalGroupsUI {
+     }
+     this._resizeObserver = new ResizeObserver(() => {
+       this.#updateRailMaxWidth();
++      if (!this._railPress) {
++        this.#applyRailCap();
++      }
+       this.#updateRailResizerAria();
+       this.#renderPinnedRail();
+       this.#queueScrollButtonsUpdate();
+@@ -277,6 +281,9 @@ export class PersonalGroupsUI {
+       pointercancel: event => this.#onResizerPointerCancel(event),
+       resize: () => {
+         this.#updateRailMaxWidth();
++        if (!this._railPress) {
++          this.#applyRailCap();
++        }
+         this.closePopups();
+         this.scheduleUpdate();
+       },
+@@ -440,6 +447,7 @@ export class PersonalGroupsUI {
+     );
+     this.rail.replaceChildren(strip, menuButton, this.railResizer);
+     this.#updateRailMaxWidth();
++    this.#applyRailCap();
+     this.#renderPinnedRail();
+     this.#queueScrollButtonsUpdate();
+     this.#updateRailResizerAria();
+@@ -662,8 +670,61 @@ export class PersonalGroupsUI {
+     return max;
+   }
+ 
++  #getRailContentWidth() {
++    const chips = this.chipsEl;
++    const menu = this.rail?.querySelector(".personal-groups-menu-button");
++    if (!chips || !menu) {
++      return 0;
++    }
++    const chipsStyle = getComputedStyle(chips);
++    const chipGap =
++      parseFloat(chipsStyle.columnGap || chipsStyle.gap) || 4;
++    let chipsWidth = 0;
++    let chipCount = 0;
++    for (const child of chips.children) {
++      if (child.hidden) {
++        continue;
++      }
++      chipsWidth += child.getBoundingClientRect().width;
++      chipCount++;
++    }
++    if (chipCount > 1) {
++      chipsWidth += chipGap * (chipCount - 1);
++    }
++    chipsWidth +=
++      (parseFloat(chipsStyle.paddingLeft) || 0) +
++      (parseFloat(chipsStyle.paddingRight) || 0);
++    const railStyle = this.rail ? getComputedStyle(this.rail) : null;
++    const railGap = parseFloat(railStyle?.columnGap || railStyle?.gap) || 4;
++    return Math.ceil(
++      chipsWidth + railGap + menu.getBoundingClientRect().width
++    );
++  }
++
++  #applyRailCap() {
++    if (!this.rail) {
++      return;
++    }
++    const hard = this.#updateRailMaxWidth();
++    const stored = this.manager.railWidth;
++    const limited = stored > 0;
++    const cap = limited
++      ? Math.min(Math.max(MIN_RAIL_WIDTH, Math.round(stored)), hard)
++      : hard;
++    if (this._railCap !== cap) {
++      this._railCap = cap;
++      this.rail.style.setProperty("--personal-groups-rail-cap", `${cap}px`);
++    }
++    this.rail.toggleAttribute("data-width-limited", limited);
++  }
++
+   #getMaxRailWidth() {
+-    return this.#updateRailMaxWidth();
++    const hard = this.#updateRailMaxWidth();
++    const content = this.#getRailContentWidth();
++    if (!content) {
++      return hard;
++    }
++    return Math.max(MIN_RAIL_WIDTH, Math.min(hard, content));
+   }
+ 
+   #clampRailWidth(width) {
+@@ -678,7 +739,7 @@ export class PersonalGroupsUI {
+       return;
+     }
+     const width = Math.round(this.rail.getBoundingClientRect().width);
+-    const max = this.#updateRailMaxWidth();
++    const max = this.#getMaxRailWidth();
+     const min = Math.min(MIN_RAIL_WIDTH, width);
+     resizer.setAttribute("aria-valuemin", String(min));
+     resizer.setAttribute("aria-valuemax", String(max));
+@@ -693,19 +754,7 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this.#updateRailMaxWidth();
+-    const stored = this.manager.railWidth;
+-    const fixed = stored > 0;
+-    if (fixed) {
+-      const width = Math.max(MIN_RAIL_WIDTH, Math.round(stored));
+-      this.rail.setAttribute("data-width-fixed", "true");
+-      this.rail.style.setProperty(
+-        "--personal-groups-rail-width",
+-        `${width}px`
+-      );
+-    } else {
+-      this.rail.removeAttribute("data-width-fixed");
+-      this.rail.style.removeProperty("--personal-groups-rail-width");
+-    }
++    this.#applyRailCap();
+     this.#updateRailResizerAria();
+     this.#renderPinnedRail();
+     this.#queueScrollButtonsUpdate();
+@@ -766,19 +815,21 @@ export class PersonalGroupsUI {
+     const delta = press.rtl
+       ? press.startX - event.clientX
+       : event.clientX - press.startX;
++    const width = this.#clampRailWidth(press.startWidth + delta);
+     if (!press.dragging) {
+       if (Math.abs(delta) < 2) {
+         return;
+       }
++      if (Math.abs(width - press.startWidth) < 1) {
++        // The panel is already as wide as its content (or the 50% ceiling).
++        return;
++      }
+       press.dragging = true;
+       this.rail.setAttribute("data-resizing", "true");
+     }
+-    const width = this.#clampRailWidth(press.startWidth + delta);
+-    this.rail.setAttribute("data-width-fixed", "true");
+-    this.rail.style.setProperty(
+-      "--personal-groups-rail-width",
+-      `${width}px`
+-    );
++    this._railCap = width;
++    this.rail.setAttribute("data-width-limited", "true");
++    this.rail.style.setProperty("--personal-groups-rail-cap", `${width}px`);
+     this.#updateRailResizerAria();
+     this.#renderPinnedRail();
+     this.#queueScrollButtonsUpdate();
+@@ -801,7 +852,7 @@ export class PersonalGroupsUI {
+     if (press.dragging && this.rail) {
+       const value =
+         parseInt(
+-          this.rail.style.getPropertyValue("--personal-groups-rail-width"),
++          this.rail.style.getPropertyValue("--personal-groups-rail-cap"),
+           10
+         ) || this.#clampRailWidth(press.startWidth);
+       this.manager.railWidth = value;
+@@ -978,6 +1029,13 @@ export class PersonalGroupsUI {
+           "aria-hidden": "true",
+         })
+       );
++    } else if (name) {
++      chip.append(
++        h("span", {
++          class: "personal-group-chip-name",
++          text: truncateChipName(name),
++        })
++      );
+     } else {
+       chip.append(
+         h("span", {
+@@ -985,14 +1043,6 @@ export class PersonalGroupsUI {
+           "aria-hidden": "true",
+         })
+       );
+-      if (name) {
+-        chip.append(
+-          h("span", {
+-            class: "personal-group-chip-name",
+-            text: truncateChipName(name),
+-          })
+-        );
+-      }
+     }
+     if (this.manager.showCounts) {
+       chip.append(
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 689da42d052c..3352b7a15d71 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -63,23 +63,13 @@
+   flex: 0 1 auto;
+   gap: 4px;
+   min-width: 0;
+-  max-width: var(--personal-groups-rail-max, 50vw);
++  max-width: var(--personal-groups-rail-cap, var(--personal-groups-rail-max, 50vw));
+   margin-inline: 4px 6px;
+   color: inherit;
+   font-size: var(--personal-ui-font-size, inherit);
+   -moz-window-dragging: no-drag;
+ }
+ 
+-#personal-groups-rail[data-width-fixed] {
+-  flex: 0 0 auto;
+-  width: clamp(
+-    180px,
+-    var(--personal-groups-rail-width, 240px),
+-    var(--personal-groups-rail-max, 50vw)
+-  );
+-  max-width: none;
+-}
+-
+ #personal-groups-rail[data-resizing] {
+   user-select: none;
+ }
+@@ -146,8 +136,8 @@
+   align-items: center;
+   gap: 6px;
+   flex: 0 0 auto;
+-  min-width: 72px;
+-  max-width: max(172px, 13.5em);
++  min-width: 56px;
++  max-width: max(176px, 14em);
+   height: 26px;
+   padding: 0 9px;
+   border: 1px solid color-mix(in srgb, var(--personal-group-color) 48%, transparent);
+@@ -173,7 +163,7 @@
+ }
+ 
+ .personal-group-chip:not(.personal-group-chip-default):not(.personal-group-chip-unnamed):not(:has(.personal-group-chip-count)) {
+-  min-width: 56px;
++  min-width: 40px;
+ }
+ 
+ .personal-group-chip:hover {
+@@ -427,13 +417,21 @@
+ }
+ 
+ .personal-group-chip-count {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
+   flex: 0 0 auto;
++  box-sizing: border-box;
++  min-width: 18px;
++  height: 18px;
+   padding: 0 5px;
+-  border-radius: 8px;
++  border-radius: 9px;
+   background: color-mix(in srgb, currentColor 14%, transparent);
+-  font-size: 0.82em;
+-  line-height: 16px;
+-  opacity: 0.82;
++  font-size: 1em;
++  font-weight: var(--font-weight-bold, 700);
++  font-variant-numeric: tabular-nums;
++  line-height: 1;
++  opacity: 0.86;
+ }
+ 
+ .personal-group-chip-cloud {

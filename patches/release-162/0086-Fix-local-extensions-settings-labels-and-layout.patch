@@ -1,0 +1,130 @@
+From a65cbd538b72977add7778c8c94159c5e6c65d08 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 22 Dec 2026 23:58:49 +0300
+Subject: [PATCH 086/158] Fix local extensions settings labels and layout
+
+---
+ .../preferences/config/nimbus-fox.mjs         |  1 -
+ .../nimbus-fox-local-extensions.css           |  6 +-----
+ .../nimbus-fox-local-extensions.mjs           | 16 ++++++--------
+ browser/locales/en-US/browser/personal.ftl    | 21 ++++++-------------
+ 4 files changed, 13 insertions(+), 31 deletions(-)
+
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index f320d7f2b355..1239c8c90aa0 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -689,7 +689,6 @@ SettingGroupManager.registerGroups({
+     items: [
+       {
+         id: "nimbusFoxLocalExtensions",
+-        l10nId: "personal-nimbusfox-local-extensions",
+         control: "nimbus-fox-local-extensions",
+       },
+     ],
+diff --git a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css
+index 931a6e482d48..dc55597eb877 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css
++++ b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css
+@@ -24,6 +24,7 @@
+   color: var(--text-color-deemphasized, inherit);
+   font-size: 0.92em;
+   line-height: 1.35;
++  margin-block-end: var(--space-small, 4px);
+ }
+ 
+ .local-ext-button {
+@@ -219,11 +220,6 @@
+   scrollbar-width: thin;
+ }
+ 
+-.local-ext-group-main {
+-  color: var(--text-color-deemphasized, inherit);
+-  font-size: 0.82em;
+-}
+-
+ .local-ext-empty {
+   color: var(--text-color-deemphasized, inherit);
+   font-size: 0.92em;
+diff --git a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
+index 79ede228737c..08d9ae3d35de 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
+@@ -33,6 +33,8 @@ function errorL10nId(code) {
+  * @tagname nimbus-fox-local-extensions
+  */
+ export class NimbusFoxLocalExtensions extends MozBaseInputElement {
++  static inputLayout = "block";
++
+   static properties = {
+     _entries: { state: true },
+     _groups: { state: true },
+@@ -300,12 +302,6 @@ export class NimbusFoxLocalExtensions extends MozBaseInputElement {
+                           )}
+                       />
+                       <span class="local-ext-group-label">${group.label}</span>
+-                      ${group.isMain
+-                        ? html`<span
+-                            class="local-ext-group-main"
+-                            data-l10n-id="personal-local-extensions-group-main"
+-                          ></span>`
+-                        : nothing}
+                     </label>
+                   `;
+                 })}
+@@ -387,11 +383,11 @@ export class NimbusFoxLocalExtensions extends MozBaseInputElement {
+             ?disabled=${busy}
+             @click=${() => this.#onAddFolder()}
+           ></button>
+-          <span
+-            class="local-ext-toolbar-hint"
+-            data-l10n-id="personal-local-extensions-hint"
+-          ></span>
+         </div>
++        <div
++          class="local-ext-toolbar-hint"
++          data-l10n-id="personal-local-extensions-hint"
++        ></div>
+         ${this.#renderError()}
+         ${this._entries.length
+           ? html`<div class="local-ext-list">
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 7bfa2c9c2753..9e50ec7b41e5 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -347,29 +347,20 @@ personal-gesture-action-open-link-new-tab = Open link under pointer in a new tab
+ personal-nimbusfox-extensions-group =
+     .label = Local extensions
+     .description = Unpacked extensions loaded from folders on this computer.
+-personal-nimbusfox-local-extensions =
+-    .label = Local extensions
+-    .description = Add a folder with a Firefox extension (manifest.json with browser_specific_settings.gecko.id). Extensions load on every start, keep their storage between restarts, and can be limited to selected tab groups.
+-personal-local-extensions-add =
+-    .label = Add folder…
+-personal-local-extensions-reload =
+-    .label = Reload
+-personal-local-extensions-remove =
+-    .label = Remove
+-personal-local-extensions-repick =
+-    .label = Choose folder…
++personal-local-extensions-add = Add folder…
++personal-local-extensions-reload = Reload
++personal-local-extensions-remove = Remove
++personal-local-extensions-repick = Choose folder…
+ personal-local-extensions-pick-title = Choose extension folder
+-personal-local-extensions-hint = Folders are loaded as local extensions on every start. Replace files in the folder and press Reload (or restart the browser) to update.
++personal-local-extensions-hint = The folder must contain a Firefox extension (manifest.json with browser_specific_settings.gecko.id). Folders load on every start; replace files in the folder and press Reload (or restart the browser) to update.
+ personal-local-extensions-empty = No local extensions yet.
+ personal-local-extensions-status-ok = Loaded
+ personal-local-extensions-status-loading = Loading…
+-personal-local-extensions-scope-toggle =
+-    .label = Only in selected groups
++personal-local-extensions-scope-toggle = Only in selected groups
+ personal-local-extensions-scope-hint = Content scripts, network requests, tab access and menus work only in the checked groups. The toolbar button, badge and popup stay available everywhere.
+ personal-local-extensions-scope-empty = No groups selected — the extension is disabled until you select a group.
+ personal-local-extensions-scope-missing = A selected group was deleted — the extension is disabled until you select an existing group.
+ personal-local-extensions-scope-missing-partial = One of the selected groups was deleted. Select an existing group to restore the extension there.
+-personal-local-extensions-group-main = main
+ personal-local-extensions-error-missing-folder = Folder not found.
+ personal-local-extensions-error-manifest-missing = manifest.json not found in the folder.
+ personal-local-extensions-error-manifest-invalid = manifest.json is invalid.

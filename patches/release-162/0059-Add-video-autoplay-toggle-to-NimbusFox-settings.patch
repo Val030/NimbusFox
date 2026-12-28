@@ -1,0 +1,123 @@
+From 408f5106a5090d56403e7ee82e8ea276102e5879 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 14:51:14 +0300
+Subject: [PATCH 059/158] Add video autoplay toggle to NimbusFox settings
+
+---
+ .../preferences/config/nimbus-fox.mjs         | 27 +++++++++++++++++++
+ .../components/preferences/config/privacy.mjs |  8 ++++--
+ browser/components/preferences/preferences.js |  7 ++++-
+ browser/locales/en-US/browser/personal.ftl    |  6 +++++
+ 4 files changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index b0f9357ea37b..3a0381cac400 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -28,6 +28,11 @@ Preferences.addAll([
+   { id: "browser.personal.ui.fontSize", type: "int" },
+ ]);
+ 
++// The Privacy pane registers this pref too; allow either pane to load first.
++if (!Preferences.get("media.autoplay.default")) {
++  Preferences.add({ id: "media.autoplay.default", type: "int" });
++}
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabsStyle",
+   pref: "browser.personal.tabs.style",
+@@ -53,6 +58,17 @@ Preferences.addSetting({
+   pref: "browser.personal.tabs.protectPinned",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxAutoplay",
++  pref: "media.autoplay.default",
++  get(value) {
++    return value === 0;
++  },
++  set(value) {
++    return value ? 0 : 1;
++  },
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabMinWidth",
+   pref: TAB_MIN_WIDTH_PREF,
+@@ -222,4 +238,15 @@ SettingGroupManager.registerGroups({
+       },
+     ],
+   },
++  nimbusFoxVideo: {
++    l10nId: "personal-nimbusfox-video-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxAutoplay",
++        l10nId: "personal-nimbusfox-autoplay",
++        control: "moz-toggle",
++      },
++    ],
++  },
+ });
+diff --git a/browser/components/preferences/config/privacy.mjs b/browser/components/preferences/config/privacy.mjs
+index 175e52a211f6..83558b00b88b 100644
+--- a/browser/components/preferences/config/privacy.mjs
++++ b/browser/components/preferences/config/privacy.mjs
+@@ -281,6 +281,11 @@ const SECURITY_PRIVACY_STATUS_CARD_ENABLED =
+     false
+   );
+ 
++// The NimbusFox pane may have registered this pref already.
++if (!Preferences.get("media.autoplay.default")) {
++  Preferences.add({ id: "media.autoplay.default", type: "int" });
++}
++
+ Preferences.addAll([
+   // Settings UI
+   { id: "browser.settings-redesign.enabled", type: "bool" },
+@@ -382,8 +387,7 @@ Preferences.addAll([
+   { id: "browser.ipProtection.usageCache", type: "string" },
+   { id: "browser.ipProtection.upgradeNotAvailable", type: "bool" },
+ 
+-  // Media
+-  { id: "media.autoplay.default", type: "int" },
++  // Media prefs are registered above (shared with the NimbusFox pane)
+ 
+   // Buttons
+   { id: "pref.privacy.disable_button.view_passwords", type: "bool" },
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index f046e1ac2477..58fc81c0415b 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -400,7 +400,12 @@ const CONFIG_PANES = Object.freeze({
+   nimbusFox: {
+     l10nId: "personal-nimbusfox-settings-header",
+     iconSrc: "chrome://global/skin/icons/settings.svg",
+-    groupIds: ["nimbusFoxTabs", "nimbusFoxTabBehavior", "nimbusFoxTopBar"],
++    groupIds: [
++      "nimbusFoxTabs",
++      "nimbusFoxTabBehavior",
++      "nimbusFoxTopBar",
++      "nimbusFoxVideo",
++    ],
+     module: "chrome://browser/content/preferences/config/nimbus-fox.mjs",
+   },
+   notifications: {
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 35154b840e8f..8b5ac5dc0c56 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -138,6 +138,12 @@ personal-nimbusfox-tabs-protect-pinned =
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips.
++personal-nimbusfox-video-group =
++    .label = Video
++    .description = Video playback on websites. Changes apply immediately.
++personal-nimbusfox-autoplay =
++    .label = Allow video autoplay with sound
++    .description = Websites (including YouTube) can start videos with sound automatically. When off, videos wait for the Play button.
+ 
+ ## Personal browser: end-to-end encrypted sync
+ 

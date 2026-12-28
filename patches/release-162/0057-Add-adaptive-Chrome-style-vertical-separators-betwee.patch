@@ -1,0 +1,154 @@
+From 941193ef5eb5c16afc06b400269f291b317fbfe1 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 10:59:23 +0300
+Subject: [PATCH 057/158] Add adaptive Chrome-style vertical separators between
+ tabs
+
+Draw subtle 1x18 px vertical dividers between inactive tabs in horizontal Classic and Square tab strips, hidden next to selected, hovered, multiselected or dragged tabs. Track visible tab widths with the existing ResizeObserver and enable the separators only while tabs are at least 110 px wide, so dense/compressed tab strips stay clean (Chrome-like behaviour).
+---
+ .../personal/content/personal-groups-ui.mjs   | 70 +++++++++++++++++++
+ .../personal/content/personal-tabs.css        | 22 ++++++
+ 2 files changed, 92 insertions(+)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index d3ae90af797d..5b9fcb3f0a0e 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -33,6 +33,7 @@ const DOUBLE_CLICK_MS = 350;
+ const RESIZER_DRAG_THRESHOLD = 4;
+ const PINNED_DRAG_THRESHOLD = 4;
+ const CHIP_DRAG_THRESHOLD = 5;
++const TAB_SEPARATOR_MIN_WIDTH = 110;
+ 
+ function truncateChipName(name) {
+   const chars = Array.from(name);
+@@ -113,6 +114,7 @@ export class PersonalGroupsUI {
+     this._pinnedSuppressClick = null;
+     this._lastResizerClick = null;
+     this._resizeObserver = null;
++    this._observedTabElements = new Set();
+     this._railMaxWidth = 0;
+     this._railCap = 0;
+     this._chipsScrollFrame = 0;
+@@ -283,6 +285,7 @@ export class PersonalGroupsUI {
+       this.#updateRailResizerAria();
+       this.#renderPinnedRail();
+       this.#queueScrollButtonsUpdate();
++      this.#updateTabSeparators();
+     });
+     if (this.rail) {
+       this._resizeObserver.observe(this.rail);
+@@ -296,6 +299,71 @@ export class PersonalGroupsUI {
+     if (target) {
+       this._resizeObserver.observe(target);
+     }
++    const tabs = document.getElementById("tabbrowser-tabs");
++    if (tabs) {
++      this._resizeObserver.observe(tabs);
++    }
++    const arrowScrollbox = document.getElementById(
++      "tabbrowser-arrowscrollbox"
++    );
++    if (arrowScrollbox) {
++      this._resizeObserver.observe(arrowScrollbox);
++    }
++    this.#syncTabSeparatorObservers();
++    this.#updateTabSeparators();
++  }
++
++  #syncTabSeparatorObservers() {
++    if (!this._resizeObserver) {
++      return;
++    }
++    const currentTabs = new Set(
++      document.querySelectorAll("#tabbrowser-tabs .tabbrowser-tab")
++    );
++    for (const tab of currentTabs) {
++      if (!this._observedTabElements.has(tab)) {
++        this._observedTabElements.add(tab);
++        this._resizeObserver.observe(tab);
++      }
++    }
++    for (const tab of this._observedTabElements) {
++      if (!currentTabs.has(tab)) {
++        this._observedTabElements.delete(tab);
++        this._resizeObserver.unobserve(tab);
++      }
++    }
++  }
++
++  #updateTabSeparators() {
++    const tabs = document.getElementById("tabbrowser-tabs");
++    if (!tabs) {
++      return;
++    }
++    if (tabs.verticalMode || tabs.getAttribute("orient") !== "horizontal") {
++      tabs.removeAttribute("tab-separators");
++      return;
++    }
++    let visibleTabs = 0;
++    let minWidth = Infinity;
++    for (const tab of tabs.querySelectorAll(".tabbrowser-tab")) {
++      if (
++        !tab.isConnected ||
++        tab.hidden ||
++        tab.closing ||
++        tab.pinned ||
++        tab.hasAttribute("personal-pinned")
++      ) {
++        continue;
++      }
++      const width = tab.getBoundingClientRect().width;
++      if (width <= 0.5) {
++        continue;
++      }
++      visibleTabs++;
++      minWidth = Math.min(minWidth, width);
++    }
++    const show = visibleTabs >= 2 && minWidth >= TAB_SEPARATOR_MIN_WIDTH;
++    tabs.toggleAttribute("tab-separators", show);
+   }
+ 
+   #attachGlobalListeners() {
+@@ -413,6 +481,8 @@ export class PersonalGroupsUI {
+     if (!this.rail) {
+       return;
+     }
++    this.#syncTabSeparatorObservers();
++    this.#updateTabSeparators();
+     if (this._chipPress?.dragging) {
+       this._chipRenderDeferred = true;
+       return;
+diff --git a/browser/components/personal/content/personal-tabs.css b/browser/components/personal/content/personal-tabs.css
+index 8ea0eaa647c2..36c130b6cc25 100644
+--- a/browser/components/personal/content/personal-tabs.css
++++ b/browser/components/personal/content/personal-tabs.css
+@@ -45,6 +45,28 @@
+     border: 0;
+   }
+ 
++  /* Adaptive Chrome-style vertical separators between inactive tabs. */
++  #tabbrowser-tabs[orient="horizontal"][tab-separators] .tab-stack {
++    position: relative;
++  }
++
++  #tabbrowser-tabs[orient="horizontal"][tab-separators]
++    .tabbrowser-tab[fadein]:not([pinned], [selected], [multiselected], :hover, [dragtarget]):has(
++      + .tabbrowser-tab[fadein]:not([pinned], [selected], [multiselected], :hover, [dragtarget])
++    )
++    > .tab-stack::after {
++    content: "";
++    position: absolute;
++    inset-block-start: 50%;
++    inset-inline-end: calc(-1 * var(--tab-margin-overflow-clip, 2px));
++    width: 1px;
++    height: 18px;
++    border-radius: 1px;
++    background-color: color-mix(in srgb, currentColor 24%, transparent);
++    transform: translateY(-50%);
++    pointer-events: none;
++  }
++
+   .tabbrowser-tab[usercontextid] {
+     --tab-border-color-selected: var(--toolbarbutton-outline-color-selected);
+     --tab-border-color-selected-leading: var(--toolbarbutton-outline-color-selected);

@@ -1,0 +1,366 @@
+From 2c5085ad59eae02bb26449207edc1887423001fd Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 24 Dec 2026 14:33:14 +0300
+Subject: [PATCH 096/158] Polish folder underline, tab menu, private tabs,
+ split view guard and pinned suspend
+
+---
+ browser/base/content/browser-commands.js      |  3 +-
+ browser/base/content/main-popupset.inc.xhtml  |  3 ++
+ browser/base/content/nsContextMenu.sys.mjs    | 12 ++++--
+ .../personal/content/personal-groups-ui.mjs   | 36 +++++++++++++----
+ .../content/personal-private-tabs.mjs         |  6 +++
+ .../personal/content/personal-tab-groups.mjs  | 40 ++++++++++++++++++-
+ .../content/personal-tab-suspension.mjs       |  1 +
+ .../tabbrowser/content/tab-context-menu.js    | 14 ++++++-
+ browser/components/tabbrowser/content/tab.mjs |  4 +-
+ browser/locales/en-US/browser/personal.ftl    |  4 +-
+ 10 files changed, 106 insertions(+), 17 deletions(-)
+
+diff --git a/browser/base/content/browser-commands.js b/browser/base/content/browser-commands.js
+index f006496de17f..74fc0175f502 100644
+--- a/browser/base/content/browser-commands.js
++++ b/browser/base/content/browser-commands.js
+@@ -87,7 +87,8 @@ var BrowserCommands = {
+       !gBrowser.selectedTab ||
+       gBrowser.selectedTab.hidden ||
+       gBrowser.selectedTab.pinned ||
+-      gBrowser.selectedTab.splitview
++      gBrowser.selectedTab.splitview ||
++      gBrowser.selectedTab.hasAttribute("personal-stack-id")
+     ) {
+       return;
+     }
+diff --git a/browser/base/content/main-popupset.inc.xhtml b/browser/base/content/main-popupset.inc.xhtml
+index 5f2471132c02..8783cf8101ff 100644
+--- a/browser/base/content/main-popupset.inc.xhtml
++++ b/browser/base/content/main-popupset.inc.xhtml
+@@ -48,6 +48,9 @@
+         </menu>
+       </menupopup>
+     </menu>
++    <menuitem id="context_personalStackNew"
++      data-l10n-id="personal-stack-tab-context-new"
++      hidden="true"/>
+     <menuitem id="context_personalStackCreate"
+       data-l10n-id="personal-stack-tab-context-create"
+       hidden="true"/>
+diff --git a/browser/base/content/nsContextMenu.sys.mjs b/browser/base/content/nsContextMenu.sys.mjs
+index aa92f8144a0e..8f1d4f4be194 100644
+--- a/browser/base/content/nsContextMenu.sys.mjs
++++ b/browser/base/content/nsContextMenu.sys.mjs
+@@ -562,15 +562,18 @@ export class nsContextMenu {
+       "context-previewlink",
+       lazy.LinkPreview.shouldShowContextMenu(this)
+     );
+-    let isHiddenTab = !!window.gBrowser?.getTabForBrowser(this.browser)?.hidden;
+-    let isPinnedTab = !!window.gBrowser?.getTabForBrowser(this.browser)?.pinned;
++    let currentTab = window.gBrowser?.getTabForBrowser(this.browser);
++    let isHiddenTab = !!currentTab?.hidden;
++    let isPinnedTab = !!currentTab?.pinned;
++    let isPersonalFolderTab = !!currentTab?.hasAttribute("personal-stack-id");
+     this.showItem(
+       "context-openlinkinsplitview",
+       shouldShow &&
+         showSplitViews &&
+         !currentTabInSplitView &&
+         !isHiddenTab &&
+-        !isPinnedTab
++        !isPinnedTab &&
++        !isPersonalFolderTab
+     );
+   }
+ 
+@@ -1618,6 +1621,9 @@ export class nsContextMenu {
+   openLinkInSplitView() {
+     let win = this.window;
+     let currentTab = win.gBrowser.getTabForBrowser(this.browser);
++    if (currentTab?.hasAttribute("personal-stack-id")) {
++      return;
++    }
+     let userContextId = currentTab ? currentTab.userContextId : 0;
+     let params = {
+       userContextId,
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index feb5e96ccade..f2574c63acb8 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -3634,16 +3634,21 @@ export class PersonalGroupsUI {
+     if (!members.length) {
+       return;
+     }
++    const lastMember = members[members.length - 1];
+     const firstRect = header.getBoundingClientRect();
+-    const lastRect = members[members.length - 1].getBoundingClientRect();
++    const lastRect = lastMember.getBoundingClientRect();
+     if (firstRect.width <= 0.5 || lastRect.width <= 0.5) {
+       return;
+     }
+     const vertical = this.#isVerticalMode();
+     const headerStyle = getComputedStyle(header);
++    const headerAfter = getComputedStyle(header, "::after");
+     const thickness = Math.max(
+       2,
+-      parseFloat(headerStyle.getPropertyValue("--personal-stack-underline-height")) ||
++      parseFloat(headerAfter.height) ||
++        parseFloat(
++          headerStyle.getPropertyValue("--personal-stack-underline-height")
++        ) ||
+         3
+     );
+     const overlay = h("div", {
+@@ -3655,28 +3660,36 @@ export class PersonalGroupsUI {
+       headerStyle.getPropertyValue("--personal-stack-color") ||
+         "var(--tab-group-blue, #5e6a77)"
+     );
++    if (headerAfter.backgroundColor) {
++      overlay.style.backgroundColor = headerAfter.backgroundColor;
++    }
+     if (vertical) {
+       const marginBlock =
+         parseFloat(headerStyle.getPropertyValue("--tab-margin-block-vertical")) ||
+         2;
+       const top = firstRect.top;
+       const bottom = lastRect.bottom - marginBlock;
+-      overlay.style.left = `${Math.round(firstRect.left)}px`;
+-      overlay.style.top = `${Math.round(top)}px`;
+-      overlay.style.width = `${Math.round(thickness)}px`;
+-      overlay.style.height = `${Math.max(0, Math.round(bottom - top))}px`;
++      overlay.style.left = `${firstRect.left}px`;
++      overlay.style.top = `${top}px`;
++      overlay.style.width = `${thickness}px`;
++      overlay.style.height = `${Math.max(0, bottom - top)}px`;
+       overlay.style.borderEndEndRadius = `${thickness / 2}px`;
+     } else {
+       const distance =
++        parseFloat(headerAfter.bottom) ||
+         parseFloat(
+           headerStyle.getPropertyValue(
+             "--tab-group-line-toolbar-border-distance"
+           )
+-        ) || 1;
++        ) ||
++        1;
+       const radius =
+         parseFloat(headerStyle.getPropertyValue("--tab-border-radius")) || 8;
++      const lastStack =
++        lastMember.querySelector(".tab-stack")?.getBoundingClientRect() ||
++        lastRect;
+       const left = firstRect.left;
+-      const right = lastRect.right - Math.max(0, radius) / 2;
++      const right = lastStack.right - Math.max(0, radius) / 2;
+       const top = firstRect.bottom - distance - thickness;
+       overlay.style.left = `${left}px`;
+       overlay.style.top = `${top}px`;
+@@ -3882,6 +3895,7 @@ export class PersonalGroupsUI {
+     if (!popup) {
+       return;
+     }
++    const newItem = document.getElementById("context_personalStackNew");
+     const createItem = document.getElementById("context_personalStackCreate");
+     const moveMenu = document.getElementById("context_personalStackMove");
+     const movePopup = document.getElementById(
+@@ -3903,6 +3917,9 @@ export class PersonalGroupsUI {
+       const eligible = tabs.filter(
+         tab => isStackableTab(tab) && tab.group === group
+       );
++      if (newItem) {
++        newItem.hidden = !this.manager.activeGroup?.isConnected;
++      }
+       if (createItem) {
+         createItem.hidden = !eligible.length;
+       }
+@@ -3930,6 +3947,9 @@ export class PersonalGroupsUI {
+         }
+       }
+     });
++    newItem?.addEventListener("command", () => {
++      this.createEmptyFolderFromToolbar();
++    });
+     createItem?.addEventListener("command", () => {
+       const trigger =
+         popup._personalTriggerTab ||
+diff --git a/browser/components/personal/content/personal-private-tabs.mjs b/browser/components/personal/content/personal-private-tabs.mjs
+index 38acd3cc6c6f..1b070de5e7e1 100644
+--- a/browser/components/personal/content/personal-private-tabs.mjs
++++ b/browser/components/personal/content/personal-private-tabs.mjs
+@@ -567,6 +567,12 @@ export class PersonalPrivateTabs {
+     if (anchorTab?.group !== group) {
+       return null;
+     }
++    const stack = this.manager.getStackForTab?.(anchorTab);
++    if (stack) {
++      const members = this.manager.getStackTabs?.(group, stack.id) || [];
++      const last = members[members.length - 1];
++      return last?.parentNode === group ? last.nextSibling : null;
++    }
+     if (anchorTab.hasAttribute("personal-pinned")) {
+       return tabs.find(tab => !tab.hasAttribute("personal-pinned")) || null;
+     }
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 89e5f8780394..a0a88e5c4fa1 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -99,6 +99,8 @@ class PersonalTabGroupsManager {
+     this._originalMoveTabToStart = null;
+     this._originalMoveTabToEnd = null;
+     this._originalAddTab = null;
++    this._originalAddTabSplitView = null;
++    this._originalMoveTabToSplitView = null;
+     this._containerObserver = null;
+     this.privateTabs = null;
+     this._reopenQueue = Promise.resolve();
+@@ -1501,7 +1503,7 @@ class PersonalTabGroupsManager {
+       !newTab?.isConnected ||
+       !group?.isConnected ||
+       newTab.group !== group ||
+-      !isStackableTab(newTab) ||
++      newTab.pinned ||
+       !isStackableTab(previousSelectedTab)
+     ) {
+       return;
+@@ -2121,6 +2123,33 @@ class PersonalTabGroupsManager {
+     return changed;
+   }
+ 
++  #installSplitViewGuards() {
++    if (this._originalAddTabSplitView) {
++      return;
++    }
++    this._originalAddTabSplitView = gBrowser.addTabSplitView;
++    this._originalMoveTabToSplitView = gBrowser.moveTabToSplitView;
++    gBrowser.addTabSplitView = (tabs, options) => {
++      if (
++        (tabs || []).some(tab => getTabStackId(tab))
++      ) {
++        return null;
++      }
++      return this._originalAddTabSplitView.call(gBrowser, tabs, options);
++    };
++    gBrowser.moveTabToSplitView = (tab, splitView, insertAtIndex) => {
++      if (getTabStackId(tab)) {
++        return false;
++      }
++      return this._originalMoveTabToSplitView.call(
++        gBrowser,
++        tab,
++        splitView,
++        insertAtIndex
++      );
++    };
++  }
++
+   #installAddTabOverride() {
+     if (this._originalAddTab) {
+       return;
+@@ -2533,6 +2562,7 @@ class PersonalTabGroupsManager {
+     this.ui.init();
+     this.#installMoveTabOverrides();
+     this.#installAddTabOverride();
++    this.#installSplitViewGuards();
+     this.#attachContainerObserver();
+     this.#applyUiFontSize();
+     this.#attachPrefObserver();
+@@ -2799,6 +2829,14 @@ class PersonalTabGroupsManager {
+       gBrowser.addTab = this._originalAddTab;
+       this._originalAddTab = null;
+     }
++    if (this._originalAddTabSplitView) {
++      gBrowser.addTabSplitView = this._originalAddTabSplitView;
++      this._originalAddTabSplitView = null;
++    }
++    if (this._originalMoveTabToSplitView) {
++      gBrowser.moveTabToSplitView = this._originalMoveTabToSplitView;
++      this._originalMoveTabToSplitView = null;
++    }
+     if (this._containerObserver) {
+       for (const topic of [
+         "contextual-identity-created",
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index a36e12639124..810e1ac837ab 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -1529,6 +1529,7 @@ export class PersonalTabSuspensionManager {
+       return false;
+     }
+     if (
++      !manual &&
+       !this.allowPinned &&
+       (tab.pinned || tab.hasAttribute("personal-pinned"))
+     ) {
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index e7997a48efe0..657b2919e560 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -855,7 +855,11 @@ var TabContextMenu = {
+       "context_reverseSplitView"
+     );
+     let hasSplitViewTab = this.contextTabs.some(tab => tab.splitview);
+-    contextMoveTabToNewSplitView.hidden = !splitViewEnabled || hasSplitViewTab;
++    let hasPersonalFolderTab = this.contextTabs.some(tab =>
++      tab.hasAttribute("personal-stack-id")
++    );
++    contextMoveTabToNewSplitView.hidden =
++      !splitViewEnabled || hasSplitViewTab || hasPersonalFolderTab;
+     contextSeparateSplitView.hidden = !splitViewEnabled || !hasSplitViewTab;
+     contextReverseSplitView.hidden =
+       !splitViewEnabled || !hasSplitViewTab || this.multiselected;
+@@ -877,7 +881,8 @@ var TabContextMenu = {
+       contextMoveTabToNewSplitView.disabled =
+         this.contextTabs.length > 2 ||
+         pinnedTabs.length ||
+-        customizeTabs.length;
++        customizeTabs.length ||
++        hasPersonalFolderTab;
+     }
+ 
+     // Only one of Reload_Tab/Reload_Selected_Tabs should be visible.
+@@ -1576,6 +1581,11 @@ var TabContextMenu = {
+   },
+ 
+   moveTabsToSplitView() {
++    if (
++      this.contextTabs.some(tab => tab.hasAttribute("personal-stack-id"))
++    ) {
++      return;
++    }
+     let insertBefore = this.contextTabs.includes(gBrowser.selectedTab)
+       ? gBrowser.selectedTab
+       : this.contextTabs[0];
+diff --git a/browser/components/tabbrowser/content/tab.mjs b/browser/components/tabbrowser/content/tab.mjs
+index 811403b226a0..379006e24d10 100644
+--- a/browser/components/tabbrowser/content/tab.mjs
++++ b/browser/components/tabbrowser/content/tab.mjs
+@@ -695,7 +695,9 @@ export class MozTabbrowserTab extends MozElements.MozTab {
+         !this.splitview &&
+         !gBrowser.selectedTab.splitview &&
+         !this.pinned &&
+-        !gBrowser.selectedTab.pinned
++        !gBrowser.selectedTab.pinned &&
++        !this.hasAttribute("personal-stack-id") &&
++        !gBrowser.selectedTab.hasAttribute("personal-stack-id")
+       ) {
+         gBrowser.addTabSplitView([gBrowser.selectedTab, this], {
+           insertBefore: gBrowser.selectedTab,
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 403316e2f265..b1b97413c419 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -185,7 +185,7 @@ personal-nimbusfox-tab-suspend-allow-active =
+ personal-nimbusfox-tab-suspend-common-heading = Shared rules
+ personal-nimbusfox-tab-suspend-allow-pinned =
+     .label = Suspend pinned tabs
+-    .description = Allow suspending pinned tabs (regular and in groups) manually, by timer, and by memory-pressure unloading.
++    .description = Allow the timer and memory-pressure unloading to suspend pinned tabs (regular and in groups). Manual suspension from the tab or page context menu is always available.
+ personal-nimbusfox-tab-suspend-allow-audio =
+     .label = Suspend tabs playing audio
+     .description = Allow suspending tabs that are playing audio manually or by timer. Playback stops until the tab is restored. Firefox never unloads audio tabs on memory pressure.
+@@ -618,6 +618,8 @@ personal-stacks-menu-remove-all = Remove all tabs from folder
+ personal-stacks-menu-close-all = Close all folder tabs
+ personal-stack-toolbar-context-create =
+     .label = Create folder
++personal-stack-tab-context-new =
++    .label = Create folder
+ personal-stack-tab-context-create =
+     .label = Put in folder…
+ personal-stack-tab-context-move =

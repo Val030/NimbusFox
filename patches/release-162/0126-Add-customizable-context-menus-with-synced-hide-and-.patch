@@ -1,0 +1,1324 @@
+From 5a4904378459aeca8fb7a7601c3ca37efbef7a50 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 14:14:21 +0300
+Subject: [PATCH 126/158] Add customizable context menus with synced hide and
+ mark settings
+
+---
+ browser/app/profile/firefox.js                |   3 +
+ browser/base/content/browser-main.js          |   1 +
+ browser/base/content/browser.xhtml            |   4 +
+ .../content/personal-context-menus-data.mjs   | 341 ++++++++++++++++++
+ .../content/personal-context-menus.css        |  15 +
+ .../content/personal-context-menus.mjs        | 250 +++++++++++++
+ .../personal/content/personal-groups-ui.mjs   |   3 +
+ browser/components/personal/jar.mn            |   3 +
+ .../preferences/config/nimbus-fox.mjs         |  16 +
+ browser/components/preferences/jar.mn         |   2 +
+ browser/components/preferences/preferences.js |   1 +
+ .../components/preferences/preferences.xhtml  |   9 +
+ .../nimbus-fox-context-menus.css              | 168 +++++++++
+ .../nimbus-fox-context-menus.mjs              | 303 ++++++++++++++++
+ browser/locales/en-US/browser/personal.ftl    |  26 ++
+ 15 files changed, 1145 insertions(+)
+ create mode 100644 browser/components/personal/content/personal-context-menus-data.mjs
+ create mode 100644 browser/components/personal/content/personal-context-menus.css
+ create mode 100644 browser/components/personal/content/personal-context-menus.mjs
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index f08e243bc701..1ec074caeaf2 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1271,6 +1271,9 @@ pref("general.smoothScroll.msdPhysics.slowdownSpringConstant", 1400);
+ pref("general.smoothScroll.msdPhysics.slowdownMinDeltaMS", 50);
+ pref("general.smoothScroll.msdPhysics.slowdownMinDeltaRatio", "0.5");
+ 
++// Personal browser: context menu visibility and highlight overrides.
++pref("browser.personal.contextMenus.config", "");
++
+ // Personal browser: Stage 4 end-to-end encrypted sync (groups, tabs, pinned).
+ pref("browser.personal.sync.enabled", false);
+ pref("browser.personal.sync.rememberKey", true);
+diff --git a/browser/base/content/browser-main.js b/browser/base/content/browser-main.js
+index 1c7d9ec9caf5..6358448f2135 100644
+--- a/browser/base/content/browser-main.js
++++ b/browser/base/content/browser-main.js
+@@ -29,6 +29,7 @@
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-tab-groups.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-tab-suspension.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-mouse-gestures.mjs", { global: "current" });
++  ChromeUtils.importESModule("chrome://browser/content/personal/personal-context-menus.mjs", { global: "current" });
+   Services.scriptloader.loadSubScript("chrome://browser/content/places/places-menupopup.js", this);
+   Services.scriptloader.loadSubScript("chrome://browser/content/search/autocomplete-popup.js", this);
+   Services.scriptloader.loadSubScript("chrome://browser/content/search/searchbar.js", this);
+diff --git a/browser/base/content/browser.xhtml b/browser/base/content/browser.xhtml
+index e5a59353c2e5..b79e96857098 100644
+--- a/browser/base/content/browser.xhtml
++++ b/browser/base/content/browser.xhtml
+@@ -52,6 +52,10 @@
+     rel="stylesheet"
+     href="chrome://browser/content/personal/personal-mouse-gestures.css"
+   />
++  <link
++    rel="stylesheet"
++    href="chrome://browser/content/personal/personal-context-menus.css"
++  />
+ 
+   <link rel="stylesheet" href="chrome://browser/skin/controlcenter/panel.css" />
+   <link
+diff --git a/browser/components/personal/content/personal-context-menus-data.mjs b/browser/components/personal/content/personal-context-menus-data.mjs
+new file mode 100644
+index 000000000000..54a99152c19d
+--- /dev/null
++++ b/browser/components/personal/content/personal-context-menus-data.mjs
+@@ -0,0 +1,341 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export const PREF_CONTEXT_MENUS_CONFIG = "browser.personal.contextMenus.config";
++export const CONTEXT_MENU_MODE = Object.freeze({
++  NORMAL: "normal",
++  HIDDEN: "hidden",
++  MARKED: "marked",
++});
++
++export const CONTEXT_MENU_GROUPS = [
++  {
++    id: "page",
++    l10nId: "personal-context-menus-group-" + "page",
++    items: [
++      { id: "context-back", l10nId: "main-context-menu-back-3", fallback: "Back" },
++      { id: "context-forward", l10nId: "main-context-menu-forward-3", fallback: "Forward" },
++      { id: "context-reload", l10nId: "main-context-menu-reload-2", fallback: "Reload" },
++      { id: "context-stop", l10nId: "main-context-menu-stop-2", fallback: "Stop" },
++      { id: "context-bookmarkpage", l10nId: "main-context-menu-bookmark-page-2", fallback: "Bookmark Page…" },
++      { id: "context-viewsource-goToLine", l10nId: "view-source-context-go-to-line", fallback: "Go to Line…" },
++      { id: "context-viewsource-wrapLongLines", l10nId: "view-source-context-wrap-long-lines-2", fallback: "Wrap Long Lines" },
++      { id: "context-viewsource-highlightSyntax", l10nId: "view-source-context-highlight-syntax-2", fallback: "Syntax Highlighting" },
++      { id: "spell-no-suggestions", l10nId: "text-action-spell-no-suggestions", fallback: "No Spelling Suggestions" },
++      { id: "spell-add-to-dictionary", l10nId: "text-action-spell-add-to-dictionary", fallback: "Add to Dictionary" },
++      { id: "spell-undo-add-to-dictionary", l10nId: "text-action-spell-undo-add-to-dictionary", fallback: "Undo Add To Dictionary" },
++      { id: "context-openlinkincurrent", l10nId: "main-context-menu-open-link", fallback: "Open Link" },
++      { id: "context-openlinkincontainertab", l10nId: "main-context-menu-open-link-in-container-tab", fallback: "Open Link in New Container Tab", args: {"containerName": "…"} },
++      { id: "context-openlinkintab", l10nId: "main-context-menu-open-link-new-tab", fallback: "Open Link in New Tab" },
++      { id: "openLinkInPrivateTab", l10nId: "personal-context-open-link-private-tab", fallback: "Open Link in New Private Tab" },
++      { id: "context-openlinkinsplitview", l10nId: "main-context-menu-open-link-split-view", fallback: "Open Link in Split View" },
++      { id: "context-openlinkinusercontext-menu", l10nId: "main-context-menu-open-link-container-tab", fallback: "Open Link in New Container Tab" },
++      { id: "context-openlink", l10nId: "main-context-menu-open-link-new-window", fallback: "Open Link in New Window" },
++      { id: "context-openlinkprivate", l10nId: "main-context-menu-open-link-new-private-window", fallback: "Open Link in New Private Window" },
++      { id: "context-openlinksmartwindow", l10nId: "main-context-menu-open-link-new-smart-window", fallback: "Open Link in New Smart Window" },
++      { id: "context-previewlink", l10nId: "main-context-menu-preview-link", fallback: "Preview Link" },
++      { id: "context-bookmarklink", l10nId: "main-context-menu-bookmark-link-2", fallback: "Bookmark Link…" },
++      { id: "context-savelink", l10nId: "main-context-menu-save-link", fallback: "Save Link As…" },
++      { id: "context-copyemail", l10nId: "main-context-menu-copy-email", fallback: "Copy Email Address" },
++      { id: "context-copyphone", l10nId: "main-context-menu-copy-phone", fallback: "Copy Phone Number" },
++      { id: "context-copylink", l10nId: "main-context-menu-copy-link-simple", fallback: "Copy Link" },
++      { id: "context-stripOnShareLink", l10nId: "main-context-menu-copy-clean-link", fallback: "Copy Clean Link" },
++      { id: "context-sendlinktodevice", l10nId: "main-context-menu-link-send-to-device", fallback: "Send Link to Device" },
++      { id: "context-media-play", l10nId: "main-context-menu-media-play", fallback: "Play" },
++      { id: "context-media-pause", l10nId: "main-context-menu-media-pause", fallback: "Pause" },
++      { id: "context-media-mute", l10nId: "main-context-menu-media-mute", fallback: "Mute" },
++      { id: "context-media-unmute", l10nId: "main-context-menu-media-unmute", fallback: "Unmute" },
++      { id: "context-media-playbackrate", l10nId: "main-context-menu-media-play-speed-2", fallback: "Speed" },
++      { id: "context-media-playbackrate-050x", l10nId: "main-context-menu-media-play-speed-slow-2", fallback: "0.5×" },
++      { id: "context-media-playbackrate-100x", l10nId: "main-context-menu-media-play-speed-normal-2", fallback: "1.0×" },
++      { id: "context-media-playbackrate-125x", l10nId: "main-context-menu-media-play-speed-fast-2", fallback: "1.25×" },
++      { id: "context-media-playbackrate-150x", l10nId: "main-context-menu-media-play-speed-faster-2", fallback: "1.5×" },
++      { id: "context-media-playbackrate-200x", l10nId: "main-context-menu-media-play-speed-fastest-2", fallback: "2×" },
++      { id: "context-media-loop", l10nId: "main-context-menu-media-loop", fallback: "Loop" },
++      { id: "context-leave-dom-fullscreen", l10nId: "main-context-menu-media-video-leave-fullscreen", fallback: "Exit Full Screen" },
++      { id: "context-video-fullscreen", l10nId: "main-context-menu-media-video-fullscreen", fallback: "Full Screen" },
++      { id: "context-media-hidecontrols", l10nId: "main-context-menu-media-hide-controls", fallback: "Hide Controls" },
++      { id: "context-media-showcontrols", l10nId: "main-context-menu-media-show-controls", fallback: "Show Controls" },
++      { id: "context-viewvideo", l10nId: "main-context-menu-video-view-new-tab", fallback: "Open Video in New Tab" },
++      { id: "context-video-pictureinpicture", l10nId: "main-context-menu-media-watch-pip", fallback: "Watch in Picture-in-Picture" },
++      { id: "context-reloadimage", l10nId: "main-context-menu-image-reload", fallback: "Reload Image" },
++      { id: "context-viewimage", l10nId: "main-context-menu-image-view-new-tab", fallback: "Open Image in New Tab" },
++      { id: "context-saveimage", l10nId: "main-context-menu-image-save-as", fallback: "Save Image As…" },
++      { id: "context-video-saveimage", l10nId: "main-context-menu-video-take-snapshot", fallback: "Take Snapshot…" },
++      { id: "context-savevideo", l10nId: "main-context-menu-video-save-as", fallback: "Save Video As…" },
++      { id: "context-saveaudio", l10nId: "main-context-menu-audio-save-as", fallback: "Save Audio As…" },
++      { id: "context-copyimage-contents", l10nId: "main-context-menu-image-copy", fallback: "Copy Image" },
++      { id: "context-copyimage", l10nId: "main-context-menu-image-copy-link", fallback: "Copy Image Link" },
++      { id: "context-copyvideourl", l10nId: "main-context-menu-video-copy-link", fallback: "Copy Video Link" },
++      { id: "context-copyaudiourl", l10nId: "main-context-menu-audio-copy-link", fallback: "Copy Audio Link" },
++      { id: "context-sendimage", l10nId: "main-context-menu-image-email", fallback: "Email Image…" },
++      { id: "context-sendvideo", l10nId: "main-context-menu-video-email", fallback: "Email Video…" },
++      { id: "context-sendaudio", l10nId: "main-context-menu-audio-email", fallback: "Email Audio…" },
++      { id: "context-imagetext", l10nId: "main-context-menu-image-copy-text", fallback: "Copy Text From Image" },
++      { id: "context-viewimageinfo", l10nId: "main-context-menu-image-info", fallback: "View Image Info" },
++      { id: "context-viewimagedesc", l10nId: "main-context-menu-image-desc", fallback: "View Description" },
++      { id: "context-visual-search", l10nId: "personal-context-menu-item-visual-search", fallback: "Search image with…" },
++      { id: "context-setDesktopBackground", l10nId: "main-context-menu-image-set-image-as-background", fallback: "Set Image as Desktop Background…" },
++      { id: "context-savepage", l10nId: "main-context-menu-page-save", fallback: "Save Page As…" },
++      { id: "fill-login", l10nId: "personal-context-menu-item-fill-login", fallback: "Fill login" },
++      { id: "fill-login-generated-password", l10nId: "main-context-menu-suggest-strong-password", fallback: "Suggest Strong Password…" },
++      { id: "use-relay-mask", l10nId: "main-context-menu-use-relay-mask", fallback: "Use Relay Email Mask" },
++      { id: "manage-saved-logins", l10nId: "main-context-menu-manage-passwords", fallback: "Manage Passwords" },
++      { id: "context-undo", l10nId: "text-action-undo", fallback: "Undo" },
++      { id: "context-redo", l10nId: "text-action-redo", fallback: "Redo" },
++      { id: "context-cut", l10nId: "text-action-cut", fallback: "Cut" },
++      { id: "context-copy", l10nId: "text-action-copy", fallback: "Copy" },
++      { id: "context-paste", l10nId: "text-action-paste", fallback: "Paste" },
++      { id: "context-paste-no-formatting", l10nId: "text-action-paste-no-formatting", fallback: "Paste Without Formatting" },
++      { id: "context-delete", l10nId: "text-action-delete", fallback: "Delete" },
++      { id: "context-selectall", l10nId: "text-action-select-all", fallback: "Select All" },
++      { id: "context-pdfjs-comment-selection", l10nId: "text-action-comment-selection-2", fallback: "Add Comment to Selection" },
++      { id: "context-pdfjs-highlight-selection", l10nId: "text-action-highlight-selection-2", fallback: "Highlight Selection" },
++      { id: "context-reveal-password", l10nId: "main-context-menu-reveal-password", fallback: "Reveal Password" },
++      { id: "context-print-selection", l10nId: "main-context-menu-print-selection-2", fallback: "Print Selection…" },
++      { id: "context-copy-link-to-highlight", l10nId: "text-action-copy-link-to-highlight-2", fallback: "Copy Link to Highlight" },
++      { id: "context-copy-clean-link-to-highlight", l10nId: "text-action-copy-clean-link-to-highlight-2", fallback: "Copy Clean Link to Highlight" },
++      { id: "context-remove-highlight", l10nId: "text-action-remove-highlight-2", fallback: "Remove Highlight" },
++      { id: "context-pdfjs-undo", l10nId: "text-action-undo", fallback: "Undo" },
++      { id: "context-pdfjs-redo", l10nId: "text-action-redo", fallback: "Redo" },
++      { id: "context-pdfjs-cut", l10nId: "text-action-cut", fallback: "Cut" },
++      { id: "context-pdfjs-copy", l10nId: "text-action-copy", fallback: "Copy" },
++      { id: "context-pdfjs-paste", l10nId: "text-action-paste", fallback: "Paste" },
++      { id: "context-pdfjs-delete", l10nId: "text-action-delete", fallback: "Delete" },
++      { id: "context-pdfjs-select-all", l10nId: "text-action-select-all", fallback: "Select All" },
++      { id: "context-pdfjs-copy-page", l10nId: "main-context-menu-pdfjs-copy-page2", fallback: "Copy page" },
++      { id: "context-pdfjs-cut-page", l10nId: "main-context-menu-pdfjs-cut-page2", fallback: "Cut page" },
++      { id: "context-pdfjs-delete-page", l10nId: "main-context-menu-pdfjs-delete-page2", fallback: "Delete page" },
++      { id: "context-pdfjs-save-page", l10nId: "main-context-menu-pdfjs-save-page2", fallback: "Save selection as…" },
++      { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
++      { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
++      { id: "context-add-engine", l10nId: "main-context-menu-add-engine", fallback: "Add Search Engine" },
++      { id: "context-searchselect", l10nId: "personal-context-menu-item-search", fallback: "Search with…" },
++      { id: "context-searchselect-private", l10nId: "personal-context-menu-item-search-private", fallback: "Search in private window with…" },
++      { id: "context-translate-selection", l10nId: "main-context-menu-translate-selection", fallback: "Translate Selection…" },
++      { id: "context-turn-on-highlight-menu", l10nId: "main-context-menu-turn-on-actions-menu", fallback: "Turn On Actions Menu" },
++      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
++      { id: "context-create-aitab", l10nId: "personal-context-menu-item-create-ai-tab", fallback: "Create AI tab" },
++      { id: "frame", l10nId: "main-context-menu-frame", fallback: "This Frame" },
++      { id: "context-showonlythisframe", l10nId: "main-context-menu-frame-show-this", fallback: "Show Only This Frame" },
++      { id: "context-openframeintab", l10nId: "main-context-menu-frame-open-tab", fallback: "Open Frame in New Tab" },
++      { id: "context-openframe", l10nId: "main-context-menu-frame-open-window", fallback: "Open Frame in New Window" },
++      { id: "context-reloadframe", l10nId: "main-context-menu-frame-reload", fallback: "Reload Frame" },
++      { id: "context-bookmarkframe", l10nId: "main-context-menu-frame-add-bookmark", fallback: "Bookmark Frame…" },
++      { id: "context-saveframe", l10nId: "main-context-menu-frame-save-as", fallback: "Save Frame As…" },
++      { id: "context-printframe", l10nId: "main-context-menu-frame-print", fallback: "Print Frame…" },
++      { id: "context-viewframesource", l10nId: "main-context-menu-frame-view-source", fallback: "View Frame Source" },
++      { id: "context-viewframeinfo", l10nId: "main-context-menu-frame-view-info", fallback: "View Frame Info" },
++      { id: "spell-check-enabled", l10nId: "text-action-spell-check-toggle", fallback: "Check Spelling" },
++      { id: "spell-add-dictionaries-main", l10nId: "text-action-spell-add-dictionaries", fallback: "Add Dictionaries…" },
++      { id: "spell-dictionaries", l10nId: "text-action-spell-dictionaries", fallback: "Languages" },
++      { id: "spell-add-dictionaries", l10nId: "text-action-spell-add-dictionaries", fallback: "Add Dictionaries…" },
++      { id: "context-bidi-text-direction-toggle", l10nId: "main-context-menu-bidi-switch-text", fallback: "Switch Text Direction" },
++      { id: "context-bidi-page-direction-toggle", l10nId: "main-context-menu-bidi-switch-page", fallback: "Switch Page Direction" },
++      { id: "context-viewpartialsource-selection", l10nId: "main-context-menu-view-selection-source", fallback: "View Selection Source" },
++      { id: "context-viewsource", l10nId: "main-context-menu-view-page-source", fallback: "View Page Source" },
++      { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
++      { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
++      { id: "context-sendpagetodevice", l10nId: "main-context-menu-send-to-device-2", fallback: "Send to Device" },
++      { id: "context-media-eme-learnmore", l10nId: "main-context-menu-eme-learn-more", fallback: "Learn more about DRM…" },
++      { id: "context_personalExcludeDomainPage", l10nId: "personal-tab-context-exclude-domain", fallback: "Do not suspend example.com", args: {"domain": "example.com"} },
++      { id: "context_personalSuspendPageTab", l10nId: "personal-tab-context-suspend", fallback: "Suspend Tab" },
++    ],
++  },
++  {
++    id: "tab",
++    l10nId: "personal-context-menus-group-" + "tab",
++    items: [
++      { id: "context_openANewTab", l10nId: "tab-context-new-tab-open", fallback: "New Tab to Right" },
++      { id: "context_openNewPrivateTab", l10nId: "personal-tab-context-new-private-tab", fallback: "New private tab" },
++      { id: "context_openNewPrivateWindow", l10nId: "personal-tab-context-new-private-window", fallback: "New private window" },
++      { id: "context_moveTabToNewGroup", l10nId: "tab-context-move-tab-to-new-group", fallback: "Move Tab to New Group", args: {"tabCount": 1} },
++      { id: "context_moveSplitViewToNewGroup", l10nId: "tab-context-move-split-view-to-new-group", fallback: "Move Split View to New Group", args: {"splitViewCount": 1} },
++      { id: "context_moveTabToGroup", l10nId: "tab-context-move-tab-to-group", fallback: "Move Tab to Group", args: {"tabCount": 1} },
++      { id: "context_moveTabToGroupNewGroup", l10nId: "tab-context-new-group", fallback: "New Group" },
++      { id: "context_moveTabToSavedGroup", l10nId: "tab-context-move-tab-to-group-saved-groups", fallback: "Closed Groups" },
++      { id: "context_addTabToGroup", l10nId: "tab-context-add-tab-to-group", fallback: "Add Tab to Group", args: {"tabCount": 1} },
++      { id: "context_addTabToGroupNewGroup", l10nId: "tab-context-add-tab-to-group-new-group", fallback: "New Group" },
++      { id: "context_addTabToSavedGroup", l10nId: "tab-context-add-tab-to-group-closed-groups", fallback: "Closed Groups" },
++      { id: "context_personalStackNew", l10nId: "personal-stack-tab-context-new", fallback: "Create folder" },
++      { id: "context_personalStackCreate", l10nId: "personal-stack-tab-context-create", fallback: "Put in folder…" },
++      { id: "context_personalStackAddTab", l10nId: "personal-stack-tab-context-add-tab", fallback: "New Tab in Folder", args: {"name": "…"} },
++      { id: "context_personalStackMove", l10nId: "personal-stack-tab-context-move", fallback: "Move to folder" },
++      { id: "context_personalStackRemove", l10nId: "personal-stack-tab-context-remove", fallback: "Remove from folder" },
++      { id: "context_ungroupTab", l10nId: "tab-context-ungroup-tab", fallback: "Ungroup Tab", args: {"groupCount": 1} },
++      { id: "context_ungroupSplitView", l10nId: "tab-context-ungroup-tab", fallback: "Ungroup Split View", args: {"groupCount": 1} },
++      { id: "context_moveTabToSplitView", l10nId: "tab-context-open-in-split-view", fallback: "Open in Split View" },
++      { id: "context_separateSplitView", l10nId: "tab-context-separate-split-view", fallback: "Separate Split View" },
++      { id: "context_reverseSplitView", l10nId: "tab-context-reverse-split-view", fallback: "Reverse Tabs" },
++      { id: "context_reloadTab", l10nId: "reload-tab", fallback: "Reload Tab" },
++      { id: "context_reloadSelectedTabs", l10nId: "reload-tabs", fallback: "Reload Tabs" },
++      { id: "context_playTab", l10nId: "tab-context-play-tab", fallback: "Play Tab" },
++      { id: "context_playSelectedTabs", l10nId: "tab-context-play-tabs", fallback: "Play Tabs" },
++      { id: "context_toggleMuteTab", l10nId: "tabbrowser-context-mute-tab", fallback: "Mute Tab" },
++      { id: "context_toggleMuteSelectedTabs", l10nId: "tabbrowser-context-mute-selected-tabs", fallback: "Mute Tabs" },
++      { id: "context_pinTab", l10nId: "pin-tab", fallback: "Pin Tab" },
++      { id: "context_unpinTab", l10nId: "unpin-tab", fallback: "Unpin Tab" },
++      { id: "context_pinSelectedTabs", l10nId: "pin-selected-tabs", fallback: "Pin Tabs" },
++      { id: "context_unpinSelectedTabs", l10nId: "unpin-selected-tabs", fallback: "Unpin Tabs" },
++      { id: "context_unloadTab", l10nId: "tab-context-unload-n-tabs", fallback: "Unload Tab", args: {"tabCount": 1} },
++      { id: "context_personalExcludeDomainTab", l10nId: "personal-tab-context-exclude-domain", fallback: "Do not suspend example.com", args: {"domain": "example.com"} },
++      { id: "context_personalSuspendTab", l10nId: "personal-tab-context-suspend", fallback: "Suspend Tab" },
++      { id: "context_duplicateTab", l10nId: "duplicate-tab", fallback: "Duplicate Tab" },
++      { id: "context_duplicateTabs", l10nId: "duplicate-tabs", fallback: "Duplicate Tabs" },
++      { id: "context_togglePrivateTab", l10nId: "personal-tab-context-toggle-private", fallback: "Make Tab Private", args: {"isPrivate": false} },
++      { id: "context_askChat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
++      { id: "context_askChatSummarize", l10nId: "personal-context-menu-item-ask-chat-summarize", fallback: "Summarize with AI" },
++      { id: "context_createAITab", l10nId: "personal-context-menu-item-create-ai-tab", fallback: "Create AI tab" },
++      { id: "context_bookmarkSelectedTabs", l10nId: "bookmark-selected-tabs", fallback: "Bookmark Tabs…" },
++      { id: "context_bookmarkTab", l10nId: "tab-context-bookmark-tab", fallback: "Bookmark Tab…" },
++      { id: "context_addNote", l10nId: "tab-context-add-note", fallback: "Add Note" },
++      { id: "context_editNote", l10nId: "tab-context-edit-note", fallback: "Edit Note" },
++      { id: "context_moveTabOptions", l10nId: "tab-context-move-tabs", fallback: "Move Tab", args: {"tabCount": 1} },
++      { id: "context_moveToStart", l10nId: "move-to-start", fallback: "Move to Start" },
++      { id: "context_moveToEnd", l10nId: "move-to-end", fallback: "Move to End" },
++      { id: "context_openTabInWindow", l10nId: "move-to-new-window", fallback: "Move to New Window" },
++      { id: "context_openTabInMiniWindow", l10nId: "move-to-mini-window", fallback: "Move Tab to Mini Window", args: {"tabCount": 1} },
++      { id: "context_reopenInContainer", l10nId: "tab-context-open-in-new-container-tab", fallback: "Open in New Container Tab" },
++      { id: "context_selectAllTabs", l10nId: "select-all-tabs", fallback: "Select All Tabs" },
++      { id: "context_shareSelectedTabs", l10nId: "tab-context-share-selected-tabs", fallback: "Create Shareable Link" },
++      { id: "context_sendTabToDevice", l10nId: "tab-context-send-to-device", fallback: "Send Tab to Device", args: {"tabCount": 1} },
++      { id: "context_closeTab", l10nId: "tab-context-close-n-tabs", fallback: "Close Tab", args: {"tabCount": 1} },
++      { id: "context_closeDuplicateTabs", l10nId: "tab-context-close-duplicate-tabs", fallback: "Close Duplicate Tabs" },
++      { id: "context_closeTabOptions", l10nId: "tab-context-close-multiple-tabs", fallback: "Close Multiple Tabs" },
++      { id: "context_closeTabsToTheStart", l10nId: "close-tabs-to-the-start", fallback: "Close Tabs to Left" },
++      { id: "context_closeTabsToTheEnd", l10nId: "close-tabs-to-the-end", fallback: "Close Tabs to Right" },
++      { id: "context_closeOtherTabs", l10nId: "close-other-tabs", fallback: "Close Other Tabs" },
++      { id: "context_undoCloseTab", l10nId: "tab-context-reopen-closed-tabs", fallback: "Reopen Closed Tab", args: {"tabCount": 1} },
++      { id: "context_fullscreenAutohide", l10nId: "full-screen-autohide", fallback: "Hide Toolbars" },
++      { id: "context_fullscreenExit", l10nId: "full-screen-exit", fallback: "Exit Full Screen Mode" },
++    ],
++  },
++  {
++    id: "toolbar",
++    l10nId: "personal-context-menus-group-" + "toolbar",
++    items: [
++      { id: "toolbar-context-manage-extension", l10nId: "toolbar-context-menu-manage-extension", fallback: "Manage Extension" },
++      { id: "toolbar-context-remove-extension", l10nId: "toolbar-context-menu-remove-extension", fallback: "Remove Extension" },
++      { id: "toolbar-context-report-extension", l10nId: "toolbar-context-menu-report-extension", fallback: "Report Extension" },
++      { id: "toolbar-context-openANewTab", l10nId: "toolbar-context-menu-new-tab", fallback: "New Tab" },
++      { id: "toolbar-context-personalCreateStack", l10nId: "personal-stack-toolbar-context-create", fallback: "Create folder" },
++      { id: "toolbar-context-openANewPrivateTab", l10nId: "personal-toolbar-context-new-private-tab", fallback: "New private tab" },
++      { id: "toolbar-context-openANewPrivateWindow", l10nId: "personal-toolbar-context-new-private-window", fallback: "New private window" },
++      { id: "toolbar-context-reloadSelectedTab", l10nId: "toolbar-context-menu-reload-selected-tab", fallback: "Reload Selected Tab" },
++      { id: "toolbar-context-reloadSelectedTabs", l10nId: "toolbar-context-menu-reload-selected-tabs", fallback: "Reload Selected Tabs" },
++      { id: "toolbar-context-bookmarkSelectedTab", l10nId: "toolbar-context-menu-bookmark-selected-tab", fallback: "Bookmark Selected Tab…" },
++      { id: "toolbar-context-bookmarkSelectedTabs", l10nId: "toolbar-context-menu-bookmark-selected-tabs", fallback: "Bookmark Selected Tabs…" },
++      { id: "toolbar-context-selectAllTabs", l10nId: "toolbar-context-menu-select-all-tabs", fallback: "Select All Tabs" },
++      { id: "toolbar-context-undoCloseTab", l10nId: "toolbar-context-menu-reopen-closed-tabs", fallback: "Reopen Closed Tab", args: {"tabCount": 1} },
++      { id: "toolbar-context-customize-sidebar", l10nId: "toolbar-context-customize-sidebar", fallback: "Customize Sidebar" },
++      { id: "toolbar-context-toggle-vertical-tabs", l10nId: "toolbar-context-turn-on-vertical-tabs", fallback: "Turn on Vertical Tabs" },
++      { id: "toolbar-context-move-to-panel", l10nId: "toolbar-context-menu-pin-to-overflow-menu", fallback: "Pin to Overflow Menu" },
++      { id: "toolbar-context-autohide-downloads-button", l10nId: "toolbar-context-menu-auto-hide-downloads-button-2", fallback: "Hide Button When Empty" },
++      { id: "toolbar-context-always-show-extensions-button", l10nId: "toolbar-context-menu-always-show-extensions-button", fallback: "Always Show in Toolbar" },
++      { id: "toolbar-context-remove-from-toolbar", l10nId: "toolbar-context-menu-remove-from-toolbar", fallback: "Remove from Toolbar" },
++      { id: "toolbar-context-pin-to-toolbar", l10nId: "toolbar-context-menu-pin-to-toolbar", fallback: "Pin to Toolbar" },
++      { id: "toolbar-context-always-open-downloads-panel", l10nId: "toolbar-context-menu-always-open-downloads-panel", fallback: "Show Panel When Download Begins" },
++      { id: "toolbar-context-customize", l10nId: "toolbar-context-menu-view-customize-toolbar-2", fallback: "Customize Toolbar…" },
++      { id: "toolbar-context-full-screen-autohide", l10nId: "full-screen-autohide", fallback: "Hide Toolbars" },
++      { id: "toolbar-context-full-screen-exit", l10nId: "full-screen-exit", fallback: "Exit Full Screen Mode" },
++    ],
++  },
++  {
++    id: "sidebar",
++    l10nId: "personal-context-menus-group-" + "sidebar",
++    items: [
++      { id: "sidebar-context-menu-manage-extension", l10nId: "sidebar-context-menu-manage-extension", fallback: "Manage extension" },
++      { id: "sidebar-context-menu-remove-extension2", l10nId: "sidebar-context-menu-remove-extension2", fallback: "Remove from Firefox" },
++      { id: "sidebar-context-menu-report-extension", l10nId: "sidebar-context-menu-report-extension", fallback: "Report extension" },
++      { id: "sidebar-context-menu-unpin-extension", l10nId: "sidebar-context-menu-unpin-extension", fallback: "Remove from Sidebar" },
++      { id: "sidebar-context-menu-hide-sidebar", l10nId: "sidebar-context-menu-hide-sidebar", fallback: "Hide Sidebar" },
++      { id: "sidebar-context-menu-customize-sidebar", l10nId: "sidebar-context-menu-customize-sidebar", fallback: "Customize Sidebar" },
++      { id: "sidebar-context-menu-enable-vertical-tabs", l10nId: "sidebar-context-menu-enable-vertical-tabs", fallback: "Turn on Vertical Tabs" },
++    ],
++  },
++  {
++    id: "groupMenu",
++    l10nId: "personal-context-menus-group-" + "groupMenu",
++    items: [
++      { id: "personal-groups-menu-move-left", l10nId: "personal-groups-menu-move-left", fallback: "Move group left" },
++      { id: "personal-groups-menu-move-right", l10nId: "personal-groups-menu-move-right", fallback: "Move group right" },
++      { id: "personal-groups-menu-move", l10nId: "personal-groups-menu-move", fallback: "Move tabs to…" },
++      { id: "personal-groups-menu-freeze", l10nId: "personal-groups-menu-freeze", fallback: "Suspend group" },
++      { id: "personal-groups-menu-restore", l10nId: "personal-groups-menu-restore", fallback: "Restore group" },
++      { id: "personal-groups-menu-no-suspend", l10nId: "personal-groups-menu-no-suspend", fallback: "Do not suspend group" },
++      { id: "personal-groups-menu-cloud-remove", l10nId: "personal-groups-menu-cloud-remove", fallback: "Remove from cloud" },
++      { id: "personal-groups-menu-cloud-save", l10nId: "personal-groups-menu-cloud-save", fallback: "Make cloud group" },
++      { id: "personal-groups-menu-pin-panel", l10nId: "personal-groups-menu-pin-panel", fallback: "Pin to panel" },
++      { id: "personal-groups-menu-unpin-panel", l10nId: "personal-groups-menu-unpin-panel", fallback: "Unpin from panel" },
++      { id: "personal-groups-menu-close-tabs", l10nId: "personal-groups-menu-close-tabs", fallback: "Close group tabs" },
++      { id: "personal-groups-menu-delete", l10nId: "personal-groups-menu-delete", fallback: "Delete group" },
++      { id: "personal-groups-menu-settings", l10nId: "personal-groups-menu-settings", fallback: "Settings" },
++    ],
++  },
++  {
++    id: "stackMenu",
++    l10nId: "personal-context-menus-group-" + "stackMenu",
++    items: [
++      { id: "personal-stacks-menu-expand", l10nId: "personal-stacks-menu-expand", fallback: "Expand folder" },
++      { id: "personal-stacks-menu-collapse", l10nId: "personal-stacks-menu-collapse", fallback: "Collapse folder" },
++      { id: "personal-stacks-menu-settings", l10nId: "personal-stacks-menu-settings", fallback: "Configure…" },
++      { id: "personal-stacks-menu-move", l10nId: "personal-stacks-menu-move", fallback: "Move folder to…" },
++      { id: "personal-stacks-menu-remove-all", l10nId: "personal-stacks-menu-remove-all", fallback: "Remove all tabs from folder" },
++      { id: "personal-stacks-menu-close-all", l10nId: "personal-stacks-menu-close-all", fallback: "Close all folder tabs" },
++      { id: "personal-stacks-menu-delete", l10nId: "personal-stacks-menu-delete", fallback: "Delete folder" },
++    ],
++  },
++];
++
++export const CONTEXT_MENU_ITEM_IDS = new Set(
++  CONTEXT_MENU_GROUPS.flatMap(group => group.items.map(item => item.id))
++);
++
++export function parseContextMenuConfig(raw) {
++  let data = raw;
++  if (typeof raw === "string") {
++    try {
++      data = raw ? JSON.parse(raw) : {};
++    } catch (error) {
++      data = {};
++    }
++  }
++  if (!data || typeof data !== "object" || Array.isArray(data)) {
++    data = {};
++  }
++  const hidden = new Set();
++  const marked = new Set();
++  for (const id of Array.isArray(data.hidden) ? data.hidden : []) {
++    if (CONTEXT_MENU_ITEM_IDS.has(id)) {
++      hidden.add(id);
++    }
++  }
++  for (const id of Array.isArray(data.marked) ? data.marked : []) {
++    if (CONTEXT_MENU_ITEM_IDS.has(id) && !hidden.has(id)) {
++      marked.add(id);
++    }
++  }
++  return { hidden, marked };
++}
++
++export function serializeContextMenuConfig({ hidden, marked }) {
++  const result = {};
++  if (hidden?.size) {
++    result.hidden = [...hidden].sort();
++  }
++  if (marked?.size) {
++    result.marked = [...marked].sort();
++  }
++  return Object.keys(result).length ? JSON.stringify(result) : "";
++}
++
++export function getContextMenuItemMode(config, id) {
++  if (config?.hidden?.has(id)) {
++    return CONTEXT_MENU_MODE.HIDDEN;
++  }
++  if (config?.marked?.has(id)) {
++    return CONTEXT_MENU_MODE.MARKED;
++  }
++  return CONTEXT_MENU_MODE.NORMAL;
++}
+diff --git a/browser/components/personal/content/personal-context-menus.css b/browser/components/personal/content/personal-context-menus.css
+new file mode 100644
+index 000000000000..8e3e04f3ba49
+--- /dev/null
++++ b/browser/components/personal/content/personal-context-menus.css
+@@ -0,0 +1,15 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++.personal-context-hidden,
++.personal-context-sep-hidden {
++  display: none !important;
++}
++
++menuitem.personal-context-marked > .menu-text,
++menu.personal-context-marked > .menu-text,
++.personal-context-marked .personal-popup-menu-label {
++  text-decoration: underline dashed;
++  text-underline-offset: 2px;
++}
+diff --git a/browser/components/personal/content/personal-context-menus.mjs b/browser/components/personal/content/personal-context-menus.mjs
+new file mode 100644
+index 000000000000..5beb7e1edcb6
+--- /dev/null
++++ b/browser/components/personal/content/personal-context-menus.mjs
+@@ -0,0 +1,250 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import {
++  CONTEXT_MENU_MODE,
++  PREF_CONTEXT_MENUS_CONFIG,
++  getContextMenuItemMode,
++  parseContextMenuConfig,
++} from "chrome://browser/content/personal/personal-context-menus-data.mjs";
++
++const TOP_POPUP_IDS = [
++  "contentAreaContextMenu",
++  "tabContextMenu",
++  "toolbar-context-menu",
++  "sidebar-context-menu",
++];
++
++const HIDDEN_CLASS = "personal-context-hidden";
++const MARKED_CLASS = "personal-context-marked";
++const SEP_HIDDEN_CLASS = "personal-context-sep-hidden";
++
++export class PersonalContextMenusManager {
++  constructor(win) {
++    this.win = win;
++    this.doc = win.document;
++    this._config = parseContextMenuConfig("");
++    this._popupHandlers = new Map();
++    this._htmlObservers = new Map();
++    this._prefObserver = () => this.#onPrefChanged();
++    this._bodyObserver = null;
++    this._onPopupShowing = event => this.#onPopupShowing(event);
++    this._onUnload = () => this.destroy();
++    this.#init();
++  }
++
++  #init() {
++    this.#loadConfig();
++    Services.prefs.addObserver(PREF_CONTEXT_MENUS_CONFIG, this._prefObserver);
++    for (const id of TOP_POPUP_IDS) {
++      const popup = this.doc.getElementById(id);
++      if (popup) {
++        this.#bindPopup(popup);
++      }
++    }
++    this.#bindHtmlPopups();
++    this._bodyObserver = new MutationObserver(() => this.#bindHtmlPopups());
++    const root =
++      this.doc.getElementById("browser")?.parentNode ||
++      this.doc.body ||
++      this.doc.documentElement;
++    if (root) {
++      this._bodyObserver.observe(root, { childList: true });
++    }
++    this.win.addEventListener("unload", this._onUnload, { once: true });
++  }
++
++  #bindPopup(popup) {
++    if (!popup || this._popupHandlers.has(popup)) {
++      return;
++    }
++    popup.addEventListener("popupshowing", this._onPopupShowing);
++    this._popupHandlers.set(popup, this._onPopupShowing);
++    for (const nested of popup.querySelectorAll("menupopup")) {
++      this.#bindPopup(nested);
++    }
++  }
++
++  #loadConfig() {
++    let raw = "";
++    try {
++      raw = Services.prefs.getStringPref(PREF_CONTEXT_MENUS_CONFIG, "");
++    } catch (error) {
++      raw = "";
++    }
++    this._config = parseContextMenuConfig(raw);
++  }
++
++  #onPrefChanged() {
++    this.#loadConfig();
++    for (const popup of this._htmlObservers.keys()) {
++      this.#applyHtmlPopup(popup);
++    }
++  }
++
++  #bindHtmlPopups() {
++    for (const popup of this.doc.querySelectorAll(".personal-group-menu")) {
++      if (this._htmlObservers.has(popup)) {
++        continue;
++      }
++      const observer = new MutationObserver(() => this.#applyHtmlPopup(popup));
++      observer.observe(popup, { childList: true });
++      this._htmlObservers.set(popup, observer);
++      this.#applyHtmlPopup(popup);
++    }
++  }
++
++  #applyHtmlPopup(popup) {
++    for (const item of popup.querySelectorAll("[data-context-id]")) {
++      const id = item.getAttribute("data-context-id");
++      const mode = getContextMenuItemMode(this._config, id);
++      item.classList.toggle(HIDDEN_CLASS, mode === CONTEXT_MENU_MODE.HIDDEN);
++      item.classList.toggle(MARKED_CLASS, mode === CONTEXT_MENU_MODE.MARKED);
++    }
++  }
++
++  #onPopupShowing(event) {
++    const popup = event.target;
++    if (
++      !popup ||
++      popup.localName !== "menupopup" ||
++      !this._popupHandlers.has(popup)
++    ) {
++      return;
++    }
++    this.#applyNativePopup(popup);
++  }
++
++  #ownedItems(popup) {
++    return [...popup.querySelectorAll("menuitem, menu")].filter(
++      item => item.id && item.closest("menupopup") === popup
++    );
++  }
++
++  #isNativelyHidden(element) {
++    if (
++      element.hidden ||
++      element.collapsed ||
++      element.getAttribute("hidden") === "true" ||
++      element.getAttribute("collapsed") === "true"
++    ) {
++      return true;
++    }
++    try {
++      const style = this.win.getComputedStyle(element);
++      return (
++        style.display === "none" ||
++        style.visibility === "hidden" ||
++        style.visibility === "collapse"
++      );
++    } catch (error) {
++      return false;
++    }
++  }
++
++  #isItemVisible(element) {
++    return (
++      !element.classList.contains(HIDDEN_CLASS) &&
++      !this.#isNativelyHidden(element)
++    );
++  }
++
++  #applyNativePopup(popup) {
++    for (const item of this.#ownedItems(popup)) {
++      item.classList.remove(HIDDEN_CLASS, MARKED_CLASS);
++      const mode = getContextMenuItemMode(this._config, item.id);
++      if (mode === CONTEXT_MENU_MODE.HIDDEN) {
++        item.classList.add(HIDDEN_CLASS);
++      } else if (mode === CONTEXT_MENU_MODE.MARKED) {
++        item.classList.add(MARKED_CLASS);
++      }
++    }
++    this.#cleanupSeparators(popup);
++  }
++
++  #cleanupSeparators(popup) {
++    const sequence = [];
++    for (const child of popup.children) {
++      const tag = child.localName;
++      if (tag === "menuseparator") {
++        child.classList.remove(SEP_HIDDEN_CLASS);
++        sequence.push({ type: "sep", element: child });
++        continue;
++      }
++      if (tag === "menuitem" || tag === "menu") {
++        if (this.#isItemVisible(child)) {
++          sequence.push({ type: "item", element: child });
++        }
++        continue;
++      }
++      if (tag === "menugroup") {
++        if (this.#isNativelyHidden(child)) {
++          continue;
++        }
++        const hasVisible = [...child.querySelectorAll("menuitem, menu")].some(
++          item => this.#isItemVisible(item)
++        );
++        if (hasVisible) {
++          sequence.push({ type: "item", element: child });
++        }
++      }
++    }
++    let seenItem = false;
++    let keptSeparator = false;
++    for (let index = 0; index < sequence.length; index++) {
++      const current = sequence[index];
++      if (current.type === "item") {
++        seenItem = true;
++        keptSeparator = false;
++        continue;
++      }
++      const hasItemAfter = sequence
++        .slice(index + 1)
++        .some(entry => entry.type === "item");
++      const keep = seenItem && hasItemAfter && !keptSeparator;
++      current.element.classList.toggle(SEP_HIDDEN_CLASS, !keep);
++      if (keep) {
++        keptSeparator = true;
++      }
++    }
++  }
++
++  destroy() {
++    if (this._prefObserver) {
++      try {
++        Services.prefs.removeObserver(
++          PREF_CONTEXT_MENUS_CONFIG,
++          this._prefObserver
++        );
++      } catch (error) {
++        // Ignore observer cleanup failure.
++      }
++      this._prefObserver = null;
++    }
++    for (const [popup, handler] of this._popupHandlers) {
++      popup.removeEventListener("popupshowing", handler);
++    }
++    this._popupHandlers.clear();
++    for (const observer of this._htmlObservers.values()) {
++      observer.disconnect();
++    }
++    this._htmlObservers.clear();
++    this._bodyObserver?.disconnect();
++    this._bodyObserver = null;
++    this.win.removeEventListener("unload", this._onUnload);
++  }
++}
++
++function initPersonalContextMenus() {
++  if (window.PersonalContextMenus || window.closed || !window.gBrowser) {
++    return;
++  }
++  window.PersonalContextMenus = new PersonalContextMenusManager(window);
++}
++
++if (document.readyState === "complete") {
++  initPersonalContextMenus();
++} else {
++  window.addEventListener("load", initPersonalContextMenus, { once: true });
++}
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 53a32567ae77..56ac99dce3ed 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -2547,6 +2547,9 @@ export class PersonalGroupsUI {
+       },
+       []
+     );
++    if (l10nId) {
++      button.dataset.contextId = l10nId;
++    }
+     const label = h("span", { class: "personal-popup-menu-label" });
+     if (l10nId) {
+       l10n(label, l10nId, fallback);
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 773a90e87b11..64bbb14982f6 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -23,6 +23,9 @@ browser.jar:
+   content/browser/personal/personal-mouse-gestures.mjs   (content/personal-mouse-gestures.mjs)
+   content/browser/personal/personal-gesture-hook.mjs     (content/personal-gesture-hook.mjs)
+   content/browser/personal/personal-mouse-gestures.css   (content/personal-mouse-gestures.css)
++  content/browser/personal/personal-context-menus-data.mjs (content/personal-context-menus-data.mjs)
++  content/browser/personal/personal-context-menus.mjs      (content/personal-context-menus.mjs)
++  content/browser/personal/personal-context-menus.css      (content/personal-context-menus.css)
+   content/browser/personal/personal-tab-style-nova.svg   (content/personal-tab-style-nova.svg)
+   content/browser/personal/personal-tab-style-classic.svg (content/personal-tab-style-classic.svg)
+   content/browser/personal/personal-tab-style-square.svg (content/personal-tab-style-square.svg)
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 1b5e41745373..732f876945f0 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -54,6 +54,8 @@ import "chrome://browser/content/preferences/widgets/nimbus-fox-color-picker.mjs
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-suspend-exclusions.mjs";
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-local-extensions.mjs";
++// eslint-disable-next-line import-x/no-unassigned-import
++import "chrome://browser/content/preferences/widgets/nimbus-fox-context-menus.mjs";
+ 
+ const TAB_SUSPEND_TIMEOUT_L10N_IDS = new Map([
+   [15, "personal-tab-suspend-timeout-15s"],
+@@ -122,6 +124,10 @@ Preferences.addSetting({
+   id: "nimbusFoxLocalExtensions",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxContextMenus",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabsStyle",
+   pref: "browser.personal.tabs.style",
+@@ -715,4 +721,14 @@ SettingGroupManager.registerGroups({
+       },
+     ],
+   },
++  nimbusFoxContextMenus: {
++    l10nId: "personal-nimbusfox-context-menus-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxContextMenus",
++        control: "nimbus-fox-context-menus",
++      },
++    ],
++  },
+ });
+diff --git a/browser/components/preferences/jar.mn b/browser/components/preferences/jar.mn
+index 457993b64b00..81f8d7a8e6df 100644
+--- a/browser/components/preferences/jar.mn
++++ b/browser/components/preferences/jar.mn
+@@ -68,6 +68,8 @@ browser.jar:
+    content/browser/preferences/widgets/nimbus-fox-suspend-exclusions.css (widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css)
+    content/browser/preferences/widgets/nimbus-fox-local-extensions.mjs (widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs)
+    content/browser/preferences/widgets/nimbus-fox-local-extensions.css (widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css)
++   content/browser/preferences/widgets/nimbus-fox-context-menus.mjs (widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs)
++   content/browser/preferences/widgets/nimbus-fox-context-menus.css (widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css)
+    content/browser/preferences/widgets/setting-control.css              (widgets/setting-control/setting-control.css)
+    content/browser/preferences/widgets/setting-control.mjs              (widgets/setting-control/setting-control.mjs)
+    content/browser/preferences/widgets/setting-group.mjs                (widgets/setting-group/setting-group.mjs)
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index 9c9aeb9d1905..9a98576b2dd8 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -408,6 +408,7 @@ const CONFIG_PANES = Object.freeze({
+       "nimbusFoxVideo",
+       "nimbusFoxGestures",
+       "nimbusFoxExtensions",
++      "nimbusFoxContextMenus",
+     ],
+     module: "chrome://browser/content/preferences/config/nimbus-fox.mjs",
+   },
+diff --git a/browser/components/preferences/preferences.xhtml b/browser/components/preferences/preferences.xhtml
+index a11f6443e09a..718291d2ae1b 100644
+--- a/browser/components/preferences/preferences.xhtml
++++ b/browser/components/preferences/preferences.xhtml
+@@ -32,7 +32,16 @@
+ 
+   <link rel="localization" href="branding/brand.ftl"/>
+   <link rel="localization" href="browser/browser.ftl"/>
++  <link rel="localization" href="browser/browserContext.ftl"/>
++  <link rel="localization" href="browser/miniWindow.ftl"/>
++  <link rel="localization" href="browser/aiWindow.ftl"/>
++  <link rel="localization" href="browser/sidebar.ftl"/>
++  <link rel="localization" href="browser/tabContextMenu.ftl"/>
++  <link rel="localization" href="browser/tabbrowser.ftl"/>
++  <link rel="localization" href="browser/toolbarContextMenu.ftl"/>
+   <link rel="localization" href="browser/personal.ftl"/>
++  <link rel="localization" href="toolkit/global/textActions.ftl"/>
++  <link rel="localization" href="toolkit/global/viewSource.ftl"/>
+     <!-- Used by fontbuilder.js -->
+   <link rel="localization" href="browser/preferences/fonts.ftl"/>
+   <link rel="localization" href="browser/preferences/moreFromMozilla.ftl"/>
+diff --git a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css
+new file mode 100644
+index 000000000000..ccfcf2b8b141
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css
+@@ -0,0 +1,168 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++:host {
++  color: inherit;
++}
++
++.ctx-menu-manager {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-small, 8px);
++  margin-block-start: var(--space-small, 4px);
++}
++
++.ctx-menu-toolbar {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: var(--space-small, 8px);
++}
++
++.ctx-menu-search {
++  flex: 1 1 240px;
++  min-block-size: var(--input-height, 32px);
++  padding: 0 var(--space-small, 8px);
++  border: 1px solid var(--input-border-color, color-mix(in srgb, currentColor 25%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background-color: var(--input-bgcolor, transparent);
++  color: inherit;
++  font: inherit;
++}
++
++.ctx-menu-search:focus-visible,
++.ctx-menu-button:focus-visible,
++.ctx-menu-mode:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: var(--focus-outline-offset, 2px);
++}
++
++.ctx-menu-button {
++  flex: 0 0 auto;
++  min-block-size: var(--input-height, 32px);
++  padding: 0 var(--space-medium, 12px);
++  border: 1px solid
++    var(--button-border-color, color-mix(in srgb, currentColor 22%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background-color: var(
++    --button-background-color,
++    color-mix(in srgb, currentColor 10%, transparent)
++  );
++  color: var(--button-text-color, inherit);
++  font: inherit;
++  cursor: pointer;
++}
++
++.ctx-menu-button:hover {
++  background-color: color-mix(in srgb, currentColor 16%, transparent);
++}
++
++.ctx-menu-hint {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.92em;
++  line-height: 1.35;
++}
++
++.ctx-menu-empty {
++  padding: var(--space-medium, 12px) 0;
++  color: var(--text-color-deemphasized, inherit);
++}
++
++.ctx-menu-section {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-xsmall, 4px);
++  padding: var(--space-small, 8px) var(--space-medium, 12px);
++  border: 1px solid
++    var(--border-color-deemphasized, color-mix(in srgb, currentColor 14%, transparent));
++  border-radius: var(--border-radius-medium, 6px);
++}
++
++.ctx-menu-section-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: var(--space-small, 8px);
++  padding-block-end: var(--space-small, 8px);
++  border-bottom: 1px solid
++    var(--border-color-deemphasized, color-mix(in srgb, currentColor 14%, transparent));
++}
++
++.ctx-menu-section-title {
++  margin: 0;
++  font-size: 1em;
++  font-weight: 600;
++}
++
++.ctx-menu-section-head .ctx-menu-button {
++  min-block-size: 28px;
++  font-size: 0.92em;
++}
++
++.ctx-menu-rows {
++  display: flex;
++  flex-direction: column;
++}
++
++.ctx-menu-row {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: var(--space-medium, 12px);
++  min-block-size: 32px;
++  padding: 3px 0;
++  border-bottom: 1px solid
++    color-mix(in srgb, currentColor 8%, transparent);
++}
++
++.ctx-menu-row:last-child {
++  border-bottom: 0;
++}
++
++.ctx-menu-item-label {
++  min-inline-size: 0;
++  overflow-wrap: anywhere;
++  line-height: 1.3;
++}
++
++.ctx-menu-modes {
++  display: inline-flex;
++  flex: 0 0 auto;
++  overflow: hidden;
++  border: 1px solid
++    var(--button-border-color, color-mix(in srgb, currentColor 22%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++}
++
++.ctx-menu-mode {
++  min-block-size: 26px;
++  padding: 0 8px;
++  border: 0;
++  border-inline-end: 1px solid
++    var(--button-border-color, color-mix(in srgb, currentColor 22%, transparent));
++  background-color: transparent;
++  color: inherit;
++  font: inherit;
++  font-size: 0.9em;
++  cursor: pointer;
++}
++
++.ctx-menu-mode:last-child {
++  border-inline-end: 0;
++}
++
++.ctx-menu-mode:hover {
++  background-color: color-mix(in srgb, currentColor 12%, transparent);
++}
++
++.ctx-menu-mode.is-selected {
++  background-color: color-mix(in srgb, AccentColor 24%, transparent);
++  color: var(--button-text-color, inherit);
++  font-weight: 600;
++}
++
++.ctx-menu-mode[data-mode="marked"].is-selected {
++  text-decoration: underline dashed;
++  text-underline-offset: 2px;
++}
+diff --git a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
+new file mode 100644
+index 000000000000..915a51c0d4c9
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
+@@ -0,0 +1,303 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { html, nothing } from "chrome://global/content/vendor/lit.all.mjs";
++import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
++import {
++  CONTEXT_MENU_GROUPS,
++  CONTEXT_MENU_MODE,
++  PREF_CONTEXT_MENUS_CONFIG,
++  getContextMenuItemMode,
++  parseContextMenuConfig,
++  serializeContextMenuConfig,
++} from "chrome://browser/content/personal/personal-context-menus-data.mjs";
++
++/**
++ * Settings UI for hiding or highlighting context menu items.
++ *
++ * @tagname nimbus-fox-context-menus
++ */
++export class NimbusFoxContextMenus extends MozBaseInputElement {
++  static inputLayout = "block";
++
++  static properties = {
++    _query: { state: true },
++    _labels: { state: true },
++    _hidden: { state: true },
++    _marked: { state: true },
++  };
++
++  constructor() {
++    super();
++    this._query = "";
++    this._labels = {};
++    this._hidden = new Set();
++    this._marked = new Set();
++    this._prefObserver = null;
++  }
++
++  connectedCallback() {
++    super.connectedCallback();
++    this.#loadConfig();
++    this._prefObserver = () => this.#loadConfig();
++    Services.prefs.addObserver(PREF_CONTEXT_MENUS_CONFIG, this._prefObserver);
++    this.#loadLabels();
++  }
++
++  disconnectedCallback() {
++    super.disconnectedCallback();
++    if (this._prefObserver) {
++      try {
++        Services.prefs.removeObserver(
++          PREF_CONTEXT_MENUS_CONFIG,
++          this._prefObserver
++        );
++      } catch (error) {
++        // Ignore observer cleanup failure.
++      }
++      this._prefObserver = null;
++    }
++  }
++
++  inputStylesTemplate() {
++    return html`<link
++      rel="stylesheet"
++      href="chrome://browser/content/preferences/widgets/nimbus-fox-context-menus.css"
++    />`;
++  }
++
++  #loadConfig() {
++    let raw = "";
++    try {
++      raw = Services.prefs.getStringPref(PREF_CONTEXT_MENUS_CONFIG, "");
++    } catch (error) {
++      raw = "";
++    }
++    const config = parseContextMenuConfig(raw);
++    this._hidden = config.hidden;
++    this._marked = config.marked;
++  }
++
++  #saveConfig(hidden, marked) {
++    this._hidden = hidden;
++    this._marked = marked;
++    Services.prefs.setStringPref(
++      PREF_CONTEXT_MENUS_CONFIG,
++      serializeContextMenuConfig({ hidden, marked })
++    );
++  }
++
++  async #loadLabels() {
++    const items = CONTEXT_MENU_GROUPS.flatMap(group => group.items);
++    const labels = {};
++    const requests = [];
++    const requestItems = [];
++    const seen = new Map();
++    for (const item of items) {
++      labels[item.id] = item.fallback;
++      if (!item.l10nId) {
++        continue;
++      }
++      const args = item.args || {};
++      const key = `${item.l10nId}|${JSON.stringify(args)}`;
++      let index = seen.get(key);
++      if (index === undefined) {
++        index = requests.length;
++        seen.set(key, index);
++        requests.push({ id: item.l10nId, args });
++        requestItems.push([]);
++      }
++      requestItems[index].push(item.id);
++    }
++    if (!requests.length) {
++      this._labels = labels;
++      return;
++    }
++    let messages = [];
++    try {
++      messages = await document.l10n.formatMessages(requests);
++    } catch (error) {
++      messages = [];
++    }
++    for (let index = 0; index < requests.length; index++) {
++      const message = messages?.[index];
++      if (!message) {
++        continue;
++      }
++      let text = message.value;
++      if (!text && Array.isArray(message.attributes)) {
++        for (const name of ["label", "aria-label", "tooltiptext"]) {
++          const attribute = message.attributes.find(
++            attr => attr.name === name
++          );
++          if (attribute?.value) {
++            text = attribute.value;
++            break;
++          }
++        }
++      }
++      if (!text) {
++        continue;
++      }
++      for (const id of requestItems[index]) {
++        labels[id] = text;
++      }
++    }
++    this._labels = labels;
++  }
++
++  #setMode(itemId, mode) {
++    const hidden = new Set(this._hidden);
++    const marked = new Set(this._marked);
++    hidden.delete(itemId);
++    marked.delete(itemId);
++    if (mode === CONTEXT_MENU_MODE.HIDDEN) {
++      hidden.add(itemId);
++    } else if (mode === CONTEXT_MENU_MODE.MARKED) {
++      marked.add(itemId);
++    }
++    this.#saveConfig(hidden, marked);
++  }
++
++  #resetGroup(group) {
++    const hidden = new Set(this._hidden);
++    const marked = new Set(this._marked);
++    for (const item of group.items) {
++      hidden.delete(item.id);
++      marked.delete(item.id);
++    }
++    this.#saveConfig(hidden, marked);
++  }
++
++  #resetAll() {
++    this.#saveConfig(new Set(), new Set());
++  }
++
++  #matches(item, label) {
++    const query = this._query.trim().toLowerCase();
++    if (!query) {
++      return true;
++    }
++    return (
++      label.toLowerCase().includes(query) ||
++      item.id.toLowerCase().includes(query)
++    );
++  }
++
++  #renderModeButton(item, label, mode, current, l10nId) {
++    const selected = current === mode;
++    return html`<button
++      type="button"
++      class="ctx-menu-mode ${selected ? "is-selected" : ""}"
++      data-item-id=${item.id}
++      data-mode=${mode}
++      aria-pressed=${selected ? "true" : "false"}
++      title=${label}
++      data-l10n-id=${l10nId}
++      @click=${() => this.#setMode(item.id, mode)}
++    ></button>`;
++  }
++
++  #renderItem(item) {
++    const label = this._labels[item.id] || item.fallback;
++    const mode = getContextMenuItemMode(
++      { hidden: this._hidden, marked: this._marked },
++      item.id
++    );
++    return html`
++      <div class="ctx-menu-row" data-item-id=${item.id}>
++        <span class="ctx-menu-item-label" title=${item.id}>${label}</span>
++        <div class="ctx-menu-modes">
++          ${this.#renderModeButton(
++            item,
++            label,
++            CONTEXT_MENU_MODE.NORMAL,
++            mode,
++            "personal-context-menus-mode-normal"
++          )}
++          ${this.#renderModeButton(
++            item,
++            label,
++            CONTEXT_MENU_MODE.HIDDEN,
++            mode,
++            "personal-context-menus-mode-hidden"
++          )}
++          ${this.#renderModeButton(
++            item,
++            label,
++            CONTEXT_MENU_MODE.MARKED,
++            mode,
++            "personal-context-menus-mode-marked"
++          )}
++        </div>
++      </div>
++    `;
++  }
++
++  #renderGroup(group) {
++    const items = group.items.filter(item =>
++      this.#matches(item, this._labels[item.id] || item.fallback)
++    );
++    if (!items.length) {
++      return nothing;
++    }
++    return html`
++      <section class="ctx-menu-section" data-group-id=${group.id}>
++        <div class="ctx-menu-section-head">
++          <h3 class="ctx-menu-section-title" data-l10n-id=${group.l10nId}></h3>
++          <button
++            type="button"
++            class="ctx-menu-button"
++            data-l10n-id="personal-context-menus-reset-section"
++            @click=${() => this.#resetGroup(group)}
++          ></button>
++        </div>
++        <div class="ctx-menu-rows">
++          ${items.map(item => this.#renderItem(item))}
++        </div>
++      </section>
++    `;
++  }
++
++  inputTemplate() {
++    const groups = CONTEXT_MENU_GROUPS.map(group => this.#renderGroup(group));
++    const hasVisible = groups.some(group => group !== nothing);
++    return html`
++      <div class="ctx-menu-manager">
++        <div class="ctx-menu-toolbar">
++          <input
++            type="search"
++            class="ctx-menu-search"
++            data-l10n-id="personal-context-menus-search-placeholder"
++            .value=${this._query}
++            @input=${event => {
++              this._query = event.target.value || "";
++            }}
++          />
++          <button
++            type="button"
++            class="ctx-menu-button"
++            data-l10n-id="personal-context-menus-reset-all"
++            @click=${() => this.#resetAll()}
++          ></button>
++        </div>
++        <div
++          class="ctx-menu-hint"
++          data-l10n-id="personal-context-menus-hint"
++        ></div>
++        ${hasVisible
++          ? groups
++          : html`<div
++              class="ctx-menu-empty"
++              data-l10n-id="personal-context-menus-empty"
++            ></div>`}
++      </div>
++    `;
++  }
++}
++
++customElements.define(
++  "nimbus-fox-context-menus",
++  NimbusFoxContextMenus
++);
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 54f432d7a64a..2db353260c62 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -679,3 +679,29 @@ personal-stacks-dialog-delete-message = Folder “{ $name }” has { $tabCount }
+ personal-stacks-dialog-delete-confirm = Delete folder
+ personal-stacks-dialog-delete-leave = Leave tabs outside folder
+ personal-stacks-dialog-delete-close = Close tabs and delete folder
++
++personal-nimbusfox-context-menus-group =
++    .label = Context menus
++    .description = Hide unnecessary items or mark them with a dashed underline.
++personal-context-menus-hint = Changes apply immediately and sync across devices.
++personal-context-menus-search-placeholder =
++    .placeholder = Search menu items
++personal-context-menus-mode-normal = Normal
++personal-context-menus-mode-hidden = Hide
++personal-context-menus-mode-marked = Dashed
++personal-context-menus-reset-section = Reset section
++personal-context-menus-reset-all = Reset all
++personal-context-menus-empty = Nothing found
++personal-context-menus-group-page = Page
++personal-context-menus-group-tab = Tab
++personal-context-menus-group-toolbar = Top bar and vertical tabs
++personal-context-menus-group-sidebar = Sidebar
++personal-context-menus-group-groupMenu = Group menu
++personal-context-menus-group-stackMenu = Folder menu
++personal-context-menu-item-visual-search = Search image with…
++personal-context-menu-item-fill-login = Fill login
++personal-context-menu-item-search = Search with…
++personal-context-menu-item-search-private = Search in private window with…
++personal-context-menu-item-ask-chat = Ask AI
++personal-context-menu-item-ask-chat-summarize = Summarize with AI
++personal-context-menu-item-create-ai-tab = Create AI tab

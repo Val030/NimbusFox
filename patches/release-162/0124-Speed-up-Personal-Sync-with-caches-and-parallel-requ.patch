@@ -1,0 +1,1097 @@
+From d54998e718573f8c44231ee66c736c989a9ee5c9 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 26 Dec 2026 21:25:56 +0300
+Subject: [PATCH 124/158] Speed up Personal Sync with caches and parallel
+ requests
+
+---
+ browser/app/profile/firefox.js                |   4 +-
+ .../personal/content/personal-sync-store.mjs  |   4 +-
+ .../personal/content/personal-sync-yandex.mjs |  89 ++-
+ .../personal/content/personal-sync.mjs        | 698 ++++++++++++++----
+ 4 files changed, 603 insertions(+), 192 deletions(-)
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index ebd648a5edc0..f08e243bc701 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1292,8 +1292,8 @@ pref(
+ pref("browser.personal.sync.yandex.apiBase", "https://cloud-api.yandex.net/v1/disk");
+ pref("browser.personal.sync.yandex.retryBaseDelayMs", 1000);
+ pref("browser.personal.sync.yandex.maxRetries", 4);
+-pref("browser.personal.sync.pushDelayMs", 1200);
+-pref("browser.personal.sync.autoSyncIntervalSeconds", 60);
++pref("browser.personal.sync.pushDelayMs", 700);
++pref("browser.personal.sync.autoSyncIntervalSeconds", 30);
+ pref("browser.personal.sync.categories.bookmarks", true);
+ pref("browser.personal.sync.categories.history", true);
+ pref("browser.personal.sync.categories.passwords", true);
+diff --git a/browser/components/personal/content/personal-sync-store.mjs b/browser/components/personal/content/personal-sync-store.mjs
+index f54ed8c6050d..e7d307c9b3c0 100644
+--- a/browser/components/personal/content/personal-sync-store.mjs
++++ b/browser/components/personal/content/personal-sync-store.mjs
+@@ -160,10 +160,10 @@ export function getSyncPrefs() {
+       prefInt(SYNC_PREFS.yandexRetryBaseDelayMs, 1000)
+     ),
+     yandexMaxRetries: Math.max(0, prefInt(SYNC_PREFS.yandexMaxRetries, 4)),
+-    pushDelayMs: Math.max(100, prefInt(SYNC_PREFS.pushDelayMs, 1200)),
++    pushDelayMs: Math.max(100, prefInt(SYNC_PREFS.pushDelayMs, 700)),
+     autoSyncIntervalSeconds: Math.max(
+       0,
+-      prefInt(SYNC_PREFS.autoSyncIntervalSeconds, 60)
++      prefInt(SYNC_PREFS.autoSyncIntervalSeconds, 30)
+     ),
+     categories: getSyncCategoryPrefs(),
+   };
+diff --git a/browser/components/personal/content/personal-sync-yandex.mjs b/browser/components/personal/content/personal-sync-yandex.mjs
+index 5e5a4f63cd2a..01f8b627e89e 100644
+--- a/browser/components/personal/content/personal-sync-yandex.mjs
++++ b/browser/components/personal/content/personal-sync-yandex.mjs
+@@ -224,6 +224,8 @@ export class YandexDiskProvider {
+     this._fetch = fetchImpl || globalThis.fetch.bind(globalThis);
+     this.onTokenUpdated = onTokenUpdated;
+     this._ensuredDirs = new Set();
++    this._ensuredDirPromises = new Map();
++    this._refreshPromise = null;
+     const baseDelay = Number(retryBaseDelayMs);
+     this.retryBaseDelayMs =
+       Number.isFinite(baseDelay) && baseDelay >= 0 ? baseDelay : 1000;
+@@ -288,20 +290,30 @@ export class YandexDiskProvider {
+     if (!force && !expiresAt) {
+       return this.token.accessToken;
+     }
+-    const refreshed = await postTokenRequest(this.tokenUrl, {
+-      grant_type: "refresh_token",
+-      refresh_token: refreshToken,
+-      client_id: this.token.clientId || "",
+-    });
+-    this.token = {
+-      ...this.token,
+-      ...refreshed,
+-      refreshToken: refreshed.refreshToken || refreshToken,
+-    };
+-    if (this.onTokenUpdated) {
+-      await this.onTokenUpdated({ ...this.token });
++    if (this._refreshPromise) {
++      return this._refreshPromise;
++    }
++    this._refreshPromise = (async () => {
++      const refreshed = await postTokenRequest(this.tokenUrl, {
++        grant_type: "refresh_token",
++        refresh_token: refreshToken,
++        client_id: this.token.clientId || "",
++      });
++      this.token = {
++        ...this.token,
++        ...refreshed,
++        refreshToken: refreshed.refreshToken || refreshToken,
++      };
++      if (this.onTokenUpdated) {
++        await this.onTokenUpdated({ ...this.token });
++      }
++      return this.token.accessToken;
++    })();
++    try {
++      return await this._refreshPromise;
++    } finally {
++      this._refreshPromise = null;
+     }
+-    return this.token.accessToken;
+   }
+ 
+   async #getAccessToken() {
+@@ -447,6 +459,20 @@ export class YandexDiskProvider {
+     throw yandexError("yandex-operation-timeout");
+   }
+ 
++  markExistingDirectory(relDir = "") {
++    const segments = [
++      ...YANDEX_SYNC_ROOT.split("/"),
++      ...String(relDir || "")
++        .split("/")
++        .filter(Boolean),
++    ];
++    let current = "";
++    for (const segment of segments) {
++      current = current ? `${current}/${segment}` : segment;
++      this._ensuredDirs.add(current);
++    }
++  }
++
+   async #ensureDirPath(relDir) {
+     const segments = [
+       ...YANDEX_SYNC_ROOT.split("/"),
+@@ -460,20 +486,30 @@ export class YandexDiskProvider {
+       if (this._ensuredDirs.has(current)) {
+         continue;
+       }
+-      const path = `${this.container}${current}`;
+-      const { response } = await this.#apiRequest("PUT", "/resources", {
+-        query: { path },
+-        allowNotFound: false,
+-      }).catch(error => {
+-        if (error?.status === 409) {
+-          return { response: null };
+-        }
+-        throw error;
+-      });
+-      if (response) {
+-        await this.#waitOperation(response);
++      let pending = this._ensuredDirPromises.get(current);
++      if (!pending) {
++        pending = (async () => {
++          const path = `${this.container}${current}`;
++          try {
++            const { response } = await this.#apiRequest("PUT", "/resources", {
++              query: { path },
++              allowNotFound: false,
++            });
++            if (response) {
++              await this.#waitOperation(response);
++            }
++          } catch (error) {
++            if (error?.status !== 409) {
++              throw error;
++            }
++          }
++          this._ensuredDirs.add(current);
++        })().finally(() => {
++          this._ensuredDirPromises.delete(current);
++        });
++        this._ensuredDirPromises.set(current, pending);
+       }
+-      this._ensuredDirs.add(current);
++      await pending;
+     }
+   }
+ 
+@@ -664,6 +700,7 @@ export class YandexDiskProvider {
+         await this.#waitOperation(response);
+       }
+       this._ensuredDirs.clear();
++      this._ensuredDirPromises.clear();
+       return true;
+     });
+   }
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 29f19d961a34..0a94a6c00e13 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -100,6 +100,10 @@ const CONTAINER_AAD_PREFIX = "personal-sync/containers/v1/";
+ const CATEGORY_AAD_PREFIX = "personal-sync/";
+ const CATEGORIES_SHADOW_FILE = "personal-sync-categories.enc.json";
+ const CATEGORIES_SHADOW_AAD = "personal-sync/shadow/v1";
++const SHADOW_VERSION = 2;
++const SYNC_NETWORK_CONCURRENCY = 4;
++const FOCUS_SYNC_MIN_INTERVAL_MS = 15000;
++const UTF8_ENCODER = new TextEncoder();
+ const VALID_CLOUD_IDS = /^[A-Za-z0-9_-]+$/;
+ const INTERNAL_LOGIN_ORIGIN = "https://personal-sync.invalid";
+ 
+@@ -126,6 +130,80 @@ function normalizeError(error, fallback = "sync-error") {
+   return normalized;
+ }
+ 
++function md5Hex(text) {
++  try {
++    return PlacesUtils.md5(String(text), { format: "hex" });
++  } catch (error) {
++    return null;
++  }
++}
++
++function utf8ByteLength(text) {
++  return UTF8_ENCODER.encode(String(text)).length;
++}
++
++function normalizeCachedObjectMap(value) {
++  if (!value || typeof value !== "object" || Array.isArray(value)) {
++    return {};
++  }
++  const result = {};
++  for (const [id, entry] of Object.entries(value)) {
++    if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) {
++      continue;
++    }
++    result[id] = {
++      md5: typeof entry.md5 === "string" && entry.md5 ? entry.md5 : null,
++      modified: entry.modified || 0,
++      size: Number(entry.size) || 0,
++      record:
++        entry.record && typeof entry.record === "object" && !Array.isArray(entry.record)
++          ? entry.record
++          : null,
++    };
++  }
++  return result;
++}
++
++async function runWithConcurrency(items, limit, worker) {
++  const list = Array.isArray(items) ? items : [];
++  if (!list.length) {
++    return [];
++  }
++  const results = new Array(list.length);
++  let nextIndex = 0;
++  let firstError = null;
++  const workerCount = Math.min(
++    Math.max(1, Math.floor(limit) || 1),
++    list.length
++  );
++  const runners = [];
++  for (let slot = 0; slot < workerCount; slot++) {
++    runners.push(
++      (async () => {
++        while (!firstError) {
++          const index = nextIndex++;
++          if (index >= list.length) {
++            return;
++          }
++          try {
++            results[index] = await worker(list[index], index);
++          } catch (error) {
++            if (!firstError) {
++              firstError = error;
++            }
++            return;
++          }
++        }
++      })()
++    );
++  }
++  await Promise.all(runners);
++  if (firstError) {
++    throw firstError;
++  }
++  return results;
++}
++
+ function isValidRemoteVault(value) {
+   return Boolean(
+     value &&
+@@ -179,6 +257,7 @@ export class PersonalSync {
+     this._dataObservers = null;
+     this._addonListener = null;
+     this._syncAddonMissing = new Set();
++    this._lastFocusSyncAt = 0;
+   }
+ 
+   get state() {
+@@ -280,6 +359,7 @@ export class PersonalSync {
+       SplitViewCreated: onMutation,
+       SplitViewRemoved: onMutation,
+       SplitViewTabChange: onMutation,
++      activate: () => this.#maybeSyncOnFocus(),
+       unload: () => this.destroy(),
+     };
+     for (const [type, listener] of Object.entries(this._windowHandlers)) {
+@@ -555,6 +635,37 @@ export class PersonalSync {
+     }, seconds * 1000);
+   }
+ 
++  #maybeSyncOnFocus() {
++    if (
++      !this.active ||
++      this._destroyed ||
++      this._applying ||
++      this._resetting ||
++      Services.startup.shuttingDown
++    ) {
++      return;
++    }
++    if (
++      this._syncPromise ||
++      this._initialTimer ||
++      this._pushTimer ||
++      this._categoryPushTimer
++    ) {
++      return;
++    }
++    const prefs = getSyncPrefs();
++    if (!prefs.enabled || !this.state?.vault || !this.masterKeyBytes) {
++      return;
++    }
++    const now = Date.now();
++    const last = Math.max(Number(this.state.lastSyncAt) || 0, this._lastFocusSyncAt);
++    if (now - last < FOCUS_SYNC_MIN_INTERVAL_MS) {
++      return;
++    }
++    this._lastFocusSyncAt = now;
++    this.requestSync({ onlyIfLocalChanges: false });
++  }
++
+   #scheduleInitialSync(delay = 0) {
+     if (this._initialTimer) {
+       window.clearTimeout(this._initialTimer);
+@@ -633,7 +744,14 @@ export class PersonalSync {
+   }
+ 
+   #emptyCategoriesShadow() {
+-    return { version: 1, categories: {}, remoteFiles: {} };
++    return {
++      version: SHADOW_VERSION,
++      categories: {},
++      remoteFiles: {},
++      vault: null,
++      remoteGroups: {},
++      remoteContainers: {},
++    };
+   }
+ 
+   get #categoriesShadowPath() {
+@@ -678,7 +796,7 @@ export class PersonalSync {
+           CATEGORIES_SHADOW_AAD
+         );
+         if (
+-          decrypted?.version === 1 &&
++          (decrypted?.version === 1 || decrypted?.version === SHADOW_VERSION) &&
+           decrypted.categories &&
+           typeof decrypted.categories === "object" &&
+           !Array.isArray(decrypted.categories)
+@@ -701,8 +819,21 @@ export class PersonalSync {
+                 : [],
+             };
+           }
++          let vault = null;
++          if (
++            decrypted.vault &&
++            typeof decrypted.vault === "object" &&
++            typeof decrypted.vault.md5 === "string" &&
++            decrypted.vault.md5
++          ) {
++            vault = {
++              md5: decrypted.vault.md5,
++              modified: decrypted.vault.modified || 0,
++              size: Number(decrypted.vault.size) || 0,
++            };
++          }
+           shadow = {
+-            version: 1,
++            version: SHADOW_VERSION,
+             categories,
+             remoteFiles:
+               decrypted.remoteFiles &&
+@@ -710,6 +841,11 @@ export class PersonalSync {
+               !Array.isArray(decrypted.remoteFiles)
+                 ? decrypted.remoteFiles
+                 : {},
++            vault,
++            remoteGroups: normalizeCachedObjectMap(decrypted.remoteGroups),
++            remoteContainers: normalizeCachedObjectMap(
++              decrypted.remoteContainers
++            ),
+           };
+         }
+       } catch (error) {
+@@ -803,7 +939,7 @@ export class PersonalSync {
+     if (this._categoryPushTimer) {
+       return;
+     }
+-    const delay = Math.max(400, (prefs.pushDelayMs || 1200) * 2);
++    const delay = Math.max(400, (prefs.pushDelayMs || 700) * 2);
+     this._categoryPushTimer = window.setTimeout(() => {
+       this._categoryPushTimer = 0;
+       this._pendingCategories.clear();
+@@ -1212,8 +1348,9 @@ export class PersonalSync {
+     } catch (error) {
+       throw normalizeError(error, "vault-create-failed");
+     }
++    const vaultText = JSON.stringify(created.vault);
+     try {
+-      await provider.putText(VAULT_FILE, JSON.stringify(created.vault));
++      await provider.putText(VAULT_FILE, vaultText);
+     } catch (error) {
+       throw normalizeError(error, "vault-upload-failed");
+     }
+@@ -1232,6 +1369,11 @@ export class PersonalSync {
+       "shadow"
+     );
+     this._categoriesShadow = this.#emptyCategoriesShadow();
++    this._categoriesShadow.vault = {
++      md5: md5Hex(vaultText),
++      modified: Date.now(),
++      size: utf8ByteLength(vaultText),
++    };
+     this._categoriesLoaded = true;
+     this._categoryKeys.clear();
+     this._categoryErrors = {};
+@@ -1375,12 +1517,21 @@ export class PersonalSync {
+     } catch (error) {
+       throw normalizeError(error, "passphrase-change-failed");
+     }
++    const newVaultText = JSON.stringify(newVault);
+     try {
+-      await provider.putText(VAULT_FILE, JSON.stringify(newVault));
++      await provider.putText(VAULT_FILE, newVaultText);
+     } catch (error) {
+       throw normalizeError(error, "vault-upload-failed");
+     }
+     this.state.vault = newVault;
++    if (this._categoriesShadow) {
++      this._categoriesShadow.vault = {
++        md5: md5Hex(newVaultText),
++        modified: Date.now(),
++        size: utf8ByteLength(newVaultText),
++      };
++      await this.#saveCategoriesShadow();
++    }
+     if (getSyncPrefs().rememberKey) {
+       try {
+         await this.store.setRememberedMasterKey(this.masterKeyBytes);
+@@ -1694,7 +1845,7 @@ export class PersonalSync {
+     if (this._pushTimer) {
+       return;
+     }
+-    const delay = Math.max(100, prefs.pushDelayMs || 1200);
++    const delay = Math.max(100, prefs.pushDelayMs || 700);
+     this._pushTimer = window.setTimeout(() => {
+       this._pushTimer = 0;
+       this.requestSync({ onlyIfLocalChanges: true });
+@@ -1815,35 +1966,50 @@ export class PersonalSync {
+       }
+ 
+       const downloadedShards = new Map();
+-      for (const item of needDownload) {
+-        let text;
+-        try {
+-          text = await provider.getText(`${DATA_DIR}/${item.key}`);
+-        } catch (error) {
+-          throw normalizeError(error, "remote-read-failed");
++      const downloaded = await runWithConcurrency(
++        needDownload,
++        SYNC_NETWORK_CONCURRENCY,
++        async item => {
++          let text;
++          try {
++            text = await provider.getText(`${DATA_DIR}/${item.key}`);
++          } catch (error) {
++            throw normalizeError(error, "remote-read-failed");
++          }
++          if (text === null) {
++            return null;
++          }
++          let decrypted;
++          try {
++            decrypted = await decryptJson(
++              text,
++              categoryKey,
++              `${CATEGORY_AAD_PREFIX}${category}/v1/${item.shard}`
++            );
++          } catch (error) {
++            throw makeError("decrypt-failed", error);
++          }
++          let doc;
++          try {
++            doc = normalizeCategoryDocument(decrypted, category, item.shard);
++          } catch (error) {
++            throw makeError("invalid-remote-record", error);
++          }
++          return {
++            item,
++            records: doc.records,
++            md5: item.entry.md5 || md5Hex(text),
++          };
+         }
+-        if (text === null) {
++      );
++      for (const result of downloaded) {
++        if (!result) {
+           continue;
+         }
+-        let decrypted;
+-        try {
+-          decrypted = await decryptJson(
+-            text,
+-            categoryKey,
+-            `${CATEGORY_AAD_PREFIX}${category}/v1/${item.shard}`
+-          );
+-        } catch (error) {
+-          throw makeError("decrypt-failed", error);
+-        }
+-        let doc;
+-        try {
+-          doc = normalizeCategoryDocument(decrypted, category, item.shard);
+-        } catch (error) {
+-          throw makeError("invalid-remote-record", error);
+-        }
+-        downloadedShards.set(item.shard, doc.records);
++        const { item, records, md5 } = result;
++        downloadedShards.set(item.shard, records);
+         cache[item.key] = {
+-          md5: item.entry.md5 || null,
++          md5,
+           modified: item.entry.modified || 0,
+           size: item.entry.size || 0,
+         };
+@@ -1925,6 +2091,7 @@ export class PersonalSync {
+         ...dirtySet,
+         ...downloadedShards.keys(),
+       ]);
++      const pendingUploads = [];
+       for (const shard of allShards) {
+         const records = mergedByShard.get(shard) || {};
+         const key = categoryFileName(category, shard);
+@@ -1946,24 +2113,35 @@ export class PersonalSync {
+           dirtySet.delete(shard);
+           continue;
+         }
+-        let encrypted;
+-        try {
+-          encrypted = await encryptJson(
+-            createCategoryDocument(category, shard, records),
+-            categoryKey,
+-            `${CATEGORY_AAD_PREFIX}${category}/v1/${shard}`
+-          );
+-        } catch (error) {
+-          throw makeError("encrypt-failed", error);
+-        }
+-        try {
+-          await provider.putText(`${DATA_DIR}/${key}`, encrypted);
+-        } catch (error) {
+-          throw normalizeError(error, "remote-write-failed");
+-        }
+-        dirtySet.delete(shard);
+-        cache[key] = { md5: null, modified: 0, size: 0 };
++        pendingUploads.push({ shard, key, records });
+       }
++      await runWithConcurrency(
++        pendingUploads,
++        SYNC_NETWORK_CONCURRENCY,
++        async ({ shard, key, records }) => {
++          let encrypted;
++          try {
++            encrypted = await encryptJson(
++              createCategoryDocument(category, shard, records),
++              categoryKey,
++              `${CATEGORY_AAD_PREFIX}${category}/v1/${shard}`
++            );
++          } catch (error) {
++            throw makeError("encrypt-failed", error);
++          }
++          try {
++            await provider.putText(`${DATA_DIR}/${key}`, encrypted);
++          } catch (error) {
++            throw normalizeError(error, "remote-write-failed");
++          }
++          dirtySet.delete(shard);
++          cache[key] = {
++            md5: md5Hex(encrypted),
++            modified: Date.now(),
++            size: utf8ByteLength(encrypted),
++          };
++        }
++      );
+       delete this._categoryErrors[category];
+     } finally {
+       catState.dirtyShards = [...dirtySet];
+@@ -2081,42 +2259,94 @@ export class PersonalSync {
+         this.groupsKey = await deriveGroupsKey(this.masterKeyBytes);
+       }
+       const provider = await this.#createProvider();
+-      let remoteVaultText;
++      const shadow = this._categoriesShadow;
++
++      let rootEntries;
+       try {
+-        remoteVaultText = await provider.getText(VAULT_FILE);
++        rootEntries = await provider.list("");
+       } catch (error) {
+-        throw normalizeError(error, "remote-read-failed");
++        throw normalizeError(error, "remote-list-failed");
+       }
+-      if (remoteVaultText === null) {
++      const vaultEntry =
++        (rootEntries || []).find(
++          entry => entry && !entry.isDir && entry.name === VAULT_FILE
++        ) || null;
++      if (!vaultEntry) {
+         await this.#disableAfterRemoteReset();
+         return { ok: false, code: "cloud-reset", error: this._lastError };
+       }
++      provider.markExistingDirectory?.("");
+       let remoteVault;
+-      try {
+-        remoteVault = JSON.parse(remoteVaultText);
+-      } catch (error) {
+-        throw makeError("invalid-remote-vault");
+-      }
+-      if (!isValidRemoteVault(remoteVault)) {
+-        throw makeError("invalid-remote-vault");
++      const cachedVault = shadow?.vault || null;
++      if (
++        cachedVault?.md5 &&
++        vaultEntry.md5 &&
++        cachedVault.md5 === vaultEntry.md5 &&
++        isValidRemoteVault(this.state.vault)
++      ) {
++        remoteVault = this.state.vault;
++      } else {
++        let remoteVaultText;
++        try {
++          remoteVaultText = await provider.getText(VAULT_FILE);
++        } catch (error) {
++          throw normalizeError(error, "remote-read-failed");
++        }
++        if (remoteVaultText === null) {
++          await this.#disableAfterRemoteReset();
++          return { ok: false, code: "cloud-reset", error: this._lastError };
++        }
++        try {
++          remoteVault = JSON.parse(remoteVaultText);
++        } catch (error) {
++          throw makeError("invalid-remote-vault");
++        }
++        if (!isValidRemoteVault(remoteVault)) {
++          throw makeError("invalid-remote-vault");
++        }
++        if (remoteVault.vaultId !== this.state.vault.vaultId) {
++          throw makeError("vault-mismatch");
++        }
++        if (shadow) {
++          shadow.vault = {
++            md5: vaultEntry.md5 || md5Hex(remoteVaultText),
++            modified: vaultEntry.modified || 0,
++            size: vaultEntry.size || utf8ByteLength(remoteVaultText),
++          };
++        }
++        if (JSON.stringify(remoteVault) !== JSON.stringify(this.state.vault)) {
++          this.state.vault = remoteVault;
++        }
+       }
+-      if (remoteVault.vaultId !== this.state.vault.vaultId) {
+-        throw makeError("vault-mismatch");
++
++      const groupsKey = this.groupsKey;
++      const listDir = dir =>
++        provider.list(dir).then(
++          entries => ({ entries: entries || [] }),
++          error => ({ error })
++        );
++      const [containerListResult, groupListResult] = await Promise.all([
++        containersEnabled
++          ? listDir(CONTAINERS_DIR)
++          : Promise.resolve({ entries: [] }),
++        listDir(GROUPS_DIR),
++      ]);
++      if (containersEnabled && containerListResult.error) {
++        throw normalizeError(containerListResult.error, "remote-list-failed");
+       }
+-      if (JSON.stringify(remoteVault) !== JSON.stringify(this.state.vault)) {
+-        this.state.vault = remoteVault;
++      if (groupListResult.error) {
++        throw normalizeError(groupListResult.error, "remote-list-failed");
+       }
+ 
+-      const groupsKey = this.groupsKey;
+       const remoteContainers = new Map();
+       if (containersEnabled) {
+-        let containerEntries;
+-        try {
+-          containerEntries = await provider.list(CONTAINERS_DIR);
+-        } catch (error) {
+-          throw normalizeError(error, "remote-list-failed");
++        const containerEntries = containerListResult.entries;
++        if (containerEntries.length) {
++          provider.markExistingDirectory?.(CONTAINERS_DIR);
+         }
+-        for (const entry of containerEntries || []) {
++        const containerCache = shadow?.remoteContainers || null;
++        const validContainerEntries = new Map();
++        for (const entry of containerEntries) {
+           if (!entry || entry.isDir || typeof entry.name !== "string") {
+             continue;
+           }
+@@ -2127,89 +2357,197 @@ export class PersonalSync {
+           if (!isValidContainerSyncId(syncId)) {
+             continue;
+           }
++          validContainerEntries.set(syncId, entry);
++        }
++        if (containerCache) {
++          for (const syncId of Object.keys(containerCache)) {
++            if (!validContainerEntries.has(syncId)) {
++              delete containerCache[syncId];
++            }
++          }
++        }
++        const needDownload = [];
++        for (const [syncId, entry] of validContainerEntries) {
++          const cached = containerCache?.[syncId];
++          const md5 = entry.md5 || null;
++          if (cached?.record && md5 && cached.md5 === md5) {
++            try {
++              remoteContainers.set(
++                syncId,
++                normalizeContainerRecord(cached.record, syncId)
++              );
++              continue;
++            } catch (error) {
++              delete containerCache[syncId];
++            }
++          }
++          needDownload.push({ syncId, entry });
++        }
++        const downloadedContainers = await runWithConcurrency(
++          needDownload,
++          SYNC_NETWORK_CONCURRENCY,
++          async ({ syncId, entry }) => {
++            let text;
++            try {
++              text = await provider.getText(`${CONTAINERS_DIR}/${entry.name}`);
++            } catch (error) {
++              throw normalizeError(error, "remote-read-failed");
++            }
++            if (text === null) {
++              return { syncId, record: null };
++            }
++            let decrypted;
++            try {
++              decrypted = await decryptJson(
++                text,
++                groupsKey,
++                `${CONTAINER_AAD_PREFIX}${syncId}`
++              );
++            } catch (error) {
++              const decryptError = makeError("decrypt-failed", error);
++              decryptError.containerId = syncId;
++              throw decryptError;
++            }
++            let record;
++            try {
++              record = normalizeContainerRecord(decrypted, syncId);
++            } catch (error) {
++              throw makeError("invalid-container-record", error);
++            }
++            return {
++              syncId,
++              record,
++              md5: entry.md5 || md5Hex(text),
++              modified: entry.modified || 0,
++              size: entry.size || 0,
++            };
++          }
++        );
++        for (const result of downloadedContainers) {
++          if (!result.record) {
++            if (containerCache) {
++              delete containerCache[result.syncId];
++            }
++            continue;
++          }
++          remoteContainers.set(result.syncId, result.record);
++          if (containerCache) {
++            containerCache[result.syncId] = {
++              md5: result.md5,
++              modified: result.modified,
++              size: result.size,
++              record: normalizeContainerRecord(result.record, result.syncId),
++            };
++          }
++        }
++      }
++
++      const groupEntries = groupListResult.entries;
++      if (groupEntries.length) {
++        provider.markExistingDirectory?.(GROUPS_DIR);
++      }
++      const remoteRecords = new Map();
++      const groupCache = shadow?.remoteGroups || null;
++      const validGroupEntries = new Map();
++      for (const entry of groupEntries) {
++        if (!entry || entry.isDir || typeof entry.name !== "string") {
++          continue;
++        }
++        if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
++          continue;
++        }
++        const cloudId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
++        if (!cloudId || !VALID_CLOUD_IDS.test(cloudId)) {
++          continue;
++        }
++        validGroupEntries.set(cloudId, entry);
++      }
++      if (groupCache) {
++        for (const cloudId of Object.keys(groupCache)) {
++          if (!validGroupEntries.has(cloudId)) {
++            delete groupCache[cloudId];
++          }
++        }
++      }
++      const needDownload = [];
++      for (const [cloudId, entry] of validGroupEntries) {
++        const cached = groupCache?.[cloudId];
++        const md5 = entry.md5 || null;
++        if (cached?.record && md5 && cached.md5 === md5) {
++          try {
++            const record = normalizeRemoteRecord(cached.record, cloudId);
++            if (cloudId === "main" && record.group.deleted) {
++              delete groupCache[cloudId];
++              continue;
++            }
++            remoteRecords.set(cloudId, record);
++            continue;
++          } catch (error) {
++            delete groupCache[cloudId];
++          }
++        }
++        needDownload.push({ cloudId, entry });
++      }
++      const downloadedGroups = await runWithConcurrency(
++        needDownload,
++        SYNC_NETWORK_CONCURRENCY,
++        async ({ cloudId, entry }) => {
+           let text;
+           try {
+-            text = await provider.getText(
+-              `${CONTAINERS_DIR}/${entry.name}`
+-            );
++            text = await provider.getText(`${GROUPS_DIR}/${entry.name}`);
+           } catch (error) {
+             throw normalizeError(error, "remote-read-failed");
+           }
+           if (text === null) {
+-            continue;
++            return { cloudId, record: null };
+           }
+           let decrypted;
+           try {
+             decrypted = await decryptJson(
+               text,
+               groupsKey,
+-              `${CONTAINER_AAD_PREFIX}${syncId}`
++              `${GROUP_AAD_PREFIX}${cloudId}`
+             );
+           } catch (error) {
+             const decryptError = makeError("decrypt-failed", error);
+-            decryptError.containerId = syncId;
++            decryptError.cloudId = cloudId;
+             throw decryptError;
+           }
+           let record;
+           try {
+-            record = normalizeContainerRecord(decrypted, syncId);
++            record = normalizeRemoteRecord(decrypted, cloudId);
+           } catch (error) {
+-            throw makeError("invalid-container-record", error);
++            throw makeError("invalid-remote-record", error);
+           }
+-          remoteContainers.set(syncId, record);
+-        }
+-      }
+-
+-      let entries;
+-      try {
+-        entries = await provider.list(GROUPS_DIR);
+-      } catch (error) {
+-        throw normalizeError(error, "remote-list-failed");
+-      }
+-      const remoteRecords = new Map();
+-      for (const entry of entries) {
+-        if (!entry || entry.isDir || typeof entry.name !== "string") {
+-          continue;
+-        }
+-        if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
+-          continue;
+-        }
+-        const cloudId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
+-        if (!cloudId || !VALID_CLOUD_IDS.test(cloudId)) {
+-          continue;
+-        }
+-        let text;
+-        try {
+-          text = await provider.getText(`${GROUPS_DIR}/${entry.name}`);
+-        } catch (error) {
+-          throw normalizeError(error, "remote-read-failed");
++          if (cloudId === "main" && record.group.deleted) {
++            // The main group cannot be removed; ignore stale remote tombstones.
++            return { cloudId, record: null };
++          }
++          return {
++            cloudId,
++            record,
++            md5: entry.md5 || md5Hex(text),
++            modified: entry.modified || 0,
++            size: entry.size || 0,
++          };
+         }
+-        if (text === null) {
++      );
++      for (const result of downloadedGroups) {
++        if (!result.record) {
++          if (groupCache) {
++            delete groupCache[result.cloudId];
++          }
+           continue;
+         }
+-        let decrypted;
+-        try {
+-          decrypted = await decryptJson(
+-            text,
+-            groupsKey,
+-            `${GROUP_AAD_PREFIX}${cloudId}`
+-          );
+-        } catch (error) {
+-          const decryptError = makeError("decrypt-failed", error);
+-          decryptError.cloudId = cloudId;
+-          throw decryptError;
+-        }
+-        let record;
+-        try {
+-          record = normalizeRemoteRecord(decrypted, cloudId);
+-        } catch (error) {
+-          throw makeError("invalid-remote-record", error);
+-        }
+-        if (cloudId === "main" && record.group.deleted) {
+-          // The main group cannot be removed; ignore stale remote tombstones.
+-          continue;
++        remoteRecords.set(result.cloudId, result.record);
++        if (groupCache) {
++          groupCache[result.cloudId] = {
++            md5: result.md5,
++            modified: result.modified,
++            size: result.size,
++            record: normalizeRemoteRecord(result.record, result.cloudId),
++          };
+         }
+-        remoteRecords.set(cloudId, record);
+       }
+ 
+       // Pick up any local edits that happened while waiting for the network.
+@@ -2267,6 +2605,7 @@ export class PersonalSync {
+         console.error("PersonalSync: cannot expand selected folder", error);
+       }
+ 
++      const pendingGroupUploads = [];
+       for (const [cloudId, record] of Object.entries(merged)) {
+         if (cloudId === "main" && isMainGroupLocalOnly(this.manager)) {
+           // Keep the remote main record untouched while the local main group
+@@ -2277,54 +2616,86 @@ export class PersonalSync {
+         if (remote && sameGroupRecord(record, remote)) {
+           continue;
+         }
+-        let encrypted;
+-        try {
+-          encrypted = await encryptJson(
+-            record,
+-            groupsKey,
+-            `${GROUP_AAD_PREFIX}${cloudId}`
+-          );
+-        } catch (error) {
+-          throw makeError("encrypt-failed", error);
+-        }
+-        try {
+-          await provider.putText(
+-            `${GROUPS_DIR}/${cloudId}.json`,
+-            encrypted
+-          );
+-        } catch (error) {
+-          throw normalizeError(error, "remote-write-failed");
+-        }
++        pendingGroupUploads.push({ cloudId, record });
+       }
+-
+-      if (containersEnabled && mergedContainers) {
+-        for (const [syncId, record] of Object.entries(mergedContainers)) {
+-          if (!isValidContainerSyncId(syncId)) {
+-            continue;
+-          }
+-          const remote = remoteContainers.get(syncId) || null;
+-          if (remote && sameContainerRecord(record, remote)) {
+-            continue;
+-          }
++      await runWithConcurrency(
++        pendingGroupUploads,
++        SYNC_NETWORK_CONCURRENCY,
++        async ({ cloudId, record }) => {
+           let encrypted;
+           try {
+             encrypted = await encryptJson(
+               record,
+               groupsKey,
+-              `${CONTAINER_AAD_PREFIX}${syncId}`
++              `${GROUP_AAD_PREFIX}${cloudId}`
+             );
+           } catch (error) {
+             throw makeError("encrypt-failed", error);
+           }
+           try {
+-            await provider.putText(
+-              `${CONTAINERS_DIR}/${syncId}.json`,
+-              encrypted
+-            );
++            await provider.putText(`${GROUPS_DIR}/${cloudId}.json`, encrypted);
+           } catch (error) {
+             throw normalizeError(error, "remote-write-failed");
+           }
++          const normalized = normalizeRemoteRecord(record, cloudId);
++          remoteRecords.set(cloudId, normalized);
++          if (shadow) {
++            shadow.remoteGroups[cloudId] = {
++              md5: md5Hex(encrypted),
++              modified: Date.now(),
++              size: utf8ByteLength(encrypted),
++              record: normalizeRemoteRecord(normalized, cloudId),
++            };
++          }
++        }
++      );
++
++      if (containersEnabled && mergedContainers) {
++        const pendingContainerUploads = [];
++        for (const [syncId, record] of Object.entries(mergedContainers)) {
++          if (!isValidContainerSyncId(syncId)) {
++            continue;
++          }
++          const remote = remoteContainers.get(syncId) || null;
++          if (remote && sameContainerRecord(record, remote)) {
++            continue;
++          }
++          pendingContainerUploads.push({ syncId, record });
+         }
++        await runWithConcurrency(
++          pendingContainerUploads,
++          SYNC_NETWORK_CONCURRENCY,
++          async ({ syncId, record }) => {
++            let encrypted;
++            try {
++              encrypted = await encryptJson(
++                record,
++                groupsKey,
++                `${CONTAINER_AAD_PREFIX}${syncId}`
++              );
++            } catch (error) {
++              throw makeError("encrypt-failed", error);
++            }
++            try {
++              await provider.putText(
++                `${CONTAINERS_DIR}/${syncId}.json`,
++                encrypted
++              );
++            } catch (error) {
++              throw normalizeError(error, "remote-write-failed");
++            }
++            const normalized = normalizeContainerRecord(record, syncId);
++            remoteContainers.set(syncId, normalized);
++            if (shadow) {
++              shadow.remoteContainers[syncId] = {
++                md5: md5Hex(encrypted),
++                modified: Date.now(),
++                size: utf8ByteLength(encrypted),
++                record: normalizeContainerRecord(normalized, syncId),
++              };
++            }
++          }
++        );
+       }
+ 
+       if (this._categoriesShadow) {
+@@ -2334,6 +2705,9 @@ export class PersonalSync {
+         } catch (error) {
+           throw normalizeError(error, "remote-list-failed");
+         }
++        if (dataEntries?.length) {
++          provider.markExistingDirectory?.(DATA_DIR);
++        }
+         for (const adapter of this.#getAdapters()) {
+           const category = adapter.category;
+           if (!getSyncCategoryEnabled(category)) {

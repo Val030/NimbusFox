@@ -1,0 +1,769 @@
+From 65edfa4002348d280c0c23bc3b84a605a62c2fa6 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 21 Dec 2026 23:05:00 +0300
+Subject: [PATCH 077/158] Add vertical sidebar layout for personal tab groups
+ and pinned tabs
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 271 ++++++++++++++----
+ .../personal/content/personal-groups.css      | 230 ++++++++++++++-
+ .../personal/content/personal-tab-groups.mjs  |   5 +
+ 3 files changed, 448 insertions(+), 58 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 5b9fcb3f0a0e..a53c1e539ba6 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -135,6 +135,7 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this.#insertPinnedRail();
++    this.#syncRailPlacement();
+     this.#removeNativePinDropIndicator();
+     this.#ensureResizer();
+     this.#installTabScrollboxElements();
+@@ -161,6 +162,87 @@ export class PersonalGroupsUI {
+     });
+   }
+ 
++  #isVerticalMode() {
++    try {
++      return Services.prefs.getBoolPref("sidebar.verticalTabs", false);
++    } catch (error) {
++      const tabs = document.getElementById("tabbrowser-tabs");
++      return Boolean(tabs?.verticalMode || tabs?.getAttribute("orient") === "vertical");
++    }
++  }
++
++  onVerticalTabsChanged() {
++    window.requestAnimationFrame(() => {
++      if (window.closed || !this.rail) {
++        return;
++      }
++      this.#syncRailPlacement();
++      this.scheduleUpdate();
++      this.applyRailWidth();
++    });
++  }
++
++  #syncRailPlacement() {
++    if (!this.rail) {
++      return;
++    }
++    const vertical = this.#isVerticalMode();
++    this.rail.toggleAttribute("data-vertical", vertical);
++    this.pinnedRail?.toggleAttribute("data-vertical", vertical);
++    if (vertical) {
++      const sidebarMain = document.querySelector("sidebar-main");
++      const verticalBox = document.getElementById("vertical-tabs");
++      if (!sidebarMain) {
++        return;
++      }
++      const before =
++        verticalBox?.parentElement === sidebarMain ? verticalBox : null;
++      for (const rail of [this.rail, this.pinnedRail]) {
++        if (!rail) {
++          continue;
++        }
++        rail.setAttribute("slot", "tabstrip");
++        if (rail.parentNode !== sidebarMain) {
++          sidebarMain.insertBefore(rail, before);
++        }
++      }
++      if (this.pinnedRail) {
++        if (this.rail.nextSibling !== this.pinnedRail) {
++          sidebarMain.insertBefore(this.rail, this.pinnedRail);
++        }
++        if (before && this.pinnedRail.nextSibling !== before) {
++          sidebarMain.insertBefore(this.pinnedRail, before);
++        }
++      } else if (before && this.rail.nextSibling !== before) {
++        sidebarMain.insertBefore(this.rail, before);
++      }
++      this.rail.style.removeProperty("--personal-groups-rail-max");
++      this.rail.style.removeProperty("--personal-groups-rail-cap");
++      this.rail.removeAttribute("data-width-limited");
++      return;
++    }
++    const target = document.getElementById("TabsToolbar-customization-target");
++    if (target?.parentNode) {
++      this.rail.removeAttribute("slot");
++      if (
++        this.rail.parentNode !== target.parentNode ||
++        this.rail.nextSibling !== target
++      ) {
++        target.parentNode.insertBefore(this.rail, target);
++      }
++    }
++    const tabs = document.getElementById("tabbrowser-tabs");
++    if (this.pinnedRail && tabs?.parentNode) {
++      this.pinnedRail.removeAttribute("slot");
++      if (
++        this.pinnedRail.parentNode !== tabs.parentNode ||
++        this.pinnedRail.nextSibling !== tabs
++      ) {
++        tabs.parentNode.insertBefore(this.pinnedRail, tabs);
++      }
++    }
++  }
++
+   #insertRail() {
+     const existing = document.getElementById("personal-groups-rail");
+     if (existing) {
+@@ -263,12 +345,13 @@ export class PersonalGroupsUI {
+       }
+       return [
+         ...document.querySelectorAll("#tabbrowser-tabs .tabbrowser-tab"),
+-      ].filter(
+-        tab =>
+-          tab.group === activeGroup &&
+-          tab.isConnected &&
+-          tab.getBoundingClientRect().width > 0.5
+-      );
++      ].filter(tab => {
++        if (tab.group !== activeGroup || !tab.isConnected) {
++          return false;
++        }
++        const rect = tab.getBoundingClientRect();
++        return rect.width > 0.5 && rect.height > 0.5;
++      });
+     };
+     arrow.scrollbox?.dispatchEvent(new Event("scroll"));
+   }
+@@ -278,37 +361,29 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this._resizeObserver = new ResizeObserver(() => {
+-      this.#updateRailMaxWidth();
+-      if (!this._railPress) {
+-        this.#applyRailCap();
++      if (!this.#isVerticalMode()) {
++        this.#updateRailMaxWidth();
++        if (!this._railPress) {
++          this.#applyRailCap();
++        }
+       }
+       this.#updateRailResizerAria();
+       this.#renderPinnedRail();
+       this.#queueScrollButtonsUpdate();
+       this.#updateTabSeparators();
+     });
+-    if (this.rail) {
+-      this._resizeObserver.observe(this.rail);
+-      if (this.rail.parentElement) {
+-        this._resizeObserver.observe(this.rail.parentElement);
++    const observe = element => {
++      if (element) {
++        this._resizeObserver.observe(element);
+       }
+-    }
+-    const target = document.getElementById(
+-      "TabsToolbar-customization-target"
+-    );
+-    if (target) {
+-      this._resizeObserver.observe(target);
+-    }
+-    const tabs = document.getElementById("tabbrowser-tabs");
+-    if (tabs) {
+-      this._resizeObserver.observe(tabs);
+-    }
+-    const arrowScrollbox = document.getElementById(
+-      "tabbrowser-arrowscrollbox"
+-    );
+-    if (arrowScrollbox) {
+-      this._resizeObserver.observe(arrowScrollbox);
+-    }
++    };
++    observe(this.rail);
++    observe(this.rail?.parentElement);
++    observe(document.querySelector("sidebar-main"));
++    observe(document.getElementById("vertical-tabs"));
++    observe(document.getElementById("TabsToolbar-customization-target"));
++    observe(document.getElementById("tabbrowser-tabs"));
++    observe(document.getElementById("tabbrowser-arrowscrollbox"));
+     this.#syncTabSeparatorObservers();
+     this.#updateTabSeparators();
+   }
+@@ -388,9 +463,11 @@ export class PersonalGroupsUI {
+       resize: () => {
+         this.#cancelPinnedDrag();
+         this.#cancelChipDrag();
+-        this.#updateRailMaxWidth();
+-        if (!this._railPress) {
+-          this.#applyRailCap();
++        if (!this.#isVerticalMode()) {
++          this.#updateRailMaxWidth();
++          if (!this._railPress) {
++            this.#applyRailCap();
++          }
+         }
+         this.closePopups();
+         this.scheduleUpdate();
+@@ -398,9 +475,11 @@ export class PersonalGroupsUI {
+       uidensitychanged: () => {
+         this.#cancelPinnedDrag();
+         this.#cancelChipDrag();
+-        this.#updateRailMaxWidth();
+-        if (!this._railPress) {
+-          this.#applyRailCap();
++        if (!this.#isVerticalMode()) {
++          this.#updateRailMaxWidth();
++          if (!this._railPress) {
++            this.#applyRailCap();
++          }
+         }
+         this.#renderPinnedRail();
+         this.#queueScrollButtonsUpdate();
+@@ -481,6 +560,8 @@ export class PersonalGroupsUI {
+     if (!this.rail) {
+       return;
+     }
++    this.#syncRailPlacement();
++    const vertical = this.#isVerticalMode();
+     this.#syncTabSeparatorObservers();
+     this.#updateTabSeparators();
+     if (this._chipPress?.dragging) {
+@@ -494,6 +575,7 @@ export class PersonalGroupsUI {
+     const chips = h("div", {
+       class: "personal-groups-chips",
+       role: "tablist",
++      "aria-orientation": vertical ? "vertical" : "horizontal",
+     });
+     for (const group of this.manager.groups) {
+       if (!this.manager.isPinnedToPanel(group)) {
+@@ -588,11 +670,13 @@ export class PersonalGroupsUI {
+       [chips, leftButton, rightButton]
+     );
+     this.rail.replaceChildren(strip, menuButton, this.railResizer);
+-    if (previousScrollLeft) {
++    if (previousScrollLeft && !vertical) {
+       chips.scrollLeft = previousScrollLeft;
+     }
+-    this.#updateRailMaxWidth();
+-    this.#applyRailCap();
++    if (!vertical) {
++      this.#updateRailMaxWidth();
++      this.#applyRailCap();
++    }
+     this.#renderPinnedRail();
+     this.#queueScrollButtonsUpdate();
+     this.#updateRailResizerAria();
+@@ -695,6 +779,9 @@ export class PersonalGroupsUI {
+   }
+ 
+   #onChipsWheel(event) {
++    if (this.#isVerticalMode()) {
++      return;
++    }
+     const chips = this.chipsEl;
+     const metrics = this.#getChipsMetrics(chips);
+     if (!metrics || metrics.max <= 1) {
+@@ -739,6 +826,15 @@ export class PersonalGroupsUI {
+     if (!chips || !left || !right) {
+       return;
+     }
++    if (this.#isVerticalMode()) {
++      left.hidden = true;
++      right.hidden = true;
++      left.disabled = true;
++      right.disabled = true;
++      chips.removeAttribute("data-fade-start");
++      chips.removeAttribute("data-fade-end");
++      return;
++    }
+     const maxScroll = Math.max(0, chips.scrollWidth - chips.clientWidth);
+     const overflowing = maxScroll > 1;
+     if (!overflowing) {
+@@ -882,7 +978,7 @@ export class PersonalGroupsUI {
+ 
+   #updateRailResizerAria() {
+     const resizer = this.railResizer;
+-    if (!resizer || !this.rail) {
++    if (!resizer || !this.rail || this.#isVerticalMode()) {
+       return;
+     }
+     const width = Math.round(this.rail.getBoundingClientRect().width);
+@@ -900,6 +996,14 @@ export class PersonalGroupsUI {
+     if (!this.rail) {
+       return;
+     }
++    if (this.#isVerticalMode()) {
++      this.rail.style.removeProperty("--personal-groups-rail-max");
++      this.rail.style.removeProperty("--personal-groups-rail-cap");
++      this.rail.removeAttribute("data-width-limited");
++      this.#renderPinnedRail();
++      this.#queueScrollButtonsUpdate();
++      return;
++    }
+     this.#updateRailMaxWidth();
+     this.#applyRailCap();
+     this.#updateRailResizerAria();
+@@ -913,7 +1017,12 @@ export class PersonalGroupsUI {
+   }
+ 
+   #onResizerPointerDown(event) {
+-    if (event.button !== 0 || !this.rail || !this.railResizer) {
++    if (
++      this.#isVerticalMode() ||
++      event.button !== 0 ||
++      !this.rail ||
++      !this.railResizer
++    ) {
+       return;
+     }
+     event.preventDefault();
+@@ -1058,7 +1167,7 @@ export class PersonalGroupsUI {
+   }
+ 
+   #onResizerKeyDown(event) {
+-    if (!this.rail || !this.railResizer) {
++    if (this.#isVerticalMode() || !this.rail || !this.railResizer) {
+       return;
+     }
+     const rtl = getComputedStyle(this.rail).direction === "rtl";
+@@ -1112,9 +1221,27 @@ export class PersonalGroupsUI {
+       ? activeGroup.tabs.filter(tab => tab.hasAttribute("personal-pinned"))
+       : [];
+ 
++    const vertical = this.#isVerticalMode();
+     const buttons = [];
+     for (const tab of pinnedTabs) {
+       const title = tab.label || tab.linkedBrowser?.contentTitle || "";
++      const children = [
++        h("img", {
++          class: "personal-pinned-tab-icon",
++          src:
++            tab.image || "chrome://global/skin/icons/defaultFavicon.svg",
++          alt: "",
++          draggable: "false",
++        }),
++      ];
++      if (vertical) {
++        children.push(
++          h("span", {
++            class: "personal-pinned-tab-label",
++            text: title,
++          })
++        );
++      }
+       const button = h(
+         "button",
+         {
+@@ -1125,16 +1252,7 @@ export class PersonalGroupsUI {
+           "aria-pressed": String(tab.selected),
+           draggable: "false",
+         },
+-        [
+-          h("img", {
+-            class: "personal-pinned-tab-icon",
+-            src:
+-              tab.image ||
+-              "chrome://global/skin/icons/defaultFavicon.svg",
+-            alt: "",
+-            draggable: "false",
+-          }),
+-        ]
++        children
+       );
+       button._personalTab = tab;
+       button.addEventListener("pointerdown", event =>
+@@ -1185,6 +1303,18 @@ export class PersonalGroupsUI {
+     rail.replaceChildren(...buttons);
+     rail.hidden = !pinnedTabs.length;
+ 
++    if (vertical) {
++      const previousFixed = tabs.classList.contains("personal-pinned-fixed");
++      tabs.classList.toggle("personal-pinned-fixed", pinnedTabs.length > 0);
++      tabs.classList.remove("personal-pinned-inline");
++      if (
++        tabs.classList.contains("personal-pinned-fixed") !== previousFixed
++      ) {
++        tabs._invalidateCachedVisibleTabs?.();
++      }
++      return;
++    }
++
+     const railStyle = getComputedStyle(rail);
+     const rootStyle = getComputedStyle(document.documentElement);
+     let backgroundWidth = parseFloat(
+@@ -1239,6 +1369,7 @@ export class PersonalGroupsUI {
+       pointerId: event.pointerId,
+       tab,
+       button,
++      vertical: this.#isVerticalMode(),
+       startX: event.clientX,
+       startY: event.clientY,
+       dragging: false,
+@@ -1277,11 +1408,11 @@ export class PersonalGroupsUI {
+         // Pointer capture may be unavailable for synthetic events.
+       }
+     }
+-    this.#updatePinnedDropIndicator(press, event.clientX);
++    this.#updatePinnedDropIndicator(press, event.clientX, event.clientY);
+     event.preventDefault();
+   }
+ 
+-  #updatePinnedDropIndicator(press, clientX) {
++  #updatePinnedDropIndicator(press, clientX, clientY) {
+     const rail = this.pinnedRail;
+     if (!rail) {
+       return;
+@@ -1301,6 +1432,14 @@ export class PersonalGroupsUI {
+     let beforeButton = null;
+     for (const button of buttons) {
+       const rect = button.getBoundingClientRect();
++      if (press.vertical) {
++        const centerY = rect.top + rect.height / 2;
++        if (clientY < centerY) {
++          beforeButton = button;
++          break;
++        }
++        continue;
++      }
+       const centerX = rect.left + rect.width / 2;
+       const center = rtl ? -centerX : centerX;
+       if (position < center) {
+@@ -1427,6 +1566,7 @@ export class PersonalGroupsUI {
+       pointerId: event.pointerId,
+       chip,
+       group,
++      vertical: this.#isVerticalMode(),
+       startX: event.clientX,
+       startY: event.clientY,
+       dragging: false,
+@@ -1460,11 +1600,11 @@ export class PersonalGroupsUI {
+         // Pointer capture may be unavailable for synthetic events.
+       }
+     }
+-    this.#updateChipDropTarget(press, event.clientX);
++    this.#updateChipDropTarget(press, event.clientX, event.clientY);
+     event.preventDefault();
+   }
+ 
+-  #updateChipDropTarget(press, clientX) {
++  #updateChipDropTarget(press, clientX, clientY) {
+     const chips = [
+       ...(this.chipsEl?.querySelectorAll(".personal-group-chip") || []),
+     ].filter(chip => chip !== press.chip && chip.isConnected);
+@@ -1475,6 +1615,15 @@ export class PersonalGroupsUI {
+       const position = rtl ? -clientX : clientX;
+       for (const chip of chips) {
+         const rect = chip.getBoundingClientRect();
++        if (press.vertical) {
++          const centerY = rect.top + rect.height / 2;
++          if (clientY < centerY) {
++            targetChip = chip;
++            before = true;
++            break;
++          }
++          continue;
++        }
+         const center = rtl
+           ? -(rect.left + rect.width / 2)
+           : rect.left + rect.width / 2;
+@@ -1646,13 +1795,21 @@ export class PersonalGroupsUI {
+       } else {
+         appendCustomIcon();
+       }
++      if (this.#isVerticalMode() && name) {
++        chip.append(
++          h("span", {
++            class: "personal-group-chip-name",
++            text: name,
++          })
++        );
++      }
+     } else {
+       const hasIcon = appendCustomIcon();
+       if (name) {
+         chip.append(
+           h("span", {
+             class: "personal-group-chip-name",
+-            text: truncateChipName(name),
++            text: this.#isVerticalMode() ? name : truncateChipName(name),
+           })
+         );
+       } else if (!hasIcon) {
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index d0e28db9b5c0..f9410acc15aa 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -401,7 +401,7 @@
+ 
+ /* Top bar font size setting: tab labels match group chips. */
+ 
+-#tabbrowser-tabs[orient="horizontal"] .tabbrowser-tab .tab-label {
++#tabbrowser-tabs .tabbrowser-tab .tab-label {
+   font-size: var(--personal-ui-font-size, inherit);
+ }
+ 
+@@ -871,6 +871,234 @@ tab-group[personal-inactive] {
+   display: none !important;
+ }
+ 
++/* Vertical sidebar mode: groups and pinned tabs live above the vertical tab strip. */
++
++sidebar-main > #personal-groups-rail[data-vertical],
++sidebar-main > #personal-pinned-rail[data-vertical] {
++  width: 100%;
++  box-sizing: border-box;
++}
++
++#personal-groups-rail[data-vertical] {
++  position: relative;
++  display: flex;
++  flex-direction: column;
++  align-items: stretch;
++  align-self: stretch;
++  flex: 0 0 auto;
++  gap: 2px;
++  min-width: 0;
++  max-width: none;
++  margin: 0;
++  padding: 4px 0 2px;
++  color: inherit;
++  font-size: var(--personal-ui-font-size, inherit);
++  -moz-window-dragging: no-drag;
++}
++
++#personal-groups-rail[data-vertical] .personal-groups-strip {
++  display: block;
++  flex: 0 1 auto;
++  width: 100%;
++  min-width: 0;
++}
++
++#personal-groups-rail[data-vertical] .personal-groups-chips {
++  display: flex;
++  flex-direction: column;
++  align-items: stretch;
++  gap: 2px;
++  box-sizing: border-box;
++  width: 100%;
++  min-width: 0;
++  max-height: min(32vh, 260px);
++  padding: 2px 6px;
++  overflow-x: hidden;
++  overflow-y: auto;
++  scrollbar-width: thin;
++  mask-image: none !important;
++}
++
++#personal-groups-rail[data-vertical] .personal-groups-scroll-button {
++  display: none !important;
++}
++
++#personal-groups-rail[data-vertical] .personal-group-chip {
++  display: flex;
++  align-items: center;
++  justify-content: flex-start;
++  gap: var(--personal-chip-gap);
++  width: 100%;
++  min-width: 0;
++  max-width: none;
++  height: var(--personal-chip-height);
++  padding: 0 8px;
++  box-sizing: border-box;
++  border-color: transparent;
++  border-radius: min(var(--personal-chip-radius), 6px);
++  background: transparent;
++  text-align: start;
++}
++
++#personal-groups-rail[data-vertical] .personal-group-chip-default,
++#personal-groups-rail[data-vertical] .personal-group-chip-unnamed,
++#personal-groups-rail[data-vertical] .personal-group-chip:not(.personal-group-chip-default):not(.personal-group-chip-unnamed):not(:has(.personal-group-chip-count)),
++#personal-groups-rail[data-vertical] .personal-group-chip:not(:has(.personal-group-chip-count)) {
++  justify-content: flex-start;
++  min-width: 0;
++}
++
++#personal-groups-rail[data-vertical] .personal-group-chip:hover {
++  border-color: color-mix(in srgb, var(--personal-group-color) 38%, transparent);
++  background: var(--personal-hover);
++}
++
++#personal-groups-rail[data-vertical] .personal-group-chip-active {
++  border-color: color-mix(in srgb, var(--personal-group-color) 55%, transparent);
++  background: color-mix(in srgb, var(--personal-group-color) 22%, transparent);
++  box-shadow: none;
++  font-weight: var(--font-weight-semibold, 600);
++}
++
++#personal-groups-rail[data-vertical] .personal-group-chip-name {
++  flex: 1 1 auto;
++  min-width: 0;
++}
++
++#personal-groups-rail[data-vertical] .personal-group-chip-count {
++  margin-inline-start: auto;
++}
++
++#personal-groups-rail[data-vertical] .personal-groups-menu-button {
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  align-self: stretch;
++  width: 100%;
++  height: 24px;
++  margin: 0;
++  border-top: 1px solid var(--personal-border);
++  border-radius: 0;
++  opacity: 0.82;
++}
++
++#personal-groups-rail[data-vertical] .personal-groups-resizer {
++  display: none !important;
++}
++
++#personal-groups-rail[data-vertical]
++  .personal-group-chip-drop-before::before,
++#personal-groups-rail[data-vertical]
++  .personal-group-chip-drop-after::after {
++  top: auto;
++  bottom: auto;
++  left: auto;
++  right: auto;
++  inset-inline: 4px;
++  width: auto;
++  height: 2px;
++  border-radius: 2px;
++}
++
++#personal-groups-rail[data-vertical]
++  .personal-group-chip-drop-before::before {
++  top: -2px;
++  inset-inline-start: 4px;
++}
++
++#personal-groups-rail[data-vertical]
++  .personal-group-chip-drop-after::after {
++  bottom: -2px;
++  inset-inline-end: 4px;
++}
++
++#personal-pinned-rail[data-vertical] {
++  display: flex;
++  flex-direction: column;
++  align-items: stretch;
++  align-self: stretch;
++  flex: 0 0 auto;
++  gap: 2px;
++  box-sizing: border-box;
++  width: 100%;
++  max-height: min(28vh, 220px);
++  padding: 2px 6px 4px;
++  overflow-x: hidden;
++  overflow-y: auto;
++  border-bottom: 1px solid var(--personal-border);
++  color: inherit;
++  scrollbar-width: thin;
++  -moz-window-dragging: no-drag;
++}
++
++#personal-pinned-rail[data-vertical] .personal-pinned-tab {
++  display: flex;
++  align-items: center;
++  justify-content: flex-start;
++  gap: 8px;
++  width: 100%;
++  height: var(--tab-min-height);
++  min-height: var(--tab-min-height);
++  padding: 0 8px;
++  box-sizing: border-box;
++  border-radius: min(var(--tab-border-radius, 8px), 6px);
++  text-align: start;
++}
++
++#personal-pinned-rail[data-vertical] .personal-pinned-tab::before {
++  inset: 0;
++  width: 100%;
++  height: 100%;
++  margin: 0;
++  border-radius: min(var(--tab-border-radius, 8px), 6px);
++  background: transparent;
++}
++
++#personal-pinned-rail[data-vertical] .personal-pinned-tab:hover::before {
++  background: var(--personal-hover);
++}
++
++#personal-pinned-rail[data-vertical] .personal-pinned-tab-selected::before {
++  border-color: var(--personal-border);
++  background: var(--personal-active);
++}
++
++#personal-pinned-rail[data-vertical] .personal-pinned-tab-label {
++  position: relative;
++  z-index: 1;
++  flex: 1 1 auto;
++  min-width: 0;
++  overflow: hidden;
++  font-size: var(--personal-ui-font-size, inherit);
++  line-height: normal;
++  pointer-events: none;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++#personal-pinned-rail[data-vertical] .personal-pinned-tab[data-pinned-drop]::after {
++  top: auto;
++  bottom: auto;
++  left: auto;
++  right: auto;
++  inset-inline: 4px;
++  width: auto;
++  height: 2px;
++  border-radius: 2px;
++}
++
++#personal-pinned-rail[data-vertical]
++  .personal-pinned-tab[data-pinned-drop="before"]::after {
++  top: -2px;
++  inset-inline-start: 4px;
++}
++
++#personal-pinned-rail[data-vertical]
++  .personal-pinned-tab[data-pinned-drop="after"]::after {
++  bottom: -2px;
++  inset-inline-end: 4px;
++}
++
+ /* Group dropdown, group menu and small dialogs. */
+ 
+ .personal-groups-popup {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index cecbf85b9cbf..03472c982f7a 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -45,6 +45,7 @@ const PREF_SHOW_COUNTS = "browser.personal.groups.showCounts";
+ const PREF_CONTAINERS_ENABLED = "privacy.userContext.enabled";
+ const PREF_RAIL_WIDTH = "browser.personal.groups.railWidth";
+ const PREF_UI_FONT_SIZE = "browser.personal.ui.fontSize";
++const PREF_VERTICAL_TABS = "sidebar.verticalTabs";
+ const MIN_UI_FONT_SIZE = 10;
+ const MAX_UI_FONT_SIZE = 16;
+ const DEFAULT_GROUP_LABEL = "Main";
+@@ -1007,11 +1008,14 @@ class PersonalTabGroupsManager {
+         } else {
+           this.ui?.scheduleUpdate();
+         }
++      } else if (data === PREF_VERTICAL_TABS) {
++        this.ui?.onVerticalTabsChanged();
+       }
+     };
+     Services.prefs.addObserver(PREF_UI_FONT_SIZE, this._prefObserver);
+     Services.prefs.addObserver(PREF_RAIL_WIDTH, this._prefObserver);
+     Services.prefs.addObserver(PREF_CONTAINERS_ENABLED, this._prefObserver);
++    Services.prefs.addObserver(PREF_VERTICAL_TABS, this._prefObserver);
+   }
+ 
+   #scheduleLocaleRefresh() {
+@@ -1328,6 +1332,7 @@ class PersonalTabGroupsManager {
+       Services.prefs.removeObserver(PREF_UI_FONT_SIZE, this._prefObserver);
+       Services.prefs.removeObserver(PREF_RAIL_WIDTH, this._prefObserver);
+       Services.prefs.removeObserver(PREF_CONTAINERS_ENABLED, this._prefObserver);
++      Services.prefs.removeObserver(PREF_VERTICAL_TABS, this._prefObserver);
+       this._prefObserver = null;
+     }
+     if (this._localeRefreshTimer) {

@@ -1,0 +1,905 @@
+From 7c88cf9cf28d7df07e42d0fcff69a5e14fd67b81 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 24 Dec 2026 18:12:36 +0300
+Subject: [PATCH 098/158] Smooth folder drag and unfreeze, extend width hold to
+ nav-bar, allow manual suspension for audio/forms/downloads
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 501 +++++++++++++++---
+ .../personal/content/personal-groups.css      |   6 +-
+ .../content/personal-tab-suspension.mjs       |  22 +-
+ browser/locales/en-US/browser/personal.ftl    |   6 +-
+ 4 files changed, 454 insertions(+), 81 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 2533e31f4782..833a21e3d8c2 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -41,6 +41,7 @@ const PINNED_DRAG_THRESHOLD = 4;
+ const CHIP_DRAG_THRESHOLD = 5;
+ const STACK_DRAG_THRESHOLD = 6;
+ const STACK_COLLAPSE_DURATION_MS = 260;
++const STACK_DRAG_TRANSITION_MS = 220;
+ const STACK_ANIMATION_PROPS = [
+   "width",
+   "minWidth",
+@@ -511,6 +512,7 @@ export class PersonalGroupsUI {
+       mousedown: event => this.#onGlobalMouseDown(event),
+       keydown: event => this.#onGlobalKeyDown(event),
+       pointermove: event => {
++        this.#maybeReleaseStackWidthFreezeAt(event.clientX, event.clientY);
+         this.#onResizerPointerMove(event);
+         this.#onPinnedPointerMove(event);
+         this.#onChipPointerMove(event);
+@@ -529,7 +531,7 @@ export class PersonalGroupsUI {
+         this.#onStackPointerCancel(event);
+       },
+       resize: () => {
+-        this.#releaseStackWidthFreeze({ immediate: true });
++        this.#maybeReleaseStackWidthFreezeForResize();
+         this.#cancelPinnedDrag();
+         this.#cancelChipDrag();
+         this.#cancelStackDrag();
+@@ -2695,7 +2697,11 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this.closePopups();
+-    if (this._tabStripHover || gBrowser.tabContainer?.matches?.(":hover")) {
++    if (
++      event?.detail > 0 ||
++      this._tabStripHover ||
++      gBrowser.tabContainer?.matches?.(":hover")
++    ) {
+       this.#prepareStackWidthFreeze(group, stack, header);
+     }
+     this.manager.toggleStackCollapsed?.(group, stack.id);
+@@ -2796,23 +2802,109 @@ export class PersonalGroupsUI {
+     if (!tabs || this._tabStripHoverHandlers) {
+       return;
+     }
+-    this._tabStripHoverHandlers = {
+-      pointerenter: () => {
++    const navBar = document.getElementById("nav-bar");
++    const tabsToolbar = document.getElementById("TabsToolbar");
++    const holdElements = [tabs, tabsToolbar, navBar].filter(Boolean);
++    const onEnter = event => {
++      if (event.currentTarget === tabs) {
+         this._tabStripHover = true;
+-      },
+-      pointerleave: () => {
++      }
++    };
++    const onLeave = event => {
++      if (event.currentTarget === tabs) {
+         this._tabStripHover = false;
+-        this.#releaseStackWidthFreeze();
+-      },
++      }
++      if (!this._stackWidthFreeze) {
++        return;
++      }
++      const related = event.relatedTarget;
++      if (
++        related?.nodeType === Node.ELEMENT_NODE &&
++        this.#isElementInStackHoldRegion(related)
++      ) {
++        return;
++      }
++      if (
++        related &&
++        related.nodeType !== Node.ELEMENT_NODE &&
++        this.#isPointInStackHoldRegion(event.clientX, event.clientY)
++      ) {
++        return;
++      }
++      this.#releaseStackWidthFreeze();
+     };
+-    tabs.addEventListener(
+-      "pointerenter",
+-      this._tabStripHoverHandlers.pointerenter
+-    );
+-    tabs.addEventListener(
+-      "pointerleave",
+-      this._tabStripHoverHandlers.pointerleave
+-    );
++    const onDocLeave = () => {
++      this._tabStripHover = false;
++      this.#releaseStackWidthFreeze();
++    };
++    for (const element of holdElements) {
++      element.addEventListener("pointerenter", onEnter);
++      element.addEventListener("pointerleave", onLeave);
++    }
++    document.documentElement?.addEventListener("pointerleave", onDocLeave);
++    this._tabStripHoverHandlers = {
++      holdElements,
++      onEnter,
++      onLeave,
++      onDocLeave,
++    };
++  }
++
++  #isElementInStackHoldRegion(node) {
++    const element =
++      node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement || null;
++    if (!element) {
++      return false;
++    }
++    const tabs = gBrowser.tabContainer;
++    if (tabs && (tabs === element || tabs.contains(element))) {
++      return true;
++    }
++    for (const id of ["TabsToolbar", "nav-bar"]) {
++      const container = document.getElementById(id);
++      if (container && (container === element || container.contains(element))) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  #isPointInStackHoldRegion(clientX, clientY) {
++    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) {
++      return false;
++    }
++    const elements = [
++      gBrowser.tabContainer,
++      document.getElementById("TabsToolbar"),
++      document.getElementById("nav-bar"),
++    ];
++    for (const element of elements) {
++      if (!element?.isConnected) {
++        continue;
++      }
++      const rect = element.getBoundingClientRect();
++      if (rect.width < 1 || rect.height < 1) {
++        continue;
++      }
++      if (
++        clientX >= rect.left &&
++        clientX <= rect.right &&
++        clientY >= rect.top &&
++        clientY <= rect.bottom
++      ) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  #maybeReleaseStackWidthFreezeAt(clientX, clientY) {
++    if (!this._stackWidthFreeze || this._stackWidthFreeze.releaseRequested) {
++      return;
++    }
++    if (!this.#isPointInStackHoldRegion(clientX, clientY)) {
++      this.#releaseStackWidthFreeze();
++    }
+   }
+ 
+   #captureStackMemberWidths(group, stackId, vertical) {
+@@ -2899,6 +2991,23 @@ export class PersonalGroupsUI {
+     }
+   }
+ 
++  #restoreInlineStyleSmooth(element, snapshot) {
++    const transition = snapshot?.transition ?? "";
++    this.#restoreInlineStyle(element, snapshot);
++    if (!element?.isConnected) {
++      return;
++    }
++    element.style.transition = "none";
++    window.requestAnimationFrame(() => {
++      if (!element.isConnected) {
++        return;
++      }
++      if (element.style.transition === "none") {
++        element.style.transition = transition;
++      }
++    });
++  }
++
+   #finishTabSettleAnimations() {
+     const records = this._tabSettleAnimations;
+     this._tabSettleAnimations = null;
+@@ -2912,11 +3021,24 @@ export class PersonalGroupsUI {
+         // The animation may already be finished.
+       }
+       if (record.element?.isConnected) {
+-        this.#restoreInlineStyle(record.element, record.snapshot);
++        this.#restoreInlineStyleSmooth(record.element, record.snapshot);
+       }
+     }
+   }
+ 
++  #maybeReleaseStackWidthFreezeForResize() {
++    const freeze = this._stackWidthFreeze;
++    if (!freeze) {
++      return;
++    }
++    if (
++      freeze.windowWidth !== window.outerWidth ||
++      freeze.windowHeight !== window.outerHeight
++    ) {
++      this.#releaseStackWidthFreeze({ immediate: true });
++    }
++  }
++
+   #prepareStackWidthFreeze(group, stack, header) {
+     if (!group?.isConnected || !stack?.id || !header?.isConnected) {
+       return;
+@@ -2990,6 +3112,8 @@ export class PersonalGroupsUI {
+       memberWidths: expanding ? new Map() : null,
+       releaseRequested: false,
+       releaseNoAnimate: false,
++      windowWidth: window.outerWidth,
++      windowHeight: window.outerHeight,
+     };
+     for (const item of items) {
+       this.#freezeWidthItem(next, item);
+@@ -3002,6 +3126,41 @@ export class PersonalGroupsUI {
+     this._stackWidthFreeze = next;
+   }
+ 
++  #getSettleTabElements(group, vertical) {
++    const elements = [];
++    for (const child of group?.children || []) {
++      const isTab = child.localName === "tab";
++      const isSplit = child.localName === "tab-split-view-wrapper";
++      if (!isTab && !isSplit) {
++        continue;
++      }
++      if (isTab) {
++        if (
++          child.parentNode !== group ||
++          child.pinned ||
++          child.hasAttribute("personal-pinned") ||
++          child.hasAttribute(ATTR_STACK_HIDDEN) ||
++          child.hidden ||
++          child.closing
++        ) {
++          continue;
++        }
++      } else if (
++        child.hidden ||
++        child.hasAttribute(ATTR_STACK_HIDDEN) ||
++        child.closing
++      ) {
++        continue;
++      }
++      const rect = child.getBoundingClientRect();
++      const size = vertical ? rect.height : rect.width;
++      if (size > 0.5) {
++        elements.push(child);
++      }
++    }
++    return elements;
++  }
++
+   #releaseStackWidthFreeze({
+     animate = true,
+     immediate = false,
+@@ -3017,11 +3176,43 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this._stackWidthFreeze = null;
+-    const items = freeze.items.filter(item => item.element?.isConnected);
+-    if (!items.length) {
++    const vertical = freeze.vertical;
++    const freezeItems = new Map(
++      freeze.items
++        .filter(item => item.element?.isConnected)
++        .map(item => [item.element, item])
++    );
++    const elements = this.#getSettleTabElements(freeze.group, vertical);
++    for (const [element] of freezeItems) {
++      if (!elements.includes(element)) {
++        const rect = element.getBoundingClientRect();
++        const size = vertical ? rect.height : rect.width;
++        if (
++          element.isConnected &&
++          size > 0.5 &&
++          !element.hasAttribute(ATTR_STACK_HIDDEN) &&
++          !element.hidden
++        ) {
++          elements.push(element);
++        }
++      }
++    }
++    if (!elements.length) {
+       return;
+     }
+-    const vertical = freeze.vertical;
++    const items = elements.map(element => {
++      const frozen = freezeItems.get(element) || null;
++      const snapshot = frozen
++        ? frozen.snapshot
++        : this.#captureInlineStyle(element);
++      const rect = element.getBoundingClientRect();
++      return {
++        element,
++        snapshot,
++        before: vertical ? rect.height : rect.width,
++        after: 0,
++      };
++    });
+     const shouldAnimate =
+       animate &&
+       !immediate &&
+@@ -3029,32 +3220,42 @@ export class PersonalGroupsUI {
+       !this.#prefersReducedMotion();
+     if (!shouldAnimate) {
+       for (const item of items) {
+-        this.#restoreInlineStyle(item.element, item.snapshot);
++        if (freezeItems.has(item.element)) {
++          this.#restoreInlineStyle(item.element, item.snapshot);
++        }
+       }
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+     this.#finishTabSettleAnimations();
+     for (const item of items) {
+-      const rect = item.element.getBoundingClientRect();
+-      item.before = vertical ? rect.height : rect.width;
+-    }
+-    for (const item of items) {
+-      this.#restoreInlineStyle(item.element, item.snapshot);
++      if (freezeItems.has(item.element)) {
++        this.#restoreInlineStyle(item.element, item.snapshot);
++      }
+     }
+     for (const item of items) {
+       const rect = item.element.getBoundingClientRect();
+       item.after = vertical ? rect.height : rect.width;
+     }
+-    const duration = 240;
+-    const easing = "cubic-bezier(0.2, 0, 0, 1)";
++    const changed = items.some(
++      item =>
++        item.after > 0.5 && Math.abs(item.after - item.before) >= 0.5
++    );
++    if (!changed) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++      return;
++    }
++    const duration = 320;
++    const easing = "cubic-bezier(0.4, 0, 0.2, 1)";
+     const records = [];
++    const animations = [];
+     for (const item of items) {
+       const element = item.element;
+       if (!element?.isConnected) {
+         continue;
+       }
+-      if (item.after <= 0.5 || Math.abs(item.after - item.before) < 0.5) {
++      if (item.after <= 0.5) {
++        this.#restoreInlineStyleSmooth(element, item.snapshot);
+         continue;
+       }
+       const style = element.style;
+@@ -3072,6 +3273,11 @@ export class PersonalGroupsUI {
+         style.minWidth = `${item.after}px`;
+         style.maxWidth = `${item.after}px`;
+       }
++      const record = { element, snapshot: item.snapshot, animation: null };
++      records.push(record);
++      if (Math.abs(item.after - item.before) < 0.5) {
++        continue;
++      }
+       const from = vertical
+         ? {
+             height: `${item.before}px`,
+@@ -3101,27 +3307,31 @@ export class PersonalGroupsUI {
+           easing,
+           fill: "both",
+         });
++        animation.pause();
++        animation.currentTime = 0;
+       } catch (error) {
+         animation = null;
+       }
+-      if (!animation) {
+-        this.#restoreInlineStyle(element, item.snapshot);
+-        continue;
++      if (animation) {
++        record.animation = animation;
++        animations.push(animation);
+       }
+-      records.push({
+-        element,
+-        snapshot: item.snapshot,
+-        animation,
+-      });
+     }
+     if (!records.length) {
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+     this._tabSettleAnimations = records;
+-    Promise.all(
+-      records.map(record => record.animation.finished.catch(() => null))
+-    ).then(() => {
++    for (const animation of animations) {
++      animation.play();
++    }
++    const finished = records
++      .map(record =>
++        record.animation
++          ? record.animation.finished.catch(() => null)
++          : Promise.resolve(null)
++      );
++    Promise.all(finished).then(() => {
+       if (this._tabSettleAnimations !== records) {
+         return;
+       }
+@@ -3152,7 +3362,7 @@ export class PersonalGroupsUI {
+         // The animation may already be finished.
+       }
+       if (item.tab?.isConnected) {
+-        this.#restoreInlineStyle(item.tab, item.snapshot);
++        this.#restoreInlineStyleSmooth(item.tab, item.snapshot);
+         if (!shouldHide) {
+           item.tab.removeAttribute(ATTR_STACK_HIDDEN);
+         }
+@@ -3703,6 +3913,12 @@ export class PersonalGroupsUI {
+       layout: null,
+       target: 0,
+       translate: 0,
++      transitionsEnabled: false,
++      raf: 0,
++      pendingX: event.clientX,
++      pendingY: event.clientY,
++      stripRect: null,
++      rtl: false,
+     };
+     try {
+       header.setPointerCapture?.(event.pointerId);
+@@ -3711,6 +3927,37 @@ export class PersonalGroupsUI {
+     }
+   }
+ 
++  #cancelStackDragFrame(press) {
++    if (press?.raf) {
++      window.cancelAnimationFrame(press.raf);
++      press.raf = 0;
++    }
++  }
++
++  #scheduleStackDragFrame(press) {
++    if (!press || press.raf) {
++      return;
++    }
++    press.raf = window.requestAnimationFrame(() => {
++      press.raf = 0;
++      if (this._stackPress !== press) {
++        return;
++      }
++      if (!press.header?.isConnected || !press.group?.isConnected) {
++        this.#cancelStackDrag();
++        return;
++      }
++      if (!press.transitionsEnabled) {
++        press.transitionsEnabled = true;
++        press.group.setAttribute("personal-stack-dragging", "true");
++        press.group.getBoundingClientRect();
++      }
++      const x = press.pendingX ?? press.pointerX;
++      const y = press.pendingY ?? press.pointerY;
++      this.#updateStackDragPosition(press, x, y);
++    });
++  }
++
+   #onStackPointerMove(event) {
+     const press = this._stackPress;
+     if (!press || event.pointerId !== press.pointerId) {
+@@ -3727,19 +3974,61 @@ export class PersonalGroupsUI {
+         return;
+       }
+       press.dragging = true;
++      const beforeRects = this.#captureStackDragRects(press);
+       this.#finishAllStackAnimations();
+-      press.group.setAttribute("personal-stack-dragging", "true");
++      this.#releaseStackWidthFreeze({ immediate: true, force: true });
+       press.collapsedKeys = new Set();
+       for (const stack of this.manager.getStacks?.(press.group) || []) {
+         const key = `${press.group.id}:${stack.id}`;
+         this._dragCollapsedStacks.add(key);
+         press.collapsedKeys.add(key);
+       }
++      press.group.removeAttribute("personal-stack-dragging");
+       this.#renderStackHeaders();
+       press.header.classList.add("personal-stack-header-dragging");
+       press.layout = this.#buildStackDragLayout(press);
+       press.target = press.layout?.fromIndex ?? 0;
+       press.translate = 0;
++      const scrollbox = gBrowser.tabContainer.arrowScrollbox;
++      const strip =
++        scrollbox?.getBoundingClientRect?.() ||
++        gBrowser.tabContainer.getBoundingClientRect();
++      press.stripRect = {
++        left: strip.left,
++        top: strip.top,
++        right: strip.right,
++        bottom: strip.bottom,
++      };
++      press.rtl =
++        !press.vertical &&
++        getComputedStyle(press.group).direction === "rtl";
++      const afterRects = this.#captureStackDragRects(press);
++      const vertical = press.vertical;
++      for (const block of press.layout?.blocks || []) {
++        const element = block.element;
++        const before = beforeRects.get(element);
++        const after = afterRects.get(element) || block.rect;
++        if (!before || !after) {
++          continue;
++        }
++        const offsetX = before.left - after.left;
++        const offsetY = before.top - after.top;
++        if (Math.abs(offsetX) < 0.5 && Math.abs(offsetY) < 0.5) {
++          continue;
++        }
++        element.style.transform = vertical
++          ? `translateY(${offsetY}px)`
++          : `translateX(${offsetX}px)`;
++      }
++      press.pointerX = event.clientX;
++      press.pointerY = event.clientY;
++      press.pendingX = event.clientX;
++      press.pendingY = event.clientY;
++      this.#updateStackDragPosition(press, event.clientX, event.clientY, {
++        updateBlocks: false,
++      });
++      press.transitionsEnabled = false;
++      this.#scheduleStackDragFrame(press);
+       this.scheduleUpdate();
+       try {
+         press.header.setPointerCapture(press.pointerId);
+@@ -3750,11 +4039,18 @@ export class PersonalGroupsUI {
+     }
+     press.pointerX = event.clientX;
+     press.pointerY = event.clientY;
+-    this.#updateStackDragPosition(press, event.clientX, event.clientY);
++    press.pendingX = event.clientX;
++    press.pendingY = event.clientY;
++    this.#scheduleStackDragFrame(press);
+     event.preventDefault();
+   }
+ 
+-  #updateStackDragPosition(press, clientX, clientY) {
++  #updateStackDragPosition(
++    press,
++    clientX,
++    clientY,
++    { updateBlocks = true } = {}
++  ) {
+     const layout = press.layout;
+     if (!press.group?.isConnected || !layout?.dragged) {
+       return;
+@@ -3764,9 +4060,9 @@ export class PersonalGroupsUI {
+     const pointer = vertical ? clientY : clientX;
+     const grabOffset = vertical ? press.grabOffsetY : press.grabOffsetX;
+     const desiredStart = pointer - grabOffset;
+-    const scrollbox = gBrowser.tabContainer.arrowScrollbox;
+     const strip =
+-      scrollbox?.getBoundingClientRect?.() ||
++      press.stripRect ||
++      gBrowser.tabContainer.arrowScrollbox?.getBoundingClientRect?.() ||
+       gBrowser.tabContainer.getBoundingClientRect();
+     if (!strip) {
+       return;
+@@ -3786,7 +4082,8 @@ export class PersonalGroupsUI {
+     const center =
+       layout.dragged.start + translate + layout.dragged.size / 2;
+     const rtl =
+-      !vertical && getComputedStyle(press.group).direction === "rtl";
++      press.rtl ??
++      (!vertical && getComputedStyle(press.group).direction === "rtl");
+     let target = 0;
+     for (const block of layout.blocks) {
+       const isBefore = rtl ? center > block.center : center < block.center;
+@@ -3796,6 +4093,10 @@ export class PersonalGroupsUI {
+       target++;
+     }
+     press.target = Math.max(0, Math.min(layout.blocks.length, target));
++    press.header.dataset.stackDropTarget = String(press.target);
++    if (!updateBlocks) {
++      return;
++    }
+     const shift = layout.dragged.outerSize;
+     const visualSign = rtl ? -1 : 1;
+     for (let index = 0; index < layout.blocks.length; index++) {
+@@ -3819,7 +4120,6 @@ export class PersonalGroupsUI {
+         block.element.style.transform = transform;
+       }
+     }
+-    press.header.dataset.stackDropTarget = String(press.target);
+   }
+ 
+   #stackDragReferenceNode(press) {
+@@ -3869,31 +4169,57 @@ export class PersonalGroupsUI {
+     return rects;
+   }
+ 
+-  #animateStackDrop(beforeRects) {
+-    if (!beforeRects?.size || this.#prefersReducedMotion()) {
++  #animateStackDrop(beforeRects, { revealed = [] } = {}) {
++    if (this.#prefersReducedMotion()) {
+       return;
+     }
+-    for (const [element, before] of beforeRects) {
+-      if (!element?.isConnected) {
+-        continue;
++    if (beforeRects?.size) {
++      for (const [element, before] of beforeRects) {
++        if (!element?.isConnected) {
++          continue;
++        }
++        const after = element.getBoundingClientRect();
++        if (after.width <= 0.5 || after.height <= 0.5) {
++          continue;
++        }
++        const dx = before.left - after.left;
++        const dy = before.top - after.top;
++        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
++          continue;
++        }
++        try {
++          element.animate(
++            [
++              { transform: `translate(${dx}px, ${dy}px)` },
++              { transform: "none" },
++            ],
++            {
++              duration: STACK_DRAG_TRANSITION_MS,
++              easing: "cubic-bezier(0.2, 0, 0, 1)",
++            }
++          );
++        } catch (error) {
++          // Ignore animations when the platform does not support WAAPI.
++        }
+       }
+-      const after = element.getBoundingClientRect();
+-      if (after.width <= 0.5 || after.height <= 0.5) {
++    }
++    for (const element of revealed || []) {
++      if (
++        !element?.isConnected ||
++        element.hasAttribute(ATTR_STACK_HIDDEN) ||
++        element.hidden
++      ) {
+         continue;
+       }
+-      const dx = before.left - after.left;
+-      const dy = before.top - after.top;
+-      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
++      const rect = element.getBoundingClientRect();
++      if (rect.width <= 0.5 || rect.height <= 0.5) {
+         continue;
+       }
+       try {
+         element.animate(
+-          [
+-            { transform: `translate(${dx}px, ${dy}px)` },
+-            { transform: "none" },
+-          ],
++          [{ opacity: "0" }, { opacity: "1" }],
+           {
+-            duration: STACK_COLLAPSE_DURATION_MS,
++            duration: 200,
+             easing: "cubic-bezier(0.2, 0, 0, 1)",
+           }
+         );
+@@ -3908,8 +4234,16 @@ export class PersonalGroupsUI {
+     if (!press || event.pointerId !== press.pointerId) {
+       return;
+     }
+-    this._stackPress = null;
++    this.#cancelStackDragFrame(press);
+     const wasDragging = press.dragging;
++    if (wasDragging) {
++      this.#updateStackDragPosition(
++        press,
++        press.pendingX ?? event.clientX,
++        press.pendingY ?? event.clientY
++      );
++    }
++    this._stackPress = null;
+     if (!wasDragging) {
+       this.#clearStackDragVisuals(press);
+       return;
+@@ -3919,7 +4253,12 @@ export class PersonalGroupsUI {
+       layout && press.target !== layout.fromIndex && press.group?.isConnected
+     );
+     const referenceNode = willMove ? this.#stackDragReferenceNode(press) : null;
+-    const beforeRects = willMove ? this.#captureStackDragRects(press) : null;
++    const beforeRects = this.#captureStackDragRects(press);
++    const hiddenBefore = new Set(
++      [...(press.group?.children || [])].filter(child =>
++        child.hasAttribute?.(ATTR_STACK_HIDDEN)
++      )
++    );
+     this.#clearStackDragVisuals(press);
+     for (const key of press.collapsedKeys) {
+       this._dragCollapsedStacks.delete(key);
+@@ -3948,8 +4287,12 @@ export class PersonalGroupsUI {
+       );
+       this.#renderStackHeaders();
+       this.scheduleUpdate();
+-      this.#animateStackDrop(beforeRects);
+     }
++    const revealed = [...hiddenBefore].filter(
++      element =>
++        element?.isConnected && !element.hasAttribute(ATTR_STACK_HIDDEN)
++    );
++    this.#animateStackDrop(beforeRects, { revealed });
+   }
+ 
+   #onStackPointerCancel(event) {
+@@ -3965,8 +4308,17 @@ export class PersonalGroupsUI {
+     if (!press) {
+       return;
+     }
++    this.#cancelStackDragFrame(press);
+     this._stackPress = null;
+     const wasDragging = press.dragging;
++    const beforeRects = wasDragging ? this.#captureStackDragRects(press) : null;
++    const hiddenBefore = new Set(
++      wasDragging
++        ? [...(press.group?.children || [])].filter(child =>
++            child.hasAttribute?.(ATTR_STACK_HIDDEN)
++          )
++        : []
++    );
+     this.#clearStackDragVisuals(press);
+     for (const key of press.collapsedKeys || []) {
+       this._dragCollapsedStacks.delete(key);
+@@ -3974,10 +4326,17 @@ export class PersonalGroupsUI {
+     if (wasDragging) {
+       this.#renderStackHeaders();
+       this.scheduleUpdate();
++      const revealed = [...hiddenBefore].filter(
++        element =>
++          element?.isConnected && !element.hasAttribute(ATTR_STACK_HIDDEN)
++      );
++      this.#animateStackDrop(beforeRects, { revealed });
+     }
+   }
+ 
+   #clearStackDragVisuals(press) {
++    this.#cancelStackDragFrame(press);
++    press.transitionsEnabled = false;
+     press.header?.classList.remove("personal-stack-header-dragging");
+     if (press.header) {
+       press.header.style.transform = "";
+@@ -4053,9 +4412,6 @@ export class PersonalGroupsUI {
+       headerStyle.getPropertyValue("--personal-stack-color") ||
+         "var(--tab-group-blue, #5e6a77)"
+     );
+-    if (headerAfter.backgroundColor) {
+-      overlay.style.backgroundColor = headerAfter.backgroundColor;
+-    }
+     if (vertical) {
+       const marginBlock =
+         parseFloat(headerStyle.getPropertyValue("--tab-margin-block-vertical")) ||
+@@ -4078,17 +4434,12 @@ export class PersonalGroupsUI {
+         1;
+       const radius =
+         parseFloat(headerStyle.getPropertyValue("--tab-border-radius")) || 8;
+-      const lastStack =
+-        lastMember.querySelector(".tab-stack")?.getBoundingClientRect() ||
+-        lastRect;
+       const left = firstRect.left;
+-      const right = lastStack.right - Math.max(0, radius) / 2;
++      const right = lastRect.right - Math.max(0, radius) / 2;
+       const top = firstRect.bottom - distance - thickness;
+       overlay.style.left = `${left}px`;
+       overlay.style.top = `${top}px`;
+       overlay.style.width = `${Math.max(0, right - left)}px`;
+-      overlay.style.height = `${thickness}px`;
+-      overlay.style.borderEndEndRadius = `${thickness / 2}px`;
+     }
+     this.#mountLayer(overlay);
+     const elements = [header, ...members];
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 8a800642bd7c..4326469b4e04 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1729,7 +1729,9 @@ tab-group[personal-stack-dragging]
+   > .personal-stack-header.personal-stack-header-dragging {
+   z-index: 10 !important;
+   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+-  transition: none !important;
++  transition:
++    box-shadow 140ms ease,
++    opacity 120ms ease !important;
+ }
+ 
+ #tabbrowser-tabs[movingtab] .personal-stack-header,
+@@ -1741,6 +1743,8 @@ tab-group[personal-stack-dragging]
+ .personal-stack-underline-overlay {
+   position: fixed;
+   z-index: 2147483600;
++  height: var(--personal-stack-underline-height);
++  border-end-end-radius: calc(var(--personal-stack-underline-height) / 2);
+   pointer-events: none;
+   background-color: color-mix(
+     in srgb,
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index 810e1ac837ab..7a83778bf8b8 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -532,9 +532,22 @@ export class PersonalTabSuspensionManager {
+     if (!tab?.isConnected || tab.closing) {
+       return false;
+     }
++    if (
++      tab.hasAttribute("pending") ||
++      tab.hasAttribute(ATTR_TAB_SUSPENDED) ||
++      tab.hasAttribute("discarded")
++    ) {
++      return true;
++    }
+     if (tab.splitview?.hasActiveTab) {
+       return true;
+     }
++    if (
++      tab.hasAttribute("busy") ||
++      tab.linkedBrowser?.webProgress?.isLoadingDocument
++    ) {
++      return true;
++    }
+     if (this.protectForms && this._dirtyFormTabs.has(tab)) {
+       return true;
+     }
+@@ -1508,10 +1521,14 @@ export class PersonalTabSuspensionManager {
+     if (!tab || !tab.isConnected || tab.closing) {
+       return false;
+     }
+-    if (this.protectForms && this._dirtyFormTabs.has(tab)) {
++    if (!manual && this.protectForms && this._dirtyFormTabs.has(tab)) {
+       return false;
+     }
+-    if (this.protectDownloads && this._downloadGuard.isTabProtected(tab)) {
++    if (
++      !manual &&
++      this.protectDownloads &&
++      this._downloadGuard.isTabProtected(tab)
++    ) {
+       return false;
+     }
+     if (
+@@ -1549,6 +1566,7 @@ export class PersonalTabSuspensionManager {
+       return false;
+     }
+     if (
++      !manual &&
+       !this.allowAudio &&
+       (tab.soundPlaying || tab.hasAttribute("soundplaying"))
+     ) {
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index b1b97413c419..f4a286dbf461 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -188,7 +188,7 @@ personal-nimbusfox-tab-suspend-allow-pinned =
+     .description = Allow the timer and memory-pressure unloading to suspend pinned tabs (regular and in groups). Manual suspension from the tab or page context menu is always available.
+ personal-nimbusfox-tab-suspend-allow-audio =
+     .label = Suspend tabs playing audio
+-    .description = Allow suspending tabs that are playing audio manually or by timer. Playback stops until the tab is restored. Firefox never unloads audio tabs on memory pressure.
++    .description = Allow the timer to suspend tabs that are playing audio. Manual suspension from the tab or page context menu is always available. Playback stops until the tab is restored. Firefox never unloads audio tabs on memory pressure.
+ personal-nimbusfox-tab-suspend-keep-on-select =
+     .label = Do not activate a tab when switching to it
+     .description = When a suspended tab is selected, keep it unloaded and show a placeholder instead. Click the page to restore it. In Split View the placeholder is shown in that tab's own pane.
+@@ -201,10 +201,10 @@ personal-nimbusfox-tab-suspend-keep-youtube-time =
+     .description = Remember the video position on YouTube and return to it after restoring the tab (manual, timer, and memory-pressure unloading).
+ personal-nimbusfox-tab-suspend-protect-forms =
+     .label = Do not suspend tabs with unsaved forms
+-    .description = Skip tabs that contain changed but unsubmitted input fields, including memory-pressure unloading.
++    .description = Skip tabs that contain changed but unsubmitted input fields during automatic timer and memory-pressure unloading. Manual suspension is still available.
+ personal-nimbusfox-tab-suspend-protect-downloads =
+     .label = Do not suspend tabs with unfinished downloads
+-    .description = Skip tabs that started a download that is still in progress or paused, including memory-pressure unloading.
++    .description = Skip tabs that started a download that is still in progress or paused during automatic timer and memory-pressure unloading. Manual suspension is still available.
+ personal-nimbusfox-tab-suspend-excluded-domains =
+     .label = Excluded sites
+     .description = Tabs on these sites are not suspended automatically by the timer or memory-pressure unloading. Manual suspension still works.

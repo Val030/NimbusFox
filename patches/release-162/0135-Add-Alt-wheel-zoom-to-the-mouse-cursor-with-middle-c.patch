@@ -1,0 +1,632 @@
+From fc4275ecf6099b77d35f3d087d2b648199fc2e4e Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 19:26:18 +0300
+Subject: [PATCH 135/158] Add Alt+wheel zoom to the mouse cursor with
+ middle-click reset
+
+---
+ browser/app/profile/firefox.js                |   6 +-
+ browser/base/content/browser-main.js          |   1 +
+ .../components/DesktopActorRegistry.sys.mjs   |  22 ++
+ .../personal/actors/PersonalZoomChild.sys.mjs | 229 ++++++++++++++++
+ .../actors/PersonalZoomParent.sys.mjs         |  25 ++
+ .../personal/content/personal-mouse-zoom.mjs  | 246 ++++++++++++++++++
+ browser/components/personal/jar.mn            |   1 +
+ browser/components/personal/moz.build         |   2 +
+ 8 files changed, 530 insertions(+), 2 deletions(-)
+ create mode 100644 browser/components/personal/actors/PersonalZoomChild.sys.mjs
+ create mode 100644 browser/components/personal/actors/PersonalZoomParent.sys.mjs
+ create mode 100644 browser/components/personal/content/personal-mouse-zoom.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 92bf885667bc..197ef0fba588 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1563,7 +1563,8 @@ pref("browser.history_swipe_animation.disabled", false);
+   // horizontal scroll event. Thus, we can't assign anything other than normal
+   // scrolling to shift+wheel.
+   pref("mousewheel.with_shift.action", 1);
+-  pref("mousewheel.with_alt.action", 2);
++  // NimbusFox: Alt+wheel is zoom to cursor (personal-mouse-zoom.mjs), not history.
++  pref("mousewheel.with_alt.action", 0);
+   pref("mousewheel.with_control.action", 1);
+ #else
+   // On the other platforms (non-macOS), user may use legacy mouse which
+@@ -1573,7 +1574,8 @@ pref("browser.history_swipe_animation.disabled", false);
+   // who want to keep using this feature, let's enable it with alt+wheel.  This
+   // is better for consistency with macOS users.
+   pref("mousewheel.with_shift.action", 4);
+-  pref("mousewheel.with_alt.action", 2);
++  // NimbusFox: Alt+wheel is zoom to cursor (personal-mouse-zoom.mjs), not history.
++  pref("mousewheel.with_alt.action", 0);
+ #endif
+ 
+ pref("mousewheel.with_meta.action", 1);
+diff --git a/browser/base/content/browser-main.js b/browser/base/content/browser-main.js
+index e637940a4072..cc163a172c9b 100644
+--- a/browser/base/content/browser-main.js
++++ b/browser/base/content/browser-main.js
+@@ -31,6 +31,7 @@
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-mouse-gestures.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-context-menus.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-qr.mjs", { global: "current" });
++  ChromeUtils.importESModule("chrome://browser/content/personal/personal-mouse-zoom.mjs", { global: "current" });
+   Services.scriptloader.loadSubScript("chrome://browser/content/places/places-menupopup.js", this);
+   Services.scriptloader.loadSubScript("chrome://browser/content/search/autocomplete-popup.js", this);
+   Services.scriptloader.loadSubScript("chrome://browser/content/search/searchbar.js", this);
+diff --git a/browser/components/DesktopActorRegistry.sys.mjs b/browser/components/DesktopActorRegistry.sys.mjs
+index 25d76389bad9..4b192e595e1e 100644
+--- a/browser/components/DesktopActorRegistry.sys.mjs
++++ b/browser/components/DesktopActorRegistry.sys.mjs
+@@ -532,6 +532,28 @@ let JSWINDOWACTORS = {
+     safeForUntrustedWebProcess: true,
+   },
+ 
++  PersonalZoom: {
++    parent: {
++      esModuleURI:
++        "moz-src:///browser/components/personal/actors/PersonalZoomParent.sys.mjs",
++    },
++    child: {
++      esModuleURI:
++        "moz-src:///browser/components/personal/actors/PersonalZoomChild.sys.mjs",
++      events: {
++        wheel: { capture: true, mozSystemGroup: true, passive: false },
++        mousedown: { capture: true, mozSystemGroup: true, passive: false },
++        mouseup: { capture: true, mozSystemGroup: true, passive: false },
++        click: { capture: true, mozSystemGroup: true, passive: false },
++        auxclick: { capture: true, mozSystemGroup: true, passive: false },
++        keydown: { capture: true, mozSystemGroup: true },
++        keyup: { capture: true, mozSystemGroup: true },
++      },
++    },
++    allFrames: true,
++    safeForUntrustedWebProcess: true,
++  },
++
+   PersonalQr: {
+     parent: {
+       esModuleURI:
+diff --git a/browser/components/personal/actors/PersonalZoomChild.sys.mjs b/browser/components/personal/actors/PersonalZoomChild.sys.mjs
+new file mode 100644
+index 000000000000..ae980a042a93
+--- /dev/null
++++ b/browser/components/personal/actors/PersonalZoomChild.sys.mjs
+@@ -0,0 +1,229 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Alt+wheel zoom-to-cursor: intercepts the wheel before the page/default
++// handler, remembers the document point under the pointer and keeps it under
++// the pointer while the page zoom (and therefore devicePixelRatio) changes.
++// Alt/Ctrl + middle click resets the zoom to 100%.
++
++const ANCHOR_TIMEOUT_MS = 650;
++const ANCHOR_IDLE_MS = 280;
++const MIDDLE_SUPPRESS_MS = 700;
++const ALT_MENU_SUPPRESS_MS = 15000;
++
++export class PersonalZoomChild extends JSWindowActorChild {
++  #anchor = null;
++  #anchorTimer = 0;
++  #resizeAttached = false;
++  #suppressMiddleUntil = 0;
++  #suppressAltMenuUntil = 0;
++  #onResize = () => this.#adjustForZoom();
++
++  handleEvent(event) {
++    if (!event.isTrusted) {
++      return;
++    }
++    switch (event.type) {
++      case "wheel":
++        this.#onWheel(event);
++        break;
++      case "mousedown":
++      case "mouseup":
++      case "click":
++      case "auxclick":
++        this.#onMouse(event);
++        break;
++      case "keydown":
++      case "keyup":
++        this.#onKey(event);
++        break;
++    }
++  }
++
++  didDestroy() {
++    this.#clearAnchor();
++    this.#anchor = null;
++    this.#suppressMiddleUntil = 0;
++    this.#suppressAltMenuUntil = 0;
++  }
++
++  #isTopLevel() {
++    const bc = this.browsingContext;
++    return Boolean(bc && bc.top === bc);
++  }
++
++  #isSupportedPage() {
++    try {
++      const href = this.contentWindow?.location?.href || "";
++      if (
++        href.startsWith("resource://pdf.js") ||
++        href.startsWith("about:reader")
++      ) {
++        return false;
++      }
++      if (this.document?.contentType === "application/pdf") {
++        return false;
++      }
++    } catch {}
++    return true;
++  }
++
++  #onWheel(event) {
++    if (!event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) {
++      return;
++    }
++    if (!this.#isTopLevel() || !this.#isSupportedPage()) {
++      return;
++    }
++    event.preventDefault();
++    event.stopPropagation();
++    const win = this.contentWindow;
++    if (!win) {
++      return;
++    }
++    const dpr = win.devicePixelRatio || 1;
++    // Keep the Alt key release from activating the menu bar after zooming.
++    this.#suppressAltMenuUntil = Date.now() + ALT_MENU_SUPPRESS_MS;
++    this.#setAnchor({
++      docX: (win.scrollX || 0) + event.clientX,
++      docY: (win.scrollY || 0) + event.clientY,
++      deviceX: event.clientX * dpr,
++      deviceY: event.clientY * dpr,
++      dpr,
++    });
++    try {
++      this.sendAsyncMessage("PersonalZoom:Wheel", {
++        deltaY: event.deltaY,
++        deltaMode: event.deltaMode,
++      });
++    } catch {}
++  }
++
++  #setAnchor(anchor) {
++    this.#anchor = anchor;
++    const win = this.contentWindow;
++    if (!win) {
++      return;
++    }
++    if (!this.#resizeAttached) {
++      try {
++        win.addEventListener("resize", this.#onResize, { passive: true });
++        this.#resizeAttached = true;
++      } catch {}
++    }
++    this.#armAnchorTimeout(ANCHOR_TIMEOUT_MS);
++  }
++
++  #armAnchorTimeout(ms) {
++    const win = this.contentWindow;
++    if (!win) {
++      return;
++    }
++    if (this.#anchorTimer) {
++      try {
++        win.clearTimeout(this.#anchorTimer);
++      } catch {}
++    }
++    this.#anchorTimer = win.setTimeout(() => {
++      this.#anchorTimer = 0;
++      this.#clearAnchor();
++    }, ms);
++  }
++
++  #adjustForZoom() {
++    const anchor = this.#anchor;
++    const win = this.contentWindow;
++    if (!anchor || !win) {
++      return;
++    }
++    const dpr = win.devicePixelRatio || 1;
++    if (dpr > 0 && Math.abs(dpr - anchor.dpr) > 0.0005) {
++      const left = anchor.docX - anchor.deviceX / dpr;
++      const top = anchor.docY - anchor.deviceY / dpr;
++      try {
++        win.scrollTo({ left, top, behavior: "instant" });
++      } catch {
++        try {
++          win.scrollTo(left, top);
++        } catch {}
++      }
++      anchor.dpr = dpr;
++    }
++    this.#armAnchorTimeout(ANCHOR_IDLE_MS);
++  }
++
++  #clearAnchor() {
++    if (this.#anchorTimer) {
++      try {
++        this.contentWindow?.clearTimeout(this.#anchorTimer);
++      } catch {}
++      this.#anchorTimer = 0;
++    }
++    if (this.#resizeAttached) {
++      try {
++        this.contentWindow?.removeEventListener("resize", this.#onResize);
++      } catch {}
++      this.#resizeAttached = false;
++    }
++    this.#anchor = null;
++  }
++
++  #onMouse(event) {
++    if (event.button !== 1) {
++      return;
++    }
++    if (!event.altKey && !event.ctrlKey) {
++      return;
++    }
++    if (event.metaKey || event.shiftKey) {
++      return;
++    }
++    if (event.type === "mousedown") {
++      if (!this.#isSupportedPage()) {
++        return;
++      }
++      event.preventDefault();
++      event.stopPropagation();
++      this.#suppressMiddleUntil = Date.now() + MIDDLE_SUPPRESS_MS;
++      if (event.altKey) {
++        this.#suppressAltMenuUntil = Date.now() + ALT_MENU_SUPPRESS_MS;
++      }
++      const win = this.contentWindow;
++      if (win && this.#isTopLevel()) {
++        const dpr = win.devicePixelRatio || 1;
++        this.#setAnchor({
++          docX: (win.scrollX || 0) + event.clientX,
++          docY: (win.scrollY || 0) + event.clientY,
++          deviceX: event.clientX * dpr,
++          deviceY: event.clientY * dpr,
++          dpr,
++        });
++      }
++      try {
++        this.sendAsyncMessage("PersonalZoom:Reset", {});
++      } catch {}
++      return;
++    }
++    if (Date.now() <= this.#suppressMiddleUntil) {
++      event.preventDefault();
++      event.stopPropagation();
++    }
++  }
++
++  #onKey(event) {
++    const isAlt = event.key === "Alt" || event.keyCode === 18;
++    if (!isAlt) {
++      return;
++    }
++    if (this.#suppressAltMenuUntil <= Date.now()) {
++      return;
++    }
++    // Let the parent receive the reply and reset the menubar state, but make
++    // the event defaultPrevented so Alt release does not toggle the menubar.
++    event.preventDefault();
++    if (event.type === "keyup") {
++      this.#suppressAltMenuUntil = 0;
++    }
++  }
++}
+diff --git a/browser/components/personal/actors/PersonalZoomParent.sys.mjs b/browser/components/personal/actors/PersonalZoomParent.sys.mjs
+new file mode 100644
+index 000000000000..56f1297a1df1
+--- /dev/null
++++ b/browser/components/personal/actors/PersonalZoomParent.sys.mjs
+@@ -0,0 +1,25 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export class PersonalZoomParent extends JSWindowActorParent {
++  receiveMessage(message) {
++    const browser = this.browsingContext.top.embedderElement;
++    const win =
++      browser?.ownerDocument?.defaultView || browser?.documentGlobal || null;
++    const manager = win?.PersonalMouseZoom;
++    if (!manager) {
++      return null;
++    }
++    switch (message.name) {
++      case "PersonalZoom:Wheel":
++        manager.handleWheel(this, message.data || {});
++        return null;
++      case "PersonalZoom:Reset":
++        manager.handleReset(this, message.data || {});
++        return null;
++      default:
++        return null;
++    }
++  }
++}
+diff --git a/browser/components/personal/content/personal-mouse-zoom.mjs b/browser/components/personal/content/personal-mouse-zoom.mjs
+new file mode 100644
+index 000000000000..f6f2733b83b8
+--- /dev/null
++++ b/browser/components/personal/content/personal-mouse-zoom.mjs
+@@ -0,0 +1,246 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Alt+wheel zoom to cursor (page-level native zoom through FullZoom/ZoomManager).
++// The content actor keeps the document point under the pointer in place by
++// adjusting scroll when the zoom changes. Ctrl+wheel stays the native browser
++// zoom; Alt+wheel history navigation is disabled in firefox.js.
++//
++// Alt/Ctrl + middle click resets to 100% (animation target 1.0, then FullZoom.reset).
++
++const WHEEL_EXPONENT = 0.0018;
++const MIN_STEP_FACTOR = 0.6;
++const MAX_STEP_FACTOR = 1.6;
++const LINE_DELTA_PX = 16.7;
++const PAGE_DELTA_PX = 100;
++const SMOOTHING = 0.35;
++const EPSILON = 0.001;
++
++function clamp(value, min, max) {
++  return Math.min(max, Math.max(min, value));
++}
++
++export class PersonalMouseZoomManager {
++  constructor(win) {
++    this.win = win;
++    this._anim = null;
++    this._onTabSelect = () => this._finishAnimation(false);
++    this._onUnload = () => this.destroy();
++    this._tick = this._tick.bind(this);
++    this.win.gBrowser?.tabContainer?.addEventListener(
++      "TabSelect",
++      this._onTabSelect
++    );
++    this.win.addEventListener("unload", this._onUnload, { once: true });
++  }
++
++  destroy() {
++    this.win.removeEventListener("unload", this._onUnload);
++    this.win.gBrowser?.tabContainer?.removeEventListener(
++      "TabSelect",
++      this._onTabSelect
++    );
++    this._finishAnimation(false);
++  }
++
++  _browserFor(actor) {
++    try {
++      return actor?.browsingContext?.top?.embedderElement || null;
++    } catch {
++      return null;
++    }
++  }
++
++  _isActiveBrowser(browser) {
++    return Boolean(
++      browser &&
++        browser === this.win.gBrowser?.selectedBrowser &&
++        !browser.browsingContext?.isDiscarded
++    );
++  }
++
++  _isUnsupportedUrl(browser) {
++    try {
++      const href = browser.currentURI?.spec || "";
++      return (
++        href.startsWith("resource://pdf.js") ||
++        href.startsWith("about:reader")
++      );
++    } catch {
++      return false;
++    }
++  }
++
++  _ensureAnim(browser) {
++    if (this._anim) {
++      if (this._anim.browser === browser) {
++        return this._anim;
++      }
++      this._finishAnimation(false);
++    }
++    const zm = this.win.ZoomManager;
++    const current = zm ? zm.getZoomForBrowser(browser) : 1;
++    this._anim = {
++      browser,
++      current,
++      target: current,
++      raf: 0,
++      lastTs: 0,
++      resetOnFinish: false,
++    };
++    return this._anim;
++  }
++
++  handleWheel(actor, data) {
++    const browser = this._browserFor(actor);
++    if (!this._isActiveBrowser(browser) || this._isUnsupportedUrl(browser)) {
++      return;
++    }
++    const zm = this.win.ZoomManager;
++    if (!zm) {
++      return;
++    }
++    const deltaY = Number(data.deltaY) || 0;
++    if (!deltaY) {
++      return;
++    }
++    let pixels = deltaY;
++    const mode = Number(data.deltaMode) || 0;
++    if (mode === 1) {
++      pixels *= LINE_DELTA_PX;
++    } else if (mode === 2) {
++      pixels *= PAGE_DELTA_PX;
++    }
++    const factor = clamp(
++      Math.exp(-pixels * WHEEL_EXPONENT),
++      MIN_STEP_FACTOR,
++      MAX_STEP_FACTOR
++    );
++    const anim = this._ensureAnim(browser);
++    anim.resetOnFinish = false;
++    const target = clamp(
++      Math.round(anim.target * factor * 100) / 100,
++      zm.MIN,
++      zm.MAX
++    );
++    anim.target = target;
++    if (!anim.raf) {
++      if (Math.abs(anim.target - anim.current) < 0.0005) {
++        this._anim = null;
++        return;
++      }
++      anim.raf = this.win.requestAnimationFrame(this._tick);
++    }
++  }
++
++  handleReset(actor) {
++    const browser = this._browserFor(actor);
++    if (!this._isActiveBrowser(browser) || this._isUnsupportedUrl(browser)) {
++      return;
++    }
++    const zm = this.win.ZoomManager;
++    if (!zm) {
++      return;
++    }
++    const anim = this._ensureAnim(browser);
++    anim.resetOnFinish = true;
++    anim.target = 1;
++    if (!anim.raf) {
++      if (Math.abs(anim.current - 1) < 0.0005) {
++        this._applyReset(browser);
++        this._anim = null;
++        return;
++      }
++      anim.raf = this.win.requestAnimationFrame(this._tick);
++    }
++  }
++
++  _tick(ts) {
++    const anim = this._anim;
++    if (!anim) {
++      return;
++    }
++    const win = this.win;
++    const zm = win.ZoomManager;
++    if (!zm || !this._isActiveBrowser(anim.browser)) {
++      this._finishAnimation(false);
++      return;
++    }
++    const now = typeof ts === "number" ? ts : win.performance.now();
++    const dt = anim.lastTs ? clamp(now - anim.lastTs, 1, 50) : 16;
++    anim.lastTs = now;
++    const diff = anim.target - anim.current;
++    if (Math.abs(diff) <= EPSILON) {
++      anim.current = anim.target;
++      this._applyZoom(anim.browser, anim.current);
++      this._finishAnimation(true);
++      return;
++    }
++    const k = 1 - Math.pow(1 - SMOOTHING, dt / 16);
++    anim.current += diff * k;
++    this._applyZoom(anim.browser, anim.current);
++    anim.raf = win.requestAnimationFrame(this._tick);
++  }
++
++  _applyZoom(browser, value) {
++    try {
++      const zm = this.win.ZoomManager;
++      const clamped = clamp(value, zm.MIN, zm.MAX);
++      if (zm.useFullZoomForBrowser(browser)) {
++        // Direct assignment skips browser.fullZoom's 2-decimal comparison,
++        // which would otherwise swallow small animation steps.
++        browser.textZoom = 1;
++        browser.browsingContext.fullZoom = clamped;
++      } else {
++        zm.setZoomForBrowser(browser, clamped);
++      }
++    } catch {}
++  }
++
++  _applyReset(browser) {
++    try {
++      this.win.FullZoom?.reset(browser);
++    } catch {}
++  }
++
++  _finishAnimation(applyTarget) {
++    const anim = this._anim;
++    if (!anim) {
++      return;
++    }
++    this._anim = null;
++    if (anim.raf) {
++      try {
++        this.win.cancelAnimationFrame(anim.raf);
++      } catch {}
++      anim.raf = 0;
++    }
++    const browser = anim.browser;
++    try {
++      if (applyTarget && anim.resetOnFinish) {
++        this._applyReset(browser);
++        return;
++      }
++      const value =
++        Math.round((applyTarget ? anim.target : anim.current) * 100) / 100;
++      this._applyZoom(browser, value);
++      if (this.win.FullZoom?.setZoom) {
++        this.win.FullZoom.setZoom(value, browser);
++      }
++    } catch {}
++  }
++}
++
++function initPersonalMouseZoom() {
++  if (window.PersonalMouseZoom || window.closed || !window.gBrowser) {
++    return;
++  }
++  window.PersonalMouseZoom = new PersonalMouseZoomManager(window);
++}
++
++if (document.readyState === "complete") {
++  initPersonalMouseZoom();
++} else {
++  window.addEventListener("load", initPersonalMouseZoom, { once: true });
++}
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 51e9a3296aed..74a557c9d626 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -26,6 +26,7 @@ browser.jar:
+   content/browser/personal/personal-context-menus-data.mjs (content/personal-context-menus-data.mjs)
+   content/browser/personal/personal-context-menus.mjs      (content/personal-context-menus.mjs)
+   content/browser/personal/personal-context-menus.css      (content/personal-context-menus.css)
++  content/browser/personal/personal-mouse-zoom.mjs        (content/personal-mouse-zoom.mjs)
+   content/browser/personal/personal-qr.mjs                (content/personal-qr.mjs)
+   content/browser/personal/personal-qr-worker.js          (content/personal-qr-worker.js)
+   content/browser/personal/vendor/jsqr/jsQR.js            (content/vendor/jsqr/jsQR.js)
+diff --git a/browser/components/personal/moz.build b/browser/components/personal/moz.build
+index ae3e1a38074a..6ffddbe1f330 100644
+--- a/browser/components/personal/moz.build
++++ b/browser/components/personal/moz.build
+@@ -16,6 +16,8 @@ MOZ_SRC_FILES += [
+     "actors/PersonalTabSuspensionParent.sys.mjs",
+     "actors/PersonalYandexAuthChild.sys.mjs",
+     "actors/PersonalYandexAuthParent.sys.mjs",
++    "actors/PersonalZoomChild.sys.mjs",
++    "actors/PersonalZoomParent.sys.mjs",
+     "PersonalLocalExtensions.sys.mjs",
+     "PersonalQrOverlay.sys.mjs",
+ ]

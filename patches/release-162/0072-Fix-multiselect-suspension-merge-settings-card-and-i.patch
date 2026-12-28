@@ -1,0 +1,271 @@
+From e88d8f216b6d5a8e525d449a20ecbb82c57b69b7 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 21 Dec 2026 15:48:21 +0300
+Subject: [PATCH 072/158] Fix multiselect suspension, merge settings card and
+ integrate native tab unload
+
+---
+ .../content/personal-tab-suspension.mjs       | 81 ++++++++++++++++++-
+ .../preferences/config/nimbus-fox.mjs         | 18 +++--
+ browser/components/preferences/preferences.js |  1 -
+ .../components/tabbrowser/TabUnloader.sys.mjs |  5 ++
+ browser/locales/en-US/browser/personal.ftl    |  4 +-
+ .../themes/shared/preferences/preferences.css | 12 +++
+ 6 files changed, 110 insertions(+), 11 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index e174e72a474b..93db2aa4ac1d 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -78,6 +78,7 @@ export class PersonalTabSuspensionManager {
+     this._onTabAttrModified = null;
+     this._onTabClose = null;
+     this._onSSTabRestored = null;
++    this._onTabBrowserDiscarded = null;
+     this._onPopupShowing = null;
+     this._onMenuCommand = null;
+     this._onPagePopupShowing = null;
+@@ -266,10 +267,16 @@ export class PersonalTabSuspensionManager {
+       this.#updatePlaceholder();
+     };
+     this._onSSTabRestored = event => this.#handleSSTabRestored(event.target);
++    this._onTabBrowserDiscarded = event =>
++      this.#handleTabBrowserDiscarded(event.target);
+     tabContainer.addEventListener("TabSelect", this._onTabSelect);
+     tabContainer.addEventListener("TabAttrModified", this._onTabAttrModified);
+     tabContainer.addEventListener("TabClose", this._onTabClose);
+     tabContainer.addEventListener("SSTabRestored", this._onSSTabRestored);
++    tabContainer.addEventListener(
++      "TabBrowserDiscarded",
++      this._onTabBrowserDiscarded
++    );
+ 
+     const popup = this.document.getElementById(TAB_MENU_ID);
+     if (popup) {
+@@ -362,6 +369,29 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
++  /**
++   * Extra protections applied to Firefox's native memory-pressure tab
++   * unloader so it respects the personal suspension settings too.
++   *
++   * @param {MozTabbrowserTab} tab
++   * @returns {boolean}
++   */
++  shouldProtectFromNativeUnload(tab) {
++    if (!tab?.isConnected || tab.closing) {
++      return false;
++    }
++    if (this.protectForms && this._dirtyFormTabs.has(tab)) {
++      return true;
++    }
++    if (
++      !this.allowPinned &&
++      (tab.pinned || tab.hasAttribute("personal-pinned"))
++    ) {
++      return true;
++    }
++    return false;
++  }
++
+   destroy() {
+     if (this._timer) {
+       this.win.clearInterval(this._timer);
+@@ -372,6 +402,10 @@ export class PersonalTabSuspensionManager {
+       tabContainer.removeEventListener("TabSelect", this._onTabSelect);
+       tabContainer.removeEventListener("TabAttrModified", this._onTabAttrModified);
+       tabContainer.removeEventListener("TabClose", this._onTabClose);
++      tabContainer.removeEventListener(
++        "TabBrowserDiscarded",
++        this._onTabBrowserDiscarded
++      );
+       tabContainer.removeEventListener("SSTabRestored", this._onSSTabRestored);
+     }
+     if (this._tabsProgressListener && this.gBrowser) {
+@@ -520,6 +554,11 @@ export class PersonalTabSuspensionManager {
+     this.#updatePlaceholder();
+     if (this._placeholder && !this._placeholder.hidden) {
+       this.#syncPlaceholderUrlBar(tab);
++      try {
++        this.win.BookmarkingUI?.updateStarState?.();
++      } catch (error) {
++        // Star state is best-effort.
++      }
+     }
+   }
+ 
+@@ -566,6 +605,33 @@ export class PersonalTabSuspensionManager {
+     this.#updatePlaceholder();
+   }
+ 
++  #handleTabBrowserDiscarded(tab) {
++    if (
++      !tab ||
++      tab.personalSuspendInProgress ||
++      tab.hasAttribute(ATTR_TAB_SUSPENDED)
++    ) {
++      return;
++    }
++    const url = this.#getTabURL(tab);
++    if (!url || !/^(https?|file|ftp):/i.test(url)) {
++      return;
++    }
++    const title = tab.label || url;
++    setSuspendedTabData(tab, url, title);
++    tab.toggleAttribute("discarded", true);
++    if (!this._tabState.has(tab)) {
++      this._tabState.set(tab, {
++        url,
++        title,
++        scrollY: 0,
++        videoTime: null,
++        restoreScheduled: false,
++      });
++    }
++    this.#updatePlaceholder();
++  }
++
+   #updatePlaceholder() {
+     const placeholder = this._placeholder;
+     if (!placeholder) {
+@@ -933,6 +999,7 @@ export class PersonalTabSuspensionManager {
+     }
+ 
+     tab.personalSuspendNoRestoreScroll = !this.restoreScroll;
++    tab.personalSuspendInProgress = true;
+     let discarded = false;
+     try {
+       discarded = this.gBrowser.discardBrowser(tab, {
+@@ -943,6 +1010,7 @@ export class PersonalTabSuspensionManager {
+       discarded = false;
+     } finally {
+       delete tab.personalSuspendNoRestoreScroll;
++      delete tab.personalSuspendInProgress;
+     }
+     if (!discarded) {
+       return false;
+@@ -965,9 +1033,20 @@ export class PersonalTabSuspensionManager {
+ 
+   async suspendTabs(tabs, { manual = false } = {}) {
+     const list = [...new Set(tabs || [])];
++    const activeTab = this.gBrowser.selectedTab;
++    if (list.includes(activeTab)) {
++      list.splice(list.indexOf(activeTab), 1);
++      list.unshift(activeTab);
++    }
+     const suspended = [];
+     for (const tab of list) {
+-      if (await this.suspendTab(tab, { manual, exclude: list })) {
++      const isActiveTarget = tab === activeTab && tab.selected;
++      const exclude = isActiveTarget
++        ? this.keepSuspendedOnSelect
++          ? []
++          : list
++        : list;
++      if (await this.suspendTab(tab, { manual, exclude })) {
+         suspended.push(tab);
+       }
+     }
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index cd921bf19506..74530ad2f94b 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -195,6 +195,10 @@ Preferences.addSetting({
+   pref: PREF_TAB_SUSPEND_PROTECT_FORMS,
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendExtraHeading",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxAutoplay",
+   pref: "media.autoplay.default",
+@@ -506,12 +510,14 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-tab-suspend-keep-on-select",
+         control: "moz-checkbox",
+       },
+-    ],
+-  },
+-  nimbusFoxTabSuspendExtra: {
+-    l10nId: "personal-nimbusfox-tab-suspend-extra-group",
+-    headingLevel: 2,
+-    items: [
++      {
++        id: "nimbusFoxTabSuspendExtraHeading",
++        l10nId: "personal-nimbusfox-tab-suspend-extra-heading",
++        control: "h3",
++        controlAttrs: {
++          class: "personal-settings-subheading",
++        },
++      },
+       {
+         id: "nimbusFoxTabSuspendRestoreScroll",
+         l10nId: "personal-nimbusfox-tab-suspend-restore-scroll",
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index bc69b65b2512..091c17025b81 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -404,7 +404,6 @@ const CONFIG_PANES = Object.freeze({
+       "nimbusFoxTabs",
+       "nimbusFoxTabBehavior",
+       "nimbusFoxTabSuspend",
+-      "nimbusFoxTabSuspendExtra",
+       "nimbusFoxTopBar",
+       "nimbusFoxVideo",
+       "nimbusFoxGestures",
+diff --git a/browser/components/tabbrowser/TabUnloader.sys.mjs b/browser/components/tabbrowser/TabUnloader.sys.mjs
+index ac31a2605654..c35bca3c9b10 100644
+--- a/browser/components/tabbrowser/TabUnloader.sys.mjs
++++ b/browser/components/tabbrowser/TabUnloader.sys.mjs
+@@ -55,6 +55,11 @@ let DefaultTabUnloaderMethods = {
+       return weight;
+     }
+ 
++    const win = tab.documentGlobal;
++    if (win?.PersonalTabSuspension?.shouldProtectFromNativeUnload?.(tab)) {
++      return weight;
++    }
++
+     return !tab.linkedBrowser.isConnected ? -1 : 0;
+   },
+ 
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 5cca8373bb06..4b377484995d 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -184,9 +184,7 @@ personal-nimbusfox-tab-suspend-allow-audio =
+ personal-nimbusfox-tab-suspend-keep-on-select =
+     .label = Do not activate a tab when switching to it
+     .description = When a suspended tab is selected, keep it unloaded and show a placeholder instead. Click the page to restore it.
+-personal-nimbusfox-tab-suspend-extra-group =
+-    .label = Suspending tabs — advanced
+-    .description = What to save and restore when suspending tabs.
++personal-nimbusfox-tab-suspend-extra-heading = Advanced
+ personal-nimbusfox-tab-suspend-restore-scroll =
+     .label = Restore scroll position
+     .description = Return the page to the same scroll position after restoring the tab.
+diff --git a/browser/themes/shared/preferences/preferences.css b/browser/themes/shared/preferences/preferences.css
+index e3a9e1385714..8ecb7de13a13 100644
+--- a/browser/themes/shared/preferences/preferences.css
++++ b/browser/themes/shared/preferences/preferences.css
+@@ -126,6 +126,18 @@
+   width: min(100%, 760px);
+ }
+ 
++.personal-settings-subheading {
++  margin: var(--space-xlarge) 0 var(--space-small);
++  padding-block-start: var(--space-large);
++  border-block-start: 1px solid var(--border-color);
++  font-size: 1.15em;
++  font-weight: 600;
++}
++
++setting-control:has(> .personal-settings-subheading) {
++  display: block;
++}
++
+ #mainPrefPane {
+   width: 100%;
+ }

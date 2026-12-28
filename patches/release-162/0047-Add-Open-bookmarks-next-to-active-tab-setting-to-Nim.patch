@@ -1,0 +1,74 @@
+From 4e95409b7f152210fc9169388331270835af981a Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 00:05:45 +0300
+Subject: [PATCH 047/158] Add Open bookmarks next to active tab setting to
+ NimbusFox
+
+---
+ browser/components/places/PlacesUIUtils.sys.mjs      |  1 +
+ browser/components/preferences/config/nimbus-fox.mjs | 11 +++++++++++
+ browser/locales/en-US/browser/personal.ftl           |  3 +++
+ 3 files changed, 15 insertions(+)
+
+diff --git a/browser/components/places/PlacesUIUtils.sys.mjs b/browser/components/places/PlacesUIUtils.sys.mjs
+index 1a6d1c10521d..ac6e837a0245 100644
+--- a/browser/components/places/PlacesUIUtils.sys.mjs
++++ b/browser/components/places/PlacesUIUtils.sys.mjs
+@@ -1005,6 +1005,7 @@ export var PlacesUIUtils = {
+         private: aPrivate,
+         userContextId,
+         eventDetail,
++        relatedToCurrent: this.loadUILinkInTab,
+         resolveOnContentBrowserCreated,
+       });
+       if (aWindow.updateTelemetry) {
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 1893e3d4b5ab..0ff9218a01e6 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -22,6 +22,7 @@ Preferences.addAll([
+   { id: "browser.personal.tabs.style", type: "string" },
+   { id: TAB_MIN_WIDTH_PREF, type: "int" },
+   { id: "browser.tabs.insertAfterCurrent", type: "bool" },
++  { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+   { id: "browser.tabs.selectMRUOnClose", type: "bool" },
+   { id: "browser.personal.ui.fontSize", type: "int" },
+ ]);
+@@ -36,6 +37,11 @@ Preferences.addSetting({
+   pref: "browser.tabs.insertAfterCurrent",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabBookmarksNextToActive",
++  pref: "browser.tabs.loadUILinkInTab",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabSelectLastActiveOnClose",
+   pref: "browser.tabs.selectMRUOnClose",
+@@ -182,6 +188,11 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-tabs-insert-after-current",
+         control: "moz-toggle",
+       },
++      {
++        id: "nimbusFoxTabBookmarksNextToActive",
++        l10nId: "personal-nimbusfox-tabs-bookmarks-next-to-active",
++        control: "moz-toggle",
++      },
+       {
+         id: "nimbusFoxTabSelectLastActiveOnClose",
+         l10nId: "personal-nimbusfox-tabs-select-last-active",
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index cb73ca04fdbf..a45b5b780581 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -126,6 +126,9 @@ personal-nimbusfox-tab-behavior-group =
+ personal-nimbusfox-tabs-insert-after-current =
+     .label = Open new tabs next to the active tab
+     .description = Ctrl+T and the + button insert a tab right after the current one instead of at the end of the tab strip.
++personal-nimbusfox-tabs-bookmarks-next-to-active =
++    .label = Open bookmarks next to the active tab
++    .description = Clicking a bookmark opens it in a new tab right after the current one. Also applies to history items in the sidebar and Library.
+ personal-nimbusfox-tabs-select-last-active =
+     .label = Switch to the last active tab on close
+     .description = Return to the tab you were on before the closed one instead of the adjacent tab.

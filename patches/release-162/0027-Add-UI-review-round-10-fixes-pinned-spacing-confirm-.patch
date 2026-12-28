@@ -1,0 +1,491 @@
+From 7355a3af976896c818340ec45fd6bc6a7e8a3b77 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 17:01:06 +0300
+Subject: [PATCH 027/158] Add UI review round 10 fixes: pinned spacing, confirm
+ dialogs, disable drag-to-pin, scroll speed, hide langpack warning
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 114 ++++++++++++++++--
+ .../personal/content/personal-groups.css      |  47 +++++---
+ .../personal/content/personal-tab-groups.mjs  |  14 ++-
+ .../tabbrowser/content/drag-and-drop.mjs      |  45 ++++---
+ .../components/tabbrowser/content/tabs.mjs    |  15 ++-
+ browser/locales/en-US/browser/personal.ftl    |   6 +
+ .../extensions/content/aboutaddons-utils.mjs  |   3 +
+ 7 files changed, 195 insertions(+), 49 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index f6fbc576c677..1c471b9e0451 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -18,8 +18,8 @@ const MIN_RAIL_WIDTH = 180;
+ const RAIL_MAX_TAB_BAR_RATIO = 0.5;
+ const RAIL_KEYBOARD_STEP = 16;
+ const CHIPS_WHEEL_LINE_PX = 20;
+-const CHIPS_WHEEL_DURATION = 150;
+-const CHIPS_ARROW_DURATION = 280;
++const CHIPS_WHEEL_DURATION = 300;
++const CHIPS_ARROW_DURATION = 360;
+ const CHIPS_PAGE_SCROLL_RATIO = 0.75;
+ const DOUBLE_CLICK_MS = 350;
+ const RESIZER_DRAG_THRESHOLD = 4;
+@@ -59,7 +59,10 @@ function h(tag, attrs = {}, children = []) {
+   return node;
+ }
+ 
+-function l10n(el, id, fallback = "") {
++function l10n(el, id, fallback = "", args = null) {
++  if (args) {
++    el.setAttribute("data-l10n-args", JSON.stringify(args));
++  }
+   el.setAttribute("data-l10n-id", id);
+   if (fallback) {
+     el.textContent = fallback;
+@@ -118,6 +121,7 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this.#insertPinnedRail();
++    this.#removeNativePinDropIndicator();
+     this.#ensureResizer();
+     this.#installTabScrollboxElements();
+     this.#createPopups();
+@@ -180,6 +184,12 @@ export class PersonalGroupsUI {
+     this.pinnedRail = rail;
+   }
+ 
++  #removeNativePinDropIndicator() {
++    // Personal groups never pin or unpin tabs by dragging. Remove the native
++    // pin-drop indicator so it cannot leave a hidden drop zone in the strip.
++    document.getElementById("pinned-drop-indicator")?.remove();
++  }
++
+   #mountLayer(...nodes) {
+     // Panels must live inside the window's body (not as siblings of <html>),
+     // otherwise they paint but fail hit-testing for real pointer events.
+@@ -548,7 +558,7 @@ export class PersonalGroupsUI {
+         return;
+       }
+       const progress = Math.min(1, (now - startTime) / duration);
+-      const eased = 1 - Math.pow(1 - progress, 3);
++      const eased = 1 - Math.pow(1 - progress, 2);
+       this.#setChipsScrollPosition(
+         chips,
+         metrics,
+@@ -1106,11 +1116,17 @@ export class PersonalGroupsUI {
+     const useInline =
+       pinnedTabs.length > 0 &&
+       pinnedWidth > availableWidth * 0.5;
++    const previousFixed = tabs.classList.contains("personal-pinned-fixed");
+     tabs.classList.toggle(
+       "personal-pinned-fixed",
+       pinnedTabs.length > 0 && !useInline
+     );
+     tabs.classList.toggle("personal-pinned-inline", useInline);
++    if (
++      tabs.classList.contains("personal-pinned-fixed") !== previousFixed
++    ) {
++      tabs._invalidateCachedVisibleTabs?.();
++    }
+     rail.hidden = !pinnedTabs.length || useInline;
+   }
+ 
+@@ -1769,7 +1785,7 @@ export class PersonalGroupsUI {
+         "Close group tabs",
+         () => {
+           this.closePopups();
+-          this.manager.closeGroupTabs(group);
++          this.#confirmCloseGroupTabs(group);
+         }
+       )
+     );
+@@ -1777,7 +1793,7 @@ export class PersonalGroupsUI {
+       popup.append(
+         this.#createMenuItem("personal-groups-menu-delete", "Delete group", () => {
+           this.closePopups();
+-          this.manager.deleteGroup(group);
++          this.#confirmDeleteGroup(group);
+         })
+       );
+     }
+@@ -1919,6 +1935,87 @@ export class PersonalGroupsUI {
+     return dialog;
+   }
+ 
++  openConfirmDialog({
++    titleId,
++    titleFallback,
++    messageId,
++    messageFallback,
++    messageArgs = null,
++    confirmId,
++    confirmFallback,
++    onConfirm,
++  }) {
++    const dialog = this.#createDialog(titleId, titleFallback);
++    const message = l10n(
++      h("p", { class: "personal-dialog-message" }),
++      messageId,
++      messageFallback,
++      messageArgs
++    );
++    const footer = h("div", { class: "personal-dialog-footer" });
++    const confirmButton = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-dialog-button personal-dialog-button-danger",
++      }),
++      confirmId,
++      confirmFallback
++    );
++    confirmButton.addEventListener("click", async event => {
++      event.preventDefault();
++      this.closeDialogs();
++      await onConfirm();
++    });
++    const cancel = l10n(
++      h("button", { type: "button", class: "personal-dialog-button" }),
++      "personal-groups-dialog-cancel",
++      "Cancel"
++    );
++    cancel.addEventListener("click", () => this.closeDialogs());
++    footer.append(confirmButton, cancel);
++    dialog.append(message, footer);
++    cancel.focus();
++  }
++
++  #confirmDeleteGroup(group) {
++    if (!group?.isConnected || this.manager.isDefaultGroup(group)) {
++      return;
++    }
++    const name = this.manager.getGroupLabel(group) || "Group";
++    this.openConfirmDialog({
++      titleId: "personal-groups-dialog-delete-title",
++      titleFallback: "Delete group?",
++      messageId: "personal-groups-dialog-delete-message",
++      messageFallback: `Delete group “${name}”? All tabs in this group will be closed.`,
++      messageArgs: { name },
++      confirmId: "personal-groups-dialog-delete-confirm",
++      confirmFallback: "Delete group",
++      onConfirm: () => this.manager.deleteGroup(group),
++    });
++  }
++
++  #confirmCloseGroupTabs(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const tabCount = group.tabs.length;
++    if (!tabCount) {
++      this.manager.closeGroupTabs(group);
++      return;
++    }
++    const name = this.manager.getGroupLabel(group) || "Group";
++    this.openConfirmDialog({
++      titleId: "personal-groups-dialog-close-tabs-title",
++      titleFallback: "Close group tabs?",
++      messageId: "personal-groups-dialog-close-tabs-message",
++      messageFallback: `Close all tabs in “${name}” (${tabCount})? The group itself will remain.`,
++      messageArgs: { name, tabCount },
++      confirmId: "personal-groups-dialog-close-tabs-confirm",
++      confirmFallback: "Close tabs",
++      onConfirm: () => this.manager.closeGroupTabs(group),
++    });
++  }
++
+   async openRenameDialog(group) {
+     if (!group?.isConnected) {
+       return;
+@@ -2036,10 +2133,9 @@ export class PersonalGroupsUI {
+       "personal-groups-menu-delete",
+       "Delete group"
+     );
+-    deleteButton.addEventListener("click", async event => {
++    deleteButton.addEventListener("click", event => {
+       event.preventDefault();
+-      this.closeDialogs();
+-      await this.manager.deleteGroup(group);
++      this.#confirmDeleteGroup(group);
+     });
+     const cancel = l10n(
+       h("button", { type: "button", class: "personal-dialog-button" }),
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 42984a0380c8..f0c13d23bc0f 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -24,11 +24,11 @@
+   --personal-tab-fade-gap: 14px;
+   --personal-tab-fade-size: 22px;
+   --personal-resizer-width: 10px;
+-  --personal-pinned-cell-extra: 8px;
+-  --personal-pinned-rail-gap: 2px;
+-  --personal-pinned-rail-padding: 2px;
++  --personal-pinned-cell-extra: 4px;
++  --personal-pinned-rail-gap: 0px;
++  --personal-pinned-rail-padding: 0px;
+   --personal-pinned-icon-size: 16px;
+-  --personal-pinned-drop-offset: -2px;
++  --personal-pinned-drop-offset: 0px;
+   --personal-popup-padding: 6px;
+   --personal-popup-header-padding: 6px 9px 5px;
+   --personal-group-row-height: 32px;
+@@ -57,11 +57,11 @@
+   --personal-menu-font-size: 14px;
+   --personal-count-min-height: 16px;
+   --personal-count-min-width: 16px;
+-  --personal-pinned-cell-extra: 8px;
+-  --personal-pinned-rail-gap: 2px;
+-  --personal-pinned-rail-padding: 2px;
++  --personal-pinned-cell-extra: 4px;
++  --personal-pinned-rail-gap: 0px;
++  --personal-pinned-rail-padding: 0px;
+   --personal-pinned-icon-size: 16px;
+-  --personal-pinned-drop-offset: -2px;
++  --personal-pinned-drop-offset: 0px;
+   --personal-popup-padding: 5px;
+   --personal-popup-header-padding: 5px 8px 4px;
+   --personal-group-row-height: 28px;
+@@ -98,11 +98,11 @@
+   --personal-tab-fade-gap: 16px;
+   --personal-tab-fade-size: 24px;
+   --personal-resizer-width: 14px;
+-  --personal-pinned-cell-extra: 12px;
+-  --personal-pinned-rail-gap: 4px;
+-  --personal-pinned-rail-padding: 3px;
++  --personal-pinned-cell-extra: 4px;
++  --personal-pinned-rail-gap: 0px;
++  --personal-pinned-rail-padding: 0px;
+   --personal-pinned-icon-size: 20px;
+-  --personal-pinned-drop-offset: -3px;
++  --personal-pinned-drop-offset: 0px;
+   --personal-popup-padding: 8px;
+   --personal-popup-header-padding: 8px 11px 6px;
+   --personal-group-row-height: 40px;
+@@ -718,7 +718,8 @@
+ 
+ /* Personal groups use their own per-group pinned tabs; hide native pin drop UI. */
+ 
+-#tabbrowser-tabs > #pinned-drop-indicator {
++#tabbrowser-tabs > #pinned-drop-indicator,
++#tabbrowser-tabs > #drag-to-pin-promo-card {
+   display: none !important;
+ }
+ 
+@@ -743,10 +744,17 @@ tab-group[personal-inactive] {
+   tab-group[personal-keep-empty]
+   > .tabbrowser-tab[personal-pinned] {
+   flex: 0 0 auto !important;
+-  width: var(--tab-collapsed-width);
+-  min-width: var(--tab-collapsed-width) !important;
+-  max-width: var(--tab-collapsed-width) !important;
+-  padding-inline: 0;
++  box-sizing: border-box;
++  width: calc(
++    var(--tab-collapsed-background-width, var(--tab-min-height)) + 4px
++  );
++  min-width: calc(
++    var(--tab-collapsed-background-width, var(--tab-min-height)) + 4px
++  ) !important;
++  max-width: calc(
++    var(--tab-collapsed-background-width, var(--tab-min-height)) + 4px
++  ) !important;
++  padding-inline: 2px;
+ }
+ 
+ #tabbrowser-tabs[orient="horizontal"]
+@@ -992,6 +1000,11 @@ tab-group[personal-inactive] {
+   font-weight: var(--font-weight-semibold, 600);
+ }
+ 
++.personal-dialog-message {
++  margin: 0;
++  line-height: 1.4;
++}
++
+ .personal-dialog-field-label {
+   display: block;
+   margin-bottom: -6px;
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 607e53e3f001..a64a7f670ad3 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -1239,6 +1239,15 @@ class PersonalTabGroupsManager {
+     if (!group?.isConnected || this.isDefaultGroup(group)) {
+       return false;
+     }
++    const mainGroup =
++      this.groups.find(
++        item =>
++          item !== group &&
++          (item.hasAttribute(PERSONAL_MAIN_GROUP) ||
++            item.hasAttribute(PERSONAL_DEFAULT_LABEL))
++      ) || null;
++    const fallbackGroup =
++      mainGroup || this.groups.find(item => item !== group) || null;
+     let canceled = false;
+     this.suppressEvents++;
+     this.switching = true;
+@@ -1275,8 +1284,11 @@ class PersonalTabGroupsManager {
+ 
+     const orphans = this.#getOrphanTabs();
+     if (!this.activeGroup?.isConnected) {
++      // Deleting the active group always returns to the main/home group.
+       const next =
+-        this.groups.find(item => item.tabs.length) || this.groups[0] || null;
++        fallbackGroup?.isConnected && fallbackGroup !== group
++          ? fallbackGroup
++          : null;
+       if (next) {
+         if (orphans.length) {
+           this.#adoptTabsInto(next, orphans);
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index 8d639ad3fe2d..619d5edbaf4a 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -305,7 +305,7 @@ export class TabDragAndDrop {
+     }
+ 
+     let overPinnedDropIndicator =
+-      this._pinnedDropIndicator.hasAttribute("visible") &&
++      this._pinnedDropIndicator?.hasAttribute("visible") &&
+       this._pinnedDropIndicator.hasAttribute("interactive");
+     let rectsBeforeDrop =
+       !gReduceMotion &&
+@@ -371,21 +371,23 @@ export class TabDragAndDrop {
+       const personalGroupsMode = Boolean(
+         this._tabbrowserTabs.ownerDocument.defaultView?.PersonalTabGroups
+       );
+-      const dragToPinTargets = [
+-        this._tabbrowserTabs.pinnedTabsContainer,
+-        this._dragToPinPromoCard,
+-      ];
+-      let shouldPin =
+-        !personalGroupsMode &&
+-        movingTabs.some(t => isTab(t)) &&
+-        !draggedTab.pinned &&
+-        (overPinnedDropIndicator ||
+-          dragToPinTargets.some(el => el.contains(event.target)));
+-      let shouldUnpin =
+-        !personalGroupsMode &&
+-        isTab(draggedTab) &&
+-        draggedTab.pinned &&
+-        this._tabbrowserTabs.arrowScrollbox.contains(event.target);
++      let shouldPin = false;
++      let shouldUnpin = false;
++      if (!personalGroupsMode) {
++        const dragToPinTargets = [
++          this._tabbrowserTabs.pinnedTabsContainer,
++          this._dragToPinPromoCard,
++        ];
++        shouldPin =
++          movingTabs.some(t => isTab(t)) &&
++          !draggedTab.pinned &&
++          (overPinnedDropIndicator ||
++            dragToPinTargets.some(el => el.contains(event.target)));
++        shouldUnpin =
++          isTab(draggedTab) &&
++          draggedTab.pinned &&
++          this._tabbrowserTabs.arrowScrollbox.contains(event.target);
++      }
+ 
+       let shouldAnimate =
+         rectsBeforeDrop &&
+@@ -2655,6 +2657,9 @@ export class TabDragAndDrop {
+     translate,
+     draggedTab,
+   }) {
++    if (!this._pinnedDropIndicator) {
++      return;
++    }
+     // Display the pinned drop indicator based on the position of the moving tabs.
+     // If the indicator is not yet shown, display once we are within a pinned tab width/height
+     // distance.
+@@ -2721,8 +2726,8 @@ export class TabDragAndDrop {
+ 
+   #resetPinnedDropIndicator() {
+     this.#clearPinnedDropIndicatorTimer();
+-    this._pinnedDropIndicator.removeAttribute("visible");
+-    this._pinnedDropIndicator.removeAttribute("interactive");
++    this._pinnedDropIndicator?.removeAttribute("visible");
++    this._pinnedDropIndicator?.removeAttribute("interactive");
+   }
+ 
+   finishAnimateTabMove() {
+@@ -2862,8 +2867,8 @@ export class TabDragAndDrop {
+     );
+     let draggedTabContainer =
+       draggedTabDocument.documentGlobal.gBrowser.tabContainer;
+-    pinnedDropIndicator.removeAttribute("visible");
+-    pinnedDropIndicator.removeAttribute("interactive");
++    pinnedDropIndicator?.removeAttribute("visible");
++    pinnedDropIndicator?.removeAttribute("interactive");
+     draggedTabContainer.style.maxWidth = "";
+     let allTabs = draggedTabDocument.getElementsByClassName("tabbrowser-tab");
+     for (let tab of allTabs) {
+diff --git a/browser/components/tabbrowser/content/tabs.mjs b/browser/components/tabbrowser/content/tabs.mjs
+index 8eb1b924c40b..510a9e279ec0 100644
+--- a/browser/components/tabbrowser/content/tabs.mjs
++++ b/browser/components/tabbrowser/content/tabs.mjs
+@@ -1133,6 +1133,9 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+     let dragAndDropElements = [];
+     let unpinnedChildren = Array.from(this.arrowScrollbox.children);
+     let pinnedChildren = Array.from(this.pinnedTabsContainer.children);
++    const personalPinnedFixed = this.classList.contains(
++      "personal-pinned-fixed"
++    );
+ 
+     for (let child of [...pinnedChildren, ...unpinnedChildren]) {
+       if (
+@@ -1146,12 +1149,20 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+       }
+ 
+       if (isTabGroup(child)) {
+-        child.labelElement.elementIndex = elementIndex++;
+-        dragAndDropElements.push(child.labelElement);
++        const personalGroup = child.hasAttribute("personal-keep-empty");
++        if (!personalGroup) {
++          child.labelElement.elementIndex = elementIndex++;
++          dragAndDropElements.push(child.labelElement);
++        }
+ 
+         let tabsAndSplitViews = child.tabsAndSplitViews.filter(
+           node => node.visible
+         );
++        if (personalPinnedFixed) {
++          tabsAndSplitViews = tabsAndSplitViews.filter(
++            node => !(isTab(node) && node.hasAttribute("personal-pinned"))
++          );
++        }
+         tabsAndSplitViews.forEach(ele => {
+           ele.elementIndex = elementIndex++;
+         });
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 14d059cc981d..521337c048b9 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -24,6 +24,12 @@ personal-groups-dialog-settings-title = Group settings
+ personal-groups-settings-show-counts = Show tab counts on group chips
+ personal-groups-settings-pinned = Pinned to panel
+ personal-groups-dialog-close = Close
++personal-groups-dialog-delete-title = Delete group?
++personal-groups-dialog-delete-message = Delete group “{ $name }”? All tabs in this group will be closed.
++personal-groups-dialog-delete-confirm = Delete group
++personal-groups-dialog-close-tabs-title = Close group tabs?
++personal-groups-dialog-close-tabs-message = Close all tabs in “{ $name }” ({ $tabCount })? The group itself will remain.
++personal-groups-dialog-close-tabs-confirm = Close tabs
+ 
+ ## Personal browser: accessible tooltips and color names
+ 
+diff --git a/toolkit/mozapps/extensions/content/aboutaddons-utils.mjs b/toolkit/mozapps/extensions/content/aboutaddons-utils.mjs
+index b77071bdcd9d..43d77b4f0409 100644
+--- a/toolkit/mozapps/extensions/content/aboutaddons-utils.mjs
++++ b/toolkit/mozapps/extensions/content/aboutaddons-utils.mjs
+@@ -584,6 +584,9 @@ export async function getAddonMessageInfo(
+     };
+   } else if (
+     !isCorrectlySigned(addon) &&
++    // Personal Browser: local unsigned language packs are explicitly allowed
++    // via extensions.langpacks.signatures.required=false, so do not warn.
++    !(addon.type === "locale" && !AddonSettings.LANGPACKS_REQUIRE_SIGNING) &&
+     // In automation, local builds and Thunderbird application instances
+     // we allow to disable the unsigned addons message bar.
+     !isUnsignedWarningMessageDisabled()

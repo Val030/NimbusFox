@@ -1,0 +1,1927 @@
+From 0697994edb1c0ff5b6f1aecf087102261f6a9a50 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 21 Dec 2026 01:50:15 +0300
+Subject: [PATCH 070/158] Expand tab suspension settings, placeholder, page
+ menu and toolbar widget
+
+---
+ browser/app/profile/firefox.js                |  10 +-
+ browser/base/content/browser-box.inc.xhtml    |  16 +
+ browser/base/content/main-popupset.inc.xhtml  |   4 +
+ .../components/DesktopActorRegistry.sys.mjs   |  13 +
+ .../CustomizableWidgets.sys.mjs               |   9 +
+ .../actors/PersonalTabSuspensionChild.sys.mjs | 184 +++++
+ .../PersonalTabSuspensionParent.sys.mjs       |   5 +
+ .../content/personal-tab-suspension-data.mjs  |  38 +
+ .../content/personal-tab-suspension.mjs       | 711 ++++++++++++++++--
+ .../personal/content/personal-tabs.css        |  85 +++
+ browser/components/personal/jar.mn            |   1 +
+ browser/components/personal/moz.build         |   2 +
+ .../preferences/config/nimbus-fox.mjs         | 173 +++--
+ browser/components/preferences/preferences.js |   1 +
+ .../sessionstore/SessionStore.sys.mjs         |  83 +-
+ browser/locales/en-US/browser/personal.ftl    |  66 +-
+ browser/themes/shared/toolbarbutton-icons.css |   6 +
+ 17 files changed, 1297 insertions(+), 110 deletions(-)
+ create mode 100644 browser/components/personal/actors/PersonalTabSuspensionChild.sys.mjs
+ create mode 100644 browser/components/personal/actors/PersonalTabSuspensionParent.sys.mjs
+ create mode 100644 browser/components/personal/content/personal-tab-suspension-data.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 7b4719cb5779..1e15e65765ba 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1229,8 +1229,14 @@ pref("browser.personal.tabs.protectPinned", true);
+ 
+ // Personal browser: automatic/manual suspension of inactive tabs.
+ pref("browser.personal.tabs.suspend.enabled", true);
+-pref("browser.personal.tabs.suspend.timeoutMinutes", 30);
+-pref("browser.personal.tabs.suspend.protectPinned", true);
++pref("browser.personal.tabs.suspend.timeoutSeconds", 1800);
++pref("browser.personal.tabs.suspend.allowActive", false);
++pref("browser.personal.tabs.suspend.allowPinned", false);
++pref("browser.personal.tabs.suspend.allowAudio", false);
++pref("browser.personal.tabs.suspend.keepSuspendedOnSelect", false);
++pref("browser.personal.tabs.suspend.restoreScroll", true);
++pref("browser.personal.tabs.suspend.keepYouTubeTime", true);
++pref("browser.personal.tabs.suspend.protectForms", true);
+ 
+ // Personal browser: native mouse gestures.
+ pref("browser.personal.gestures.enabled", true);
+diff --git a/browser/base/content/browser-box.inc.xhtml b/browser/base/content/browser-box.inc.xhtml
+index 29a9fb72447a..070d825fd141 100644
+--- a/browser/base/content/browser-box.inc.xhtml
++++ b/browser/base/content/browser-box.inc.xhtml
+@@ -28,6 +28,22 @@
+   <splitter id="sidebar-splitter" class="chromeclass-extrachrome sidebar-splitter" resizebefore="sibling" resizeafter="none" hidden="true" role="separator" aria-controls="sidebar-box" data-l10n-id="sidebar-resize-splitter"/>
+   <tabbox id="tabbrowser-tabbox" flex="1" tabcontainer="tabbrowser-tabs">
+     <tabpanels id="tabbrowser-tabpanels" flex="1" selectedIndex="0"/>
++    <html:div id="personal-tab-suspend-placeholder"
++              hidden="true"
++              role="button"
++              tabindex="0">
++      <html:div class="personal-suspend-placeholder-card">
++        <html:div class="personal-suspend-placeholder-icon"></html:div>
++        <html:div class="personal-suspend-placeholder-heading"
++                   data-l10n-id="personal-tab-suspend-placeholder-title"></html:div>
++        <html:div id="personal-suspend-placeholder-tab-title"
++                   class="personal-suspend-placeholder-tab-title"></html:div>
++        <html:div id="personal-suspend-placeholder-url"
++                   class="personal-suspend-placeholder-url"></html:div>
++        <html:div class="personal-suspend-placeholder-hint"
++                   data-l10n-id="personal-tab-suspend-placeholder-hint"></html:div>
++      </html:div>
++    </html:div>
+   </tabbox>
+   <splitter id="ai-window-splitter" class="chromeclass-extrachrome sidebar-splitter" resizebefore="sibling" resizeafter="sibling" collapsed="true"/>
+   <vbox id="ai-window-box" collapsed="true" class="chromeclass-extrachrome ai-window-right-sidebar">
+diff --git a/browser/base/content/main-popupset.inc.xhtml b/browser/base/content/main-popupset.inc.xhtml
+index 4d980d90961e..41c8571a8062 100644
+--- a/browser/base/content/main-popupset.inc.xhtml
++++ b/browser/base/content/main-popupset.inc.xhtml
+@@ -818,6 +818,10 @@
+ # read by macOS cocoa code to enable the "services" menu here:
+              showservicesmenu="true">
+ #include browser-context.inc.xhtml
++    <menuseparator id="context_personalSuspendSeparator" hidden="true"/>
++    <menuitem id="context_personalSuspendPageTab"
++              data-l10n-id="personal-tab-context-suspend"
++              hidden="true"/>
+   </menupopup>
+ 
+   <menupopup id="pictureInPictureToggleContextMenu">
+diff --git a/browser/components/DesktopActorRegistry.sys.mjs b/browser/components/DesktopActorRegistry.sys.mjs
+index 5110a6f7bcb1..98ce468380bc 100644
+--- a/browser/components/DesktopActorRegistry.sys.mjs
++++ b/browser/components/DesktopActorRegistry.sys.mjs
+@@ -532,6 +532,19 @@ let JSWINDOWACTORS = {
+     safeForUntrustedWebProcess: true,
+   },
+ 
++  PersonalTabSuspension: {
++    parent: {
++      esModuleURI:
++        "moz-src:///browser/components/personal/actors/PersonalTabSuspensionParent.sys.mjs",
++    },
++    child: {
++      esModuleURI:
++        "moz-src:///browser/components/personal/actors/PersonalTabSuspensionChild.sys.mjs",
++    },
++    allFrames: false,
++    safeForUntrustedWebProcess: true,
++  },
++
+   ContextMenu: {
+     parent: {
+       esModuleURI: "resource:///actors/ContextMenuParent.sys.mjs",
+diff --git a/browser/components/customizableui/CustomizableWidgets.sys.mjs b/browser/components/customizableui/CustomizableWidgets.sys.mjs
+index 2dca5e53e6e3..8d651bd2c901 100644
+--- a/browser/components/customizableui/CustomizableWidgets.sys.mjs
++++ b/browser/components/customizableui/CustomizableWidgets.sys.mjs
+@@ -1125,6 +1125,15 @@ if (PrivateBrowsingUtils.enabled) {
+       });
+     },
+   });
++  CustomizableWidgets.push({
++    id: "personal-suspend-tab-button",
++    l10nId: "personal-toolbar-button-suspend-tab",
++    showInPrivateBrowsing: false,
++    onCommand(e) {
++      let win = e.target.documentGlobal;
++      win.PersonalTabSuspension?.suspendActiveTab();
++    },
++  });
+ }
+ 
+ if (Services.prefs.getBoolPref("browser.toolbars.tab-groups.enabled", false)) {
+diff --git a/browser/components/personal/actors/PersonalTabSuspensionChild.sys.mjs b/browser/components/personal/actors/PersonalTabSuspensionChild.sys.mjs
+new file mode 100644
+index 000000000000..9b2d0b328b75
+--- /dev/null
++++ b/browser/components/personal/actors/PersonalTabSuspensionChild.sys.mjs
+@@ -0,0 +1,184 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++const YOUTUBE_SEEK_TIMEOUT_MS = 20_000;
++const YOUTUBE_SEEK_INTERVAL_MS = 250;
++
++export class PersonalTabSuspensionChild extends JSWindowActorChild {
++  receiveMessage(message) {
++    switch (message.name) {
++      case "PersonalTabSuspension:GetState":
++        return this.#getState();
++      case "PersonalTabSuspension:RestoreState":
++        return this.#restoreState(message.data || {});
++      default:
++        return null;
++    }
++  }
++
++  #getState() {
++    const win = this.contentWindow;
++    const doc = win?.document;
++    if (!win || !doc) {
++      return null;
++    }
++    return {
++      scrollY: Math.max(
++        0,
++        Math.round(
++          win.scrollY ||
++            doc.documentElement?.scrollTop ||
++            doc.body?.scrollTop ||
++            0
++        )
++      ),
++      youtubeTime: this.#getYouTubeTime(win, doc),
++      hasFormChanges: this.#hasFormChanges(doc),
++    };
++  }
++
++  #getYouTubeTime(win, doc) {
++    if (!this.#isYouTube(win)) {
++      return null;
++    }
++    try {
++      const video =
++        doc.querySelector("video.html5-main-video") ||
++        doc.querySelector("video");
++      if (!video || !Number.isFinite(video.currentTime)) {
++        return null;
++      }
++      return video.currentTime > 0 ? video.currentTime : null;
++    } catch (error) {
++      return null;
++    }
++  }
++
++  #isYouTube(win) {
++    try {
++      const host = win.location.hostname.toLowerCase();
++      return (
++        host === "youtube.com" ||
++        host.endsWith(".youtube.com") ||
++        host === "youtu.be" ||
++        host === "youtube-nocookie.com" ||
++        host.endsWith(".youtube-nocookie.com")
++      );
++    } catch (error) {
++      return false;
++    }
++  }
++
++  #hasFormChanges(doc) {
++    try {
++      for (const element of doc.querySelectorAll("input, textarea, select")) {
++        if (element.disabled || element.readOnly) {
++          continue;
++        }
++        const tag = element.localName;
++        if (tag === "input") {
++          const type = String(element.type || "text").toLowerCase();
++          if (
++            type === "hidden" ||
++            type === "submit" ||
++            type === "button" ||
++            type === "reset" ||
++            type === "image" ||
++            type === "file"
++          ) {
++            continue;
++          }
++          if (type === "checkbox" || type === "radio") {
++            if (element.checked !== element.defaultChecked) {
++              return true;
++            }
++          } else if (
++            element.value &&
++            element.value !== element.defaultValue
++          ) {
++            return true;
++          }
++        } else if (tag === "textarea") {
++          if (element.value && element.value !== element.defaultValue) {
++            return true;
++          }
++        } else if (tag === "select") {
++          for (const option of element.options) {
++            if (option.selected !== option.defaultSelected) {
++              return true;
++            }
++          }
++        }
++      }
++    } catch (error) {
++      return false;
++    }
++    return false;
++  }
++
++  #restoreState(data) {
++    const win = this.contentWindow;
++    const doc = win?.document;
++    if (!win || !doc) {
++      return false;
++    }
++
++    if (data.restoreScroll && Number.isFinite(data.scrollY) && data.scrollY > 0) {
++      const targetY = data.scrollY;
++      const apply = () => {
++        try {
++          win.scrollTo({ top: targetY, behavior: "instant" });
++        } catch (error) {
++          try {
++            win.scrollTo(0, targetY);
++          } catch (innerError) {
++            // Best-effort scroll restore.
++          }
++        }
++      };
++      win.requestAnimationFrame(() => {
++        apply();
++        win.setTimeout(apply, 350);
++      });
++    }
++
++    if (
++      data.keepYouTubeTime &&
++      Number.isFinite(data.youtubeTime) &&
++      data.youtubeTime > 1
++    ) {
++      this.#seekYouTubeVideo(win, data.youtubeTime);
++    }
++    return true;
++  }
++
++  #seekYouTubeVideo(win, targetTime) {
++    const startedAt = Date.now();
++    const attempt = () => {
++      try {
++        if (win.closed || !win.document) {
++          return;
++        }
++        const video =
++          win.document.querySelector("video.html5-main-video") ||
++          win.document.querySelector("video");
++        if (video && video.readyState >= 1) {
++          if (Number.isFinite(video.duration) && targetTime >= video.duration) {
++            video.currentTime = Math.max(0, video.duration - 0.5);
++          } else {
++            video.currentTime = targetTime;
++          }
++          return;
++        }
++      } catch (error) {
++        // Retry until timeout; the page may still be constructing the player.
++      }
++      if (Date.now() - startedAt >= YOUTUBE_SEEK_TIMEOUT_MS) {
++        return;
++      }
++      win.setTimeout(attempt, YOUTUBE_SEEK_INTERVAL_MS);
++    };
++    win.setTimeout(attempt, YOUTUBE_SEEK_INTERVAL_MS);
++  }
++}
+diff --git a/browser/components/personal/actors/PersonalTabSuspensionParent.sys.mjs b/browser/components/personal/actors/PersonalTabSuspensionParent.sys.mjs
+new file mode 100644
+index 000000000000..42060c005f88
+--- /dev/null
++++ b/browser/components/personal/actors/PersonalTabSuspensionParent.sys.mjs
+@@ -0,0 +1,5 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export class PersonalTabSuspensionParent extends JSWindowActorParent {}
+diff --git a/browser/components/personal/content/personal-tab-suspension-data.mjs b/browser/components/personal/content/personal-tab-suspension-data.mjs
+new file mode 100644
+index 000000000000..fdd93787b1f6
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-suspension-data.mjs
+@@ -0,0 +1,38 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export const PREF_TAB_SUSPEND_ENABLED = "browser.personal.tabs.suspend.enabled";
++export const PREF_TAB_SUSPEND_TIMEOUT_SECONDS =
++  "browser.personal.tabs.suspend.timeoutSeconds";
++export const PREF_TAB_SUSPEND_TIMEOUT_MINUTES_LEGACY =
++  "browser.personal.tabs.suspend.timeoutMinutes";
++export const PREF_TAB_SUSPEND_ALLOW_ACTIVE =
++  "browser.personal.tabs.suspend.allowActive";
++export const PREF_TAB_SUSPEND_ALLOW_PINNED =
++  "browser.personal.tabs.suspend.allowPinned";
++export const PREF_TAB_SUSPEND_PROTECT_PINNED_LEGACY =
++  "browser.personal.tabs.suspend.protectPinned";
++export const PREF_TAB_SUSPEND_ALLOW_AUDIO =
++  "browser.personal.tabs.suspend.allowAudio";
++export const PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT =
++  "browser.personal.tabs.suspend.keepSuspendedOnSelect";
++export const PREF_TAB_SUSPEND_RESTORE_SCROLL =
++  "browser.personal.tabs.suspend.restoreScroll";
++export const PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME =
++  "browser.personal.tabs.suspend.keepYouTubeTime";
++export const PREF_TAB_SUSPEND_PROTECT_FORMS =
++  "browser.personal.tabs.suspend.protectForms";
++
++export const TAB_SUSPEND_TIMEOUTS_SECONDS = [
++  15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 28800, 43200,
++  86400,
++];
++export const DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS = 1800;
++
++export function normalizeTabSuspendTimeout(value) {
++  const seconds = Number.parseInt(value, 10);
++  return TAB_SUSPEND_TIMEOUTS_SECONDS.includes(seconds)
++    ? seconds
++    : DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS;
++}
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index f23d51c4ed82..cca4275a5129 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -2,48 +2,87 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+-/* global Services */
++/* global Services, Cc, Ci */
+ 
+ import { isPrivateTab } from "chrome://browser/content/personal/personal-containers.mjs";
++import {
++  DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS,
++  normalizeTabSuspendTimeout,
++  PREF_TAB_SUSPEND_ALLOW_ACTIVE,
++  PREF_TAB_SUSPEND_ALLOW_AUDIO,
++  PREF_TAB_SUSPEND_ALLOW_PINNED,
++  PREF_TAB_SUSPEND_ENABLED,
++  PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
++  PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
++  PREF_TAB_SUSPEND_PROTECT_FORMS,
++  PREF_TAB_SUSPEND_PROTECT_PINNED_LEGACY,
++  PREF_TAB_SUSPEND_RESTORE_SCROLL,
++  PREF_TAB_SUSPEND_TIMEOUT_MINUTES_LEGACY,
++  PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
++} from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
+ 
+ const lazy = {};
+ ChromeUtils.defineESModuleGetters(lazy, {
+   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
++  SessionStore:
++    "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
+   webrtcUI: "resource:///modules/webrtcUI.sys.mjs",
+ });
+ 
+-export const PREF_TAB_SUSPEND_ENABLED = "browser.personal.tabs.suspend.enabled";
+-export const PREF_TAB_SUSPEND_TIMEOUT =
+-  "browser.personal.tabs.suspend.timeoutMinutes";
+-export const PREF_TAB_SUSPEND_PROTECT_PINNED =
+-  "browser.personal.tabs.suspend.protectPinned";
++export {
++  normalizeTabSuspendTimeout,
++  PREF_TAB_SUSPEND_ALLOW_ACTIVE,
++  PREF_TAB_SUSPEND_ALLOW_AUDIO,
++  PREF_TAB_SUSPEND_ALLOW_PINNED,
++  PREF_TAB_SUSPEND_ENABLED,
++  PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
++  PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
++  PREF_TAB_SUSPEND_PROTECT_FORMS,
++  PREF_TAB_SUSPEND_RESTORE_SCROLL,
++  PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
++};
+ 
+ export const ATTR_TAB_SUSPENDED = "personal-suspended";
+ 
+-const ALLOWED_TIMEOUT_MINUTES = [5, 15, 30, 60];
+-const DEFAULT_TIMEOUT_MINUTES = 30;
+-const SCAN_INTERVAL_MS = 30_000;
++const SCAN_INTERVAL_MS = 5_000;
++const TAB_MENU_ID = "tabContextMenu";
+ const SUSPEND_MENU_ID = "context_personalSuspendTab";
+ const NATIVE_UNLOAD_MENU_ID = "context_unloadTab";
+-
+-export function normalizeTabSuspendTimeout(value) {
+-  const minutes = Number.parseInt(value, 10);
+-  return ALLOWED_TIMEOUT_MINUTES.includes(minutes)
+-    ? minutes
+-    : DEFAULT_TIMEOUT_MINUTES;
+-}
++const PAGE_MENU_ID = "context_personalSuspendPageTab";
++const PAGE_MENU_SEPARATOR_ID = "context_personalSuspendSeparator";
++const PLACEHOLDER_ID = "personal-tab-suspend-placeholder";
++const PLACEHOLDER_TITLE_ID = "personal-suspend-placeholder-tab-title";
++const PLACEHOLDER_URL_ID = "personal-suspend-placeholder-url";
++const ACTOR_NAME = "PersonalTabSuspension";
++const STATE_TIMEOUT_MS = 20_000;
++const STATE_POLL_MS = 300;
++const ACTOR_QUERY_TIMEOUT_MS = 1_500;
+ 
+ export class PersonalTabSuspensionManager {
+   constructor(win) {
+     this.win = win;
+     this._timer = 0;
+     this._menuCandidates = [];
++    this._pageMenuCandidate = null;
++    this._menuToken = 0;
++    this._pageMenuToken = 0;
++    this._tabState = new Map();
+     this._initialized = false;
+     this._onTabSelect = null;
+     this._onTabAttrModified = null;
++    this._onTabClose = null;
++    this._onSSTabRestored = null;
+     this._onPopupShowing = null;
+     this._onMenuCommand = null;
++    this._onPagePopupShowing = null;
++    this._onPageMenuCommand = null;
++    this._onPlaceholderClick = null;
++    this._onPlaceholderKeyDown = null;
++    this._onPrefChanged = null;
+     this._onUnload = null;
++    this._placeholder = null;
++    this._placeholderTitle = null;
++    this._placeholderUrl = null;
+   }
+ 
+   get gBrowser() {
+@@ -54,6 +93,15 @@ export class PersonalTabSuspensionManager {
+     return this.win.document;
+   }
+ 
++  getIdleTimeMs() {
++    try {
++      return Cc["@mozilla.org/widget/useridleservice;1"]
++        .getService(Ci.nsIUserIdleService).idleTime;
++    } catch (error) {
++      return 0;
++    }
++  }
++
+   get enabled() {
+     try {
+       return Services.prefs.getBoolPref(PREF_TAB_SUSPEND_ENABLED, true);
+@@ -62,43 +110,167 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
+-  get timeoutMinutes() {
++  get timeoutSeconds() {
+     try {
++      if (Services.prefs.prefHasUserValue(PREF_TAB_SUSPEND_TIMEOUT_SECONDS)) {
++        return normalizeTabSuspendTimeout(
++          Services.prefs.getIntPref(
++            PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
++            DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS
++          )
++        );
++      }
++      if (
++        Services.prefs.prefHasUserValue(PREF_TAB_SUSPEND_TIMEOUT_MINUTES_LEGACY)
++      ) {
++        const minutes = Services.prefs.getIntPref(
++          PREF_TAB_SUSPEND_TIMEOUT_MINUTES_LEGACY,
++          30
++        );
++        return normalizeTabSuspendTimeout(minutes * 60);
++      }
+       return normalizeTabSuspendTimeout(
+         Services.prefs.getIntPref(
+-          PREF_TAB_SUSPEND_TIMEOUT,
+-          DEFAULT_TIMEOUT_MINUTES
++          PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
++          DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS
+         )
+       );
+     } catch (error) {
+-      return DEFAULT_TIMEOUT_MINUTES;
++      return DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS;
++    }
++  }
++
++  get allowActive() {
++    try {
++      return Services.prefs.getBoolPref(PREF_TAB_SUSPEND_ALLOW_ACTIVE, false);
++    } catch (error) {
++      return false;
++    }
++  }
++
++  get allowPinned() {
++    try {
++      if (
++        !Services.prefs.prefHasUserValue(PREF_TAB_SUSPEND_ALLOW_PINNED) &&
++        Services.prefs.prefHasUserValue(PREF_TAB_SUSPEND_PROTECT_PINNED_LEGACY)
++      ) {
++        return !Services.prefs.getBoolPref(
++          PREF_TAB_SUSPEND_PROTECT_PINNED_LEGACY,
++          true
++        );
++      }
++      return Services.prefs.getBoolPref(PREF_TAB_SUSPEND_ALLOW_PINNED, false);
++    } catch (error) {
++      return false;
++    }
++  }
++
++  get allowAudio() {
++    try {
++      return Services.prefs.getBoolPref(PREF_TAB_SUSPEND_ALLOW_AUDIO, false);
++    } catch (error) {
++      return false;
++    }
++  }
++
++  get keepSuspendedOnSelect() {
++    try {
++      return Services.prefs.getBoolPref(
++        PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
++        false
++      );
++    } catch (error) {
++      return false;
++    }
++  }
++
++  get restoreScroll() {
++    try {
++      return Services.prefs.getBoolPref(PREF_TAB_SUSPEND_RESTORE_SCROLL, true);
++    } catch (error) {
++      return true;
++    }
++  }
++
++  get keepYouTubeTime() {
++    try {
++      return Services.prefs.getBoolPref(
++        PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
++        true
++      );
++    } catch (error) {
++      return true;
+     }
+   }
+ 
+-  get protectPinned() {
++  get protectForms() {
+     try {
+-      return Services.prefs.getBoolPref(PREF_TAB_SUSPEND_PROTECT_PINNED, true);
++      return Services.prefs.getBoolPref(PREF_TAB_SUSPEND_PROTECT_FORMS, true);
+     } catch (error) {
+       return true;
+     }
+   }
+ 
++  #migrateLegacyPrefs() {
++    try {
++      if (
++        !Services.prefs.prefHasUserValue(PREF_TAB_SUSPEND_TIMEOUT_SECONDS) &&
++        Services.prefs.prefHasUserValue(PREF_TAB_SUSPEND_TIMEOUT_MINUTES_LEGACY)
++      ) {
++        const minutes = Services.prefs.getIntPref(
++          PREF_TAB_SUSPEND_TIMEOUT_MINUTES_LEGACY,
++          30
++        );
++        Services.prefs.setIntPref(
++          PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
++          normalizeTabSuspendTimeout(minutes * 60)
++        );
++        Services.prefs.clearUserPref(PREF_TAB_SUSPEND_TIMEOUT_MINUTES_LEGACY);
++      }
++      if (
++        !Services.prefs.prefHasUserValue(PREF_TAB_SUSPEND_ALLOW_PINNED) &&
++        Services.prefs.prefHasUserValue(PREF_TAB_SUSPEND_PROTECT_PINNED_LEGACY)
++      ) {
++        const protect = Services.prefs.getBoolPref(
++          PREF_TAB_SUSPEND_PROTECT_PINNED_LEGACY,
++          true
++        );
++        Services.prefs.setBoolPref(PREF_TAB_SUSPEND_ALLOW_PINNED, !protect);
++        Services.prefs.clearUserPref(PREF_TAB_SUSPEND_PROTECT_PINNED_LEGACY);
++      }
++    } catch (error) {
++      console.error("PersonalTabSuspension: pref migration failed", error);
++    }
++  }
++
+   init() {
+     if (this._initialized || this.win.closed || !this.gBrowser) {
+       return;
+     }
+     this._initialized = true;
++    this.#migrateLegacyPrefs();
+ 
+     const tabContainer = this.gBrowser.tabContainer;
+     this._onTabSelect = () => this.#handleTabSelected();
+     this._onTabAttrModified = event =>
+       this.#handleTabAttrModified(event.target);
++    this._onTabClose = event => {
++      this._tabState.delete(event.target);
++      this.#updatePlaceholder();
++    };
++    this._onSSTabRestored = event => this.#handleSSTabRestored(event.target);
+     tabContainer.addEventListener("TabSelect", this._onTabSelect);
+     tabContainer.addEventListener("TabAttrModified", this._onTabAttrModified);
++    tabContainer.addEventListener("TabClose", this._onTabClose);
++    tabContainer.addEventListener("SSTabRestored", this._onSSTabRestored);
+ 
+-    const popup = this.document.getElementById("tabContextMenu");
++    const popup = this.document.getElementById(TAB_MENU_ID);
+     if (popup) {
+-      this._onPopupShowing = event => this.#updateContextMenu(event.target);
++      this._onPopupShowing = event => {
++        if (event.target === popup) {
++          this.#updateContextMenu(popup);
++        }
++      };
+       popup.addEventListener("popupshowing", this._onPopupShowing);
+       const menuItem = this.document.getElementById(SUSPEND_MENU_ID);
+       if (menuItem) {
+@@ -111,12 +283,56 @@ export class PersonalTabSuspensionManager {
+       }
+     }
+ 
++    const pageMenu = this.document.getElementById("contentAreaContextMenu");
++    if (pageMenu) {
++      this._onPagePopupShowing = event => {
++        if (event.target === pageMenu) {
++          this.#updatePageContextMenu(pageMenu);
++        }
++      };
++      pageMenu.addEventListener("popupshowing", this._onPagePopupShowing);
++      const pageItem = this.document.getElementById(PAGE_MENU_ID);
++      if (pageItem) {
++        this._onPageMenuCommand = () => {
++          const tab = this._pageMenuCandidate || this.gBrowser.selectedTab;
++          this._pageMenuCandidate = null;
++          if (tab) {
++            this.suspendTab(tab, { manual: true });
++          }
++        };
++        pageItem.addEventListener("command", this._onPageMenuCommand);
++      }
++    }
++
++    this.#setupPlaceholder();
++
++    this._onPrefChanged = (subject, topic, data) => {
++      if (data !== PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT) {
++        return;
++      }
++      const tab = this.gBrowser.selectedTab;
++      if (
++        !this.keepSuspendedOnSelect &&
++        tab?.hasAttribute(ATTR_TAB_SUSPENDED) &&
++        tab.hasAttribute("pending")
++      ) {
++        this.restoreTab(tab);
++      } else {
++        this.#updatePlaceholder();
++      }
++    };
++    Services.prefs.addObserver(
++      PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
++      this._onPrefChanged
++    );
++
+     this.#cleanupStaleMarkers();
+     this._timer = this.win.setInterval(() => {
+       this.suspendInactiveTabs();
+     }, SCAN_INTERVAL_MS);
+     this._onUnload = () => this.destroy();
+     this.win.addEventListener("unload", this._onUnload, { once: true });
++    this.#updatePlaceholder();
+   }
+ 
+   destroy() {
+@@ -128,8 +344,10 @@ export class PersonalTabSuspensionManager {
+     if (tabContainer) {
+       tabContainer.removeEventListener("TabSelect", this._onTabSelect);
+       tabContainer.removeEventListener("TabAttrModified", this._onTabAttrModified);
++      tabContainer.removeEventListener("TabClose", this._onTabClose);
++      tabContainer.removeEventListener("SSTabRestored", this._onSSTabRestored);
+     }
+-    const popup = this.document.getElementById("tabContextMenu");
++    const popup = this.document.getElementById(TAB_MENU_ID);
+     if (popup && this._onPopupShowing) {
+       popup.removeEventListener("popupshowing", this._onPopupShowing);
+     }
+@@ -137,9 +355,69 @@ export class PersonalTabSuspensionManager {
+     if (menuItem && this._onMenuCommand) {
+       menuItem.removeEventListener("command", this._onMenuCommand);
+     }
++    const pageMenu = this.document.getElementById("contentAreaContextMenu");
++    if (pageMenu && this._onPagePopupShowing) {
++      pageMenu.removeEventListener("popupshowing", this._onPagePopupShowing);
++    }
++    const pageItem = this.document.getElementById(PAGE_MENU_ID);
++    if (pageItem && this._onPageMenuCommand) {
++      pageItem.removeEventListener("command", this._onPageMenuCommand);
++    }
++    if (this._placeholder) {
++      if (this._onPlaceholderClick) {
++        this._placeholder.removeEventListener("click", this._onPlaceholderClick);
++      }
++      if (this._onPlaceholderKeyDown) {
++        this._placeholder.removeEventListener(
++          "keydown",
++          this._onPlaceholderKeyDown
++        );
++      }
++      this._placeholder.hidden = true;
++    }
++    if (this._onPrefChanged) {
++      try {
++        Services.prefs.removeObserver(
++          PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
++          this._onPrefChanged
++        );
++      } catch (error) {
++        // Observer may already be gone.
++      }
++      this._onPrefChanged = null;
++    }
+     this.win.removeEventListener("unload", this._onUnload);
+     this._initialized = false;
+     this._menuCandidates = [];
++    this._tabState.clear();
++  }
++
++  #setupPlaceholder() {
++    this._placeholder = this.document.getElementById(PLACEHOLDER_ID);
++    if (!this._placeholder) {
++      return;
++    }
++    this._placeholderTitle = this.document.getElementById(PLACEHOLDER_TITLE_ID);
++    this._placeholderUrl = this.document.getElementById(PLACEHOLDER_URL_ID);
++    this._onPlaceholderClick = () => {
++      this.#restoreSelectedSuspendedTab();
++    };
++    this._onPlaceholderKeyDown = event => {
++      if (
++        event.key === "Enter" ||
++        event.key === " " ||
++        event.key === "Spacebar"
++      ) {
++        event.preventDefault();
++        this.#restoreSelectedSuspendedTab();
++      }
++    };
++    this._placeholder.addEventListener("click", this._onPlaceholderClick);
++    this._placeholder.addEventListener(
++      "keydown",
++      this._onPlaceholderKeyDown
++    );
++    this._placeholder.hidden = true;
+   }
+ 
+   #cleanupStaleMarkers() {
+@@ -153,10 +431,65 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
++  #restoreSelectedSuspendedTab() {
++    const tab = this.gBrowser.selectedTab;
++    if (!tab?.hasAttribute(ATTR_TAB_SUSPENDED)) {
++      return false;
++    }
++    return this.restoreTab(tab);
++  }
++
++  restoreTab(tab) {
++    if (!tab?.isConnected || tab.closing) {
++      return false;
++    }
++    if (!tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
++      return false;
++    }
++    let restored = false;
++    try {
++      restored = lazy.SessionStore.restoreSuspendedTab(tab);
++    } catch (error) {
++      restored = false;
++    }
++    if (restored) {
++      this.#hidePlaceholder();
++      if (!tab.hasAttribute("pending") && tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
++        tab.removeAttribute(ATTR_TAB_SUSPENDED);
++        this.#scheduleRestoreState(tab);
++      }
++    }
++    return restored;
++  }
++
+   #handleTabSelected() {
+     const tab = this.gBrowser.selectedTab;
+-    if (tab?.hasAttribute(ATTR_TAB_SUSPENDED)) {
++    if (
++      tab?.hasAttribute(ATTR_TAB_SUSPENDED) &&
++      (!this.keepSuspendedOnSelect || !tab.hasAttribute("pending"))
++    ) {
+       tab.removeAttribute(ATTR_TAB_SUSPENDED);
++      this.#scheduleRestoreState(tab);
++    }
++    this.#updatePlaceholder();
++    if (this._placeholder && !this._placeholder.hidden) {
++      this.#syncPlaceholderUrlBar(tab);
++    }
++  }
++
++  #syncPlaceholderUrlBar(tab) {
++    const state = this._tabState.get(tab);
++    const url = state?.url || this.#getTabURL(tab);
++    if (!url || !this.win.gURLBar?.setURI) {
++      return;
++    }
++    try {
++      this.win.gURLBar.setURI({
++        uri: Services.io.newURI(url),
++        dueToTabSwitch: true,
++      });
++    } catch (error) {
++      // Best-effort: placeholder still shows the URL itself.
+     }
+   }
+ 
+@@ -166,9 +499,185 @@ export class PersonalTabSuspensionManager {
+       !tab.hasAttribute("pending")
+     ) {
+       tab.removeAttribute(ATTR_TAB_SUSPENDED);
++      this.#scheduleRestoreState(tab);
++    }
++    this.#updatePlaceholder();
++  }
++
++  #handleSSTabRestored(tab) {
++    if (!tab) {
++      return;
++    }
++    if (tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
++      tab.removeAttribute(ATTR_TAB_SUSPENDED);
++    }
++    this.#scheduleRestoreState(tab);
++    this.#updatePlaceholder();
++  }
++
++  #updatePlaceholder() {
++    const placeholder = this._placeholder;
++    if (!placeholder) {
++      return;
++    }
++    const tab = this.gBrowser.selectedTab;
++    const shouldShow = Boolean(
++      tab &&
++        tab.isConnected &&
++        tab.hasAttribute(ATTR_TAB_SUSPENDED) &&
++        tab.hasAttribute("pending") &&
++        this.keepSuspendedOnSelect
++    );
++    if (!shouldShow) {
++      placeholder.hidden = true;
++      return;
++    }
++    const state = this._tabState.get(tab) || {};
++    const url = state.url || this.#getTabURL(tab);
++    const title = state.title || tab.label || url;
++    if (this._placeholderTitle) {
++      this._placeholderTitle.textContent = title;
++    }
++    if (this._placeholderUrl) {
++      this._placeholderUrl.textContent = url;
++    }
++    placeholder.hidden = false;
++  }
++
++  #hidePlaceholder() {
++    if (this._placeholder) {
++      this._placeholder.hidden = true;
++    }
++  }
++
++  #getTabURL(tab) {
++    try {
++      return tab?.linkedBrowser?.currentURI?.spec || "";
++    } catch (error) {
++      return "";
++    }
++  }
++
++  #scheduleRestoreState(tab) {
++    const state = this._tabState.get(tab);
++    if (!state || state.restoreScheduled) {
++      return;
++    }
++    const hasWork =
++      (this.restoreScroll && state.scrollY > 0) ||
++      (this.keepYouTubeTime && state.videoTime > 1);
++    if (!hasWork) {
++      this._tabState.delete(tab);
++      return;
++    }
++    state.restoreScheduled = true;
++    const startedAt = Date.now();
++    const expectedUrl = state.url || "";
++
++    const attempt = async () => {
++      if (!tab.isConnected || tab.closing) {
++        this._tabState.delete(tab);
++        return;
++      }
++      const browser = tab.linkedBrowser;
++      if (!browser || tab.hasAttribute("pending")) {
++        retry();
++        return;
++      }
++      const currentUrl = browser.currentURI?.spec || "";
++      if (!currentUrl || currentUrl === "about:blank") {
++        retry();
++        return;
++      }
++      if (expectedUrl && currentUrl !== expectedUrl) {
++        if (Date.now() - startedAt < STATE_TIMEOUT_MS) {
++          retry();
++          return;
++        }
++        this._tabState.delete(tab);
++        return;
++      }
++      if (
++        browser.webProgress?.isLoadingDocument &&
++        Date.now() - startedAt < STATE_TIMEOUT_MS
++      ) {
++        retry();
++        return;
++      }
++      const actor =
++        browser.browsingContext?.currentWindowGlobal?.getActor?.(ACTOR_NAME);
++      if (!actor) {
++        retry();
++        return;
++      }
++      const payload = {
++        scrollY: state.scrollY || 0,
++        youtubeTime: state.videoTime ?? null,
++        restoreScroll: this.restoreScroll,
++        keepYouTubeTime: this.keepYouTubeTime,
++      };
++      try {
++        await actor.sendQuery("PersonalTabSuspension:RestoreState", payload);
++        this._tabState.delete(tab);
++      } catch (error) {
++        retry();
++      }
++    };
++
++    const retry = () => {
++      if (Date.now() - startedAt >= STATE_TIMEOUT_MS) {
++        this._tabState.delete(tab);
++        return;
++      }
++      this.win.setTimeout(() => {
++        attempt().catch(() => {});
++      }, STATE_POLL_MS);
++    };
++
++    this.win.setTimeout(() => {
++      attempt().catch(() => {});
++    }, 150);
++  }
++
++  async #collectTabState(tab) {
++    const browser = tab?.linkedBrowser;
++    const actor =
++      browser?.browsingContext?.currentWindowGlobal?.getActor?.(ACTOR_NAME);
++    if (!actor) {
++      return null;
++    }
++    let timer = 0;
++    try {
++      const result = await Promise.race([
++        actor.sendQuery("PersonalTabSuspension:GetState"),
++        new Promise(resolve => {
++          timer = this.win.setTimeout(
++            () => resolve(null),
++            ACTOR_QUERY_TIMEOUT_MS
++          );
++        }),
++      ]);
++      return result;
++    } catch (error) {
++      return null;
++    } finally {
++      if (timer) {
++        this.win.clearTimeout(timer);
++      }
+     }
+   }
+ 
++  async #canSuspendTabFully(tab, options = {}) {
++    if (!this.canSuspendTab(tab, options)) {
++      return false;
++    }
++    if (!this.protectForms) {
++      return true;
++    }
++    const state = await this.#collectTabState(tab);
++    return !state?.hasFormChanges;
++  }
++
+   #getContextTabs(popup) {
+     const trigger = popup.triggerNode;
+     const triggerTab =
+@@ -185,7 +694,8 @@ export class PersonalTabSuspensionManager {
+     return this.gBrowser.selectedTab ? [this.gBrowser.selectedTab] : [];
+   }
+ 
+-  #updateContextMenu(popup) {
++  async #updateContextMenu(popup) {
++    const token = ++this._menuToken;
+     const nativeUnload = this.document.getElementById(NATIVE_UNLOAD_MENU_ID);
+     if (nativeUnload) {
+       nativeUnload.hidden = true;
+@@ -195,9 +705,18 @@ export class PersonalTabSuspensionManager {
+       return;
+     }
+     const tabs = this.#getContextTabs(popup);
+-    const candidates = tabs.filter(tab =>
+-      this.canSuspendTab(tab, { manual: true })
+-    );
++    const candidates = [];
++    for (const tab of tabs) {
++      if (await this.#canSuspendTabFully(tab, { manual: true })) {
++        if (token !== this._menuToken) {
++          return;
++        }
++        candidates.push(tab);
++      }
++      if (token !== this._menuToken) {
++        return;
++      }
++    }
+     this._menuCandidates = candidates;
+     menuItem.hidden = !candidates.length;
+     menuItem.disabled = !candidates.length;
+@@ -210,22 +729,52 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
++  async #updatePageContextMenu(popup) {
++    const token = ++this._pageMenuToken;
++    const item = this.document.getElementById(PAGE_MENU_ID);
++    const separator = this.document.getElementById(PAGE_MENU_SEPARATOR_ID);
++    if (!item) {
++      return;
++    }
++    const tab = this.gBrowser.selectedTab;
++    const can = !!tab && (await this.#canSuspendTabFully(tab, { manual: true }));
++    if (token !== this._pageMenuToken) {
++      return;
++    }
++    this._pageMenuCandidate = can ? tab : null;
++    item.hidden = !can;
++    item.disabled = !can;
++    if (separator) {
++      separator.hidden = !can;
++    }
++  }
++
+   #findReplacementTab(tab, exclude = []) {
+     const excluded = new Set([tab, ...exclude]);
+-    return (
+-      this.gBrowser.visibleTabs.find(
+-        candidate =>
+-          candidate?.isConnected &&
+-          !excluded.has(candidate) &&
+-          !candidate.closing &&
+-          !candidate.hidden &&
+-          !candidate.selected &&
+-          candidate.group === tab.group &&
+-          !candidate.hasAttribute(ATTR_TAB_SUSPENDED) &&
+-          !candidate.hasAttribute("pending") &&
+-          candidate !== this.win.FirefoxViewHandler?.tab
+-      ) || null
++    const isUsable = candidate =>
++      candidate?.isConnected &&
++      !excluded.has(candidate) &&
++      !candidate.closing &&
++      !candidate.selected &&
++      candidate !== this.win.FirefoxViewHandler?.tab;
++    const isLoaded = candidate =>
++      !candidate.hasAttribute("pending") &&
++      !candidate.hasAttribute(ATTR_TAB_SUSPENDED);
++
++    const visible = [...this.gBrowser.visibleTabs].filter(
++      candidate => isUsable(candidate) && !candidate.hidden
+     );
++    const sameGroup = visible.filter(candidate => candidate.group === tab.group);
++    const pick =
++      sameGroup.find(isLoaded) ||
++      sameGroup[0] ||
++      visible.find(isLoaded) ||
++      visible[0];
++    if (pick) {
++      return pick;
++    }
++    const all = [...this.gBrowser.tabs].filter(isUsable);
++    return all.find(isLoaded) || all[0] || null;
+   }
+ 
+   canSuspendTab(tab, { manual = false, exclude = [] } = {}) {
+@@ -246,7 +795,10 @@ export class PersonalTabSuspensionManager {
+     if (isPrivateTab(tab) || lazy.PrivateBrowsingUtils.isBrowserPrivate(browser)) {
+       return false;
+     }
+-    if (this.protectPinned && (tab.pinned || tab.hasAttribute("personal-pinned"))) {
++    if (
++      !this.allowPinned &&
++      (tab.pinned || tab.hasAttribute("personal-pinned"))
++    ) {
+       return false;
+     }
+     if (tab.undiscardable) {
+@@ -256,7 +808,10 @@ export class PersonalTabSuspensionManager {
+     if (!/^(https?|file|ftp):/i.test(url)) {
+       return false;
+     }
+-    if (tab.soundPlaying || tab.hasAttribute("soundplaying")) {
++    if (
++      !this.allowAudio &&
++      (tab.soundPlaying || tab.hasAttribute("soundplaying"))
++    ) {
+       return false;
+     }
+     if (tab.pictureinpicture || tab.hasAttribute("pictureinpicture")) {
+@@ -283,7 +838,7 @@ export class PersonalTabSuspensionManager {
+       return false;
+     }
+     if (tab.selected) {
+-      if (!manual) {
++      if (!manual && !this.allowActive) {
+         return false;
+       }
+       if (!this.#findReplacementTab(tab, exclude)) {
+@@ -297,7 +852,29 @@ export class PersonalTabSuspensionManager {
+     if (!this.canSuspendTab(tab, { manual, exclude })) {
+       return false;
+     }
+-    if (tab.selected) {
++    const browser = tab.linkedBrowser;
++    const url = browser.currentURI?.spec || "";
++    const title = tab.label || url;
++
++    let contentState = null;
++    if (this.protectForms || this.keepYouTubeTime || this.restoreScroll) {
++      contentState = await this.#collectTabState(tab);
++    }
++    if (this.protectForms && contentState?.hasFormChanges) {
++      return false;
++    }
++    if (
++      !tab.isConnected ||
++      tab.closing ||
++      tab.hasAttribute(ATTR_TAB_SUSPENDED) ||
++      tab.hasAttribute("pending") ||
++      tab.hasAttribute("discarded")
++    ) {
++      return false;
++    }
++
++    const wasSelected = tab.selected;
++    if (wasSelected) {
+       const replacement = this.#findReplacementTab(tab, exclude);
+       if (!replacement) {
+         return false;
+@@ -307,6 +884,7 @@ export class PersonalTabSuspensionManager {
+         return false;
+       }
+     }
++
+     try {
+       await this.gBrowser.prepareDiscardBrowser(tab);
+     } catch (error) {
+@@ -321,6 +899,8 @@ export class PersonalTabSuspensionManager {
+     ) {
+       return false;
+     }
++
++    tab.personalSuspendNoRestoreScroll = !this.restoreScroll;
+     let discarded = false;
+     try {
+       discarded = this.gBrowser.discardBrowser(tab, {
+@@ -329,11 +909,25 @@ export class PersonalTabSuspensionManager {
+       });
+     } catch (error) {
+       discarded = false;
++    } finally {
++      delete tab.personalSuspendNoRestoreScroll;
+     }
+     if (!discarded) {
+       return false;
+     }
+     tab.setAttribute(ATTR_TAB_SUSPENDED, "true");
++    this._tabState.set(tab, {
++      url,
++      title,
++      scrollY: contentState?.scrollY || 0,
++      videoTime: contentState?.youtubeTime ?? null,
++      restoreScheduled: false,
++    });
++
++    if (wasSelected && this.keepSuspendedOnSelect) {
++      this.gBrowser.selectedTab = tab;
++    }
++    this.#updatePlaceholder();
+     return true;
+   }
+ 
+@@ -348,14 +942,33 @@ export class PersonalTabSuspensionManager {
+     return suspended;
+   }
+ 
++  async suspendActiveTab() {
++    const tab = this.gBrowser.selectedTab;
++    if (!tab) {
++      return false;
++    }
++    if (
++      tab.hasAttribute(ATTR_TAB_SUSPENDED) &&
++      tab.hasAttribute("pending")
++    ) {
++      return this.restoreTab(tab);
++    }
++    return this.suspendTab(tab, { manual: true });
++  }
++
+   async suspendInactiveTabs(now = Date.now()) {
+     if (!this.enabled || this.win.closed) {
+       return [];
+     }
+-    const timeoutMs = this.timeoutMinutes * 60 * 1000;
++    const timeoutMs = this.timeoutSeconds * 1000;
++    const userIdle = this.getIdleTimeMs() >= timeoutMs;
+     const candidates = [];
+     for (const tab of this.gBrowser.tabs) {
+-      if (now - tab.lastAccessed < timeoutMs) {
++      if (tab.selected) {
++        if (!this.allowActive || !userIdle) {
++          continue;
++        }
++      } else if (now - tab.lastAccessed < timeoutMs) {
+         continue;
+       }
+       if (!this.canSuspendTab(tab)) {
+diff --git a/browser/components/personal/content/personal-tabs.css b/browser/components/personal/content/personal-tabs.css
+index cdfc0a79030b..2285b0ccd032 100644
+--- a/browser/components/personal/content/personal-tabs.css
++++ b/browser/components/personal/content/personal-tabs.css
+@@ -126,6 +126,91 @@
+ }
+ 
+ /* Personal browser: suspended (discarded) tabs. */
++#tabbrowser-tabbox {
++  position: relative;
++}
++
++#personal-tab-suspend-placeholder {
++  position: absolute;
++  inset: 0;
++  z-index: 5;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  padding: 24px;
++  box-sizing: border-box;
++  background-color: Canvas;
++  color: CanvasText;
++  cursor: pointer;
++  outline: none;
++  user-select: none;
++}
++
++#personal-tab-suspend-placeholder[hidden] {
++  display: none !important;
++}
++
++#personal-tab-suspend-placeholder:focus-visible .personal-suspend-placeholder-card {
++  outline: 2px solid AccentColor;
++  outline-offset: 4px;
++}
++
++.personal-suspend-placeholder-card {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  gap: 8px;
++  max-width: min(560px, 100%);
++  padding: 28px 36px;
++  border-radius: 14px;
++  background-color: color-mix(in srgb, CanvasText 5%, Canvas);
++  border: 1px solid color-mix(in srgb, CanvasText 12%, transparent);
++  text-align: center;
++}
++
++.personal-suspend-placeholder-icon {
++  width: 48px;
++  height: 48px;
++  margin-bottom: 6px;
++  background-image: url("chrome://browser/content/personal/personal-suspended.svg");
++  background-repeat: no-repeat;
++  background-position: center;
++  background-size: 48px 48px;
++  -moz-context-properties: fill;
++  fill: currentColor;
++  opacity: 0.75;
++}
++
++.personal-suspend-placeholder-heading {
++  font-size: 20px;
++  font-weight: 600;
++}
++
++.personal-suspend-placeholder-tab-title {
++  max-width: 100%;
++  font-size: 15px;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.personal-suspend-placeholder-url {
++  max-width: 100%;
++  font-size: 13px;
++  opacity: 0.7;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.personal-suspend-placeholder-hint {
++  margin-top: 12px;
++  padding: 6px 14px;
++  border-radius: 999px;
++  background-color: color-mix(in srgb, currentColor 10%, transparent);
++  font-size: 13px;
++}
++
+ .tabbrowser-tab[personal-suspended] .tab-icon-image {
+   opacity: 0.5;
+   filter: grayscale(100%);
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 1d130ef27d87..9136ebcc255c 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -5,6 +5,7 @@
+ browser.jar:
+   content/browser/personal/personal-tab-groups.mjs       (content/personal-tab-groups.mjs)
+   content/browser/personal/personal-tab-suspension.mjs   (content/personal-tab-suspension.mjs)
++  content/browser/personal/personal-tab-suspension-data.mjs (content/personal-tab-suspension-data.mjs)
+   content/browser/personal/personal-suspended.svg        (content/personal-suspended.svg)
+   content/browser/personal/personal-containers.mjs       (content/personal-containers.mjs)
+   content/browser/personal/personal-private-tabs.mjs     (content/personal-private-tabs.mjs)
+diff --git a/browser/components/personal/moz.build b/browser/components/personal/moz.build
+index ff5adc329fe1..cf5019e55f97 100644
+--- a/browser/components/personal/moz.build
++++ b/browser/components/personal/moz.build
+@@ -10,6 +10,8 @@ JAR_MANIFESTS += ["jar.mn"]
+ MOZ_SRC_FILES += [
+     "actors/PersonalMouseGesturesChild.sys.mjs",
+     "actors/PersonalMouseGesturesParent.sys.mjs",
++    "actors/PersonalTabSuspensionChild.sys.mjs",
++    "actors/PersonalTabSuspensionParent.sys.mjs",
+     "actors/PersonalYandexAuthChild.sys.mjs",
+     "actors/PersonalYandexAuthParent.sys.mjs",
+ ]
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index e350a629dfa5..cd921bf19506 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -24,6 +24,21 @@ import {
+   PREF_GESTURES_TRAIL_THICKNESS,
+   serializeGestureMap,
+ } from "chrome://browser/content/personal/personal-gestures-data.mjs";
++import {
++  DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS,
++  normalizeTabSuspendTimeout,
++  PREF_TAB_SUSPEND_ALLOW_ACTIVE,
++  PREF_TAB_SUSPEND_ALLOW_AUDIO,
++  PREF_TAB_SUSPEND_ALLOW_PINNED,
++  PREF_TAB_SUSPEND_ENABLED,
++  PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
++  PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
++  PREF_TAB_SUSPEND_PROTECT_FORMS,
++  PREF_TAB_SUSPEND_RESTORE_SCROLL,
++  PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
++  TAB_SUSPEND_TIMEOUTS_SECONDS,
++} from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
++
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-width-slider.mjs";
+ // eslint-disable-next-line import-x/no-unassigned-import
+@@ -33,6 +48,23 @@ import "chrome://browser/content/preferences/widgets/nimbus-fox-thickness-slider
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-color-picker.mjs";
+ 
++const TAB_SUSPEND_TIMEOUT_L10N_IDS = new Map([
++  [15, "personal-tab-suspend-timeout-15s"],
++  [30, "personal-tab-suspend-timeout-30s"],
++  [60, "personal-tab-suspend-timeout-1m"],
++  [120, "personal-tab-suspend-timeout-2m"],
++  [300, "personal-tab-suspend-timeout-5m"],
++  [600, "personal-tab-suspend-timeout-10m"],
++  [900, "personal-tab-suspend-timeout-15m"],
++  [1800, "personal-tab-suspend-timeout-30m"],
++  [3600, "personal-tab-suspend-timeout-1h"],
++  [7200, "personal-tab-suspend-timeout-2h"],
++  [14400, "personal-tab-suspend-timeout-4h"],
++  [28800, "personal-tab-suspend-timeout-8h"],
++  [43200, "personal-tab-suspend-timeout-12h"],
++  [86400, "personal-tab-suspend-timeout-24h"],
++]);
++
+ const PERSONAL_UI_FONT_SIZES = [10, 11, 12, 13, 14, 15, 16];
+ 
+ const TAB_MIN_WIDTH_PREF = "browser.tabs.tabMinWidth";
+@@ -41,27 +73,18 @@ const TAB_MIN_WIDTH_NO_SHRINK = 225;
+ const TAB_MIN_WIDTH_MIN = 50;
+ const TAB_MIN_WIDTH_MAX = 225;
+ 
+-const PREF_TAB_SUSPEND_ENABLED = "browser.personal.tabs.suspend.enabled";
+-const PREF_TAB_SUSPEND_TIMEOUT =
+-  "browser.personal.tabs.suspend.timeoutMinutes";
+-const PREF_TAB_SUSPEND_PROTECT_PINNED =
+-  "browser.personal.tabs.suspend.protectPinned";
+-const TAB_SUSPEND_TIMEOUT_DEFAULT = 30;
+-const TAB_SUSPEND_TIMEOUTS = [5, 15, 30, 60];
+-
+-function normalizeTabSuspendTimeout(value) {
+-  const minutes = Number.parseInt(value, 10);
+-  return TAB_SUSPEND_TIMEOUTS.includes(minutes)
+-    ? minutes
+-    : TAB_SUSPEND_TIMEOUT_DEFAULT;
+-}
+-
+ Preferences.addAll([
+   { id: "browser.personal.tabs.style", type: "string" },
+   { id: "browser.personal.tabs.protectPinned", type: "bool" },
+   { id: PREF_TAB_SUSPEND_ENABLED, type: "bool" },
+-  { id: PREF_TAB_SUSPEND_TIMEOUT, type: "int" },
+-  { id: PREF_TAB_SUSPEND_PROTECT_PINNED, type: "bool" },
++  { id: PREF_TAB_SUSPEND_TIMEOUT_SECONDS, type: "int" },
++  { id: PREF_TAB_SUSPEND_ALLOW_ACTIVE, type: "bool" },
++  { id: PREF_TAB_SUSPEND_ALLOW_PINNED, type: "bool" },
++  { id: PREF_TAB_SUSPEND_ALLOW_AUDIO, type: "bool" },
++  { id: PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT, type: "bool" },
++  { id: PREF_TAB_SUSPEND_RESTORE_SCROLL, type: "bool" },
++  { id: PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME, type: "bool" },
++  { id: PREF_TAB_SUSPEND_PROTECT_FORMS, type: "bool" },
+   { id: TAB_MIN_WIDTH_PREF, type: "int" },
+   { id: "browser.tabs.insertAfterCurrent", type: "bool" },
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+@@ -114,17 +137,21 @@ Preferences.addSetting({
+   pref: PREF_TAB_SUSPEND_ENABLED,
+ });
+ 
+-const TAB_SUSPEND_DEP_IDS = ["nimbusFoxTabSuspendEnabled"];
+-const tabSuspendDependentsDisabled = ({ nimbusFoxTabSuspendEnabled }) =>
++const TAB_SUSPEND_AUTO_DEP_IDS = ["nimbusFoxTabSuspendEnabled"];
++const tabSuspendAutoDependentsDisabled = ({ nimbusFoxTabSuspendEnabled }) =>
+   !nimbusFoxTabSuspendEnabled.value;
+ 
+ Preferences.addSetting({
+   id: "nimbusFoxTabSuspendTimeout",
+-  pref: PREF_TAB_SUSPEND_TIMEOUT,
+-  deps: TAB_SUSPEND_DEP_IDS,
+-  disabled: tabSuspendDependentsDisabled,
++  pref: PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
++  deps: TAB_SUSPEND_AUTO_DEP_IDS,
++  disabled: tabSuspendAutoDependentsDisabled,
+   get(value) {
+-    return String(normalizeTabSuspendTimeout(value ?? TAB_SUSPEND_TIMEOUT_DEFAULT));
++    return String(
++      normalizeTabSuspendTimeout(
++        value ?? DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS
++      )
++    );
+   },
+   set(value) {
+     return normalizeTabSuspendTimeout(value);
+@@ -132,10 +159,40 @@ Preferences.addSetting({
+ });
+ 
+ Preferences.addSetting({
+-  id: "nimbusFoxTabSuspendProtectPinned",
+-  pref: PREF_TAB_SUSPEND_PROTECT_PINNED,
+-  deps: TAB_SUSPEND_DEP_IDS,
+-  disabled: tabSuspendDependentsDisabled,
++  id: "nimbusFoxTabSuspendAllowActive",
++  pref: PREF_TAB_SUSPEND_ALLOW_ACTIVE,
++  deps: TAB_SUSPEND_AUTO_DEP_IDS,
++  disabled: tabSuspendAutoDependentsDisabled,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendAllowPinned",
++  pref: PREF_TAB_SUSPEND_ALLOW_PINNED,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendAllowAudio",
++  pref: PREF_TAB_SUSPEND_ALLOW_AUDIO,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendKeepOnSelect",
++  pref: PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendRestoreScroll",
++  pref: PREF_TAB_SUSPEND_RESTORE_SCROLL,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendKeepYouTubeTime",
++  pref: PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendProtectForms",
++  pref: PREF_TAB_SUSPEND_PROTECT_FORMS,
+ });
+ 
+ Preferences.addSetting({
+@@ -424,28 +481,50 @@ SettingGroupManager.registerGroups({
+         id: "nimbusFoxTabSuspendTimeout",
+         l10nId: "personal-nimbusfox-tab-suspend-timeout",
+         control: "moz-select",
+-        options: [
+-          {
+-            value: "5",
+-            l10nId: "personal-tab-suspend-timeout-5",
+-          },
+-          {
+-            value: "15",
+-            l10nId: "personal-tab-suspend-timeout-15",
+-          },
+-          {
+-            value: "30",
+-            l10nId: "personal-tab-suspend-timeout-30",
+-          },
+-          {
+-            value: "60",
+-            l10nId: "personal-tab-suspend-timeout-60",
+-          },
+-        ],
++        options: TAB_SUSPEND_TIMEOUTS_SECONDS.map(value => ({
++          value: String(value),
++          l10nId: TAB_SUSPEND_TIMEOUT_L10N_IDS.get(value),
++        })),
++      },
++      {
++        id: "nimbusFoxTabSuspendAllowActive",
++        l10nId: "personal-nimbusfox-tab-suspend-allow-active",
++        control: "moz-checkbox",
++      },
++      {
++        id: "nimbusFoxTabSuspendAllowPinned",
++        l10nId: "personal-nimbusfox-tab-suspend-allow-pinned",
++        control: "moz-checkbox",
++      },
++      {
++        id: "nimbusFoxTabSuspendAllowAudio",
++        l10nId: "personal-nimbusfox-tab-suspend-allow-audio",
++        control: "moz-checkbox",
++      },
++      {
++        id: "nimbusFoxTabSuspendKeepOnSelect",
++        l10nId: "personal-nimbusfox-tab-suspend-keep-on-select",
++        control: "moz-checkbox",
++      },
++    ],
++  },
++  nimbusFoxTabSuspendExtra: {
++    l10nId: "personal-nimbusfox-tab-suspend-extra-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxTabSuspendRestoreScroll",
++        l10nId: "personal-nimbusfox-tab-suspend-restore-scroll",
++        control: "moz-checkbox",
++      },
++      {
++        id: "nimbusFoxTabSuspendKeepYouTubeTime",
++        l10nId: "personal-nimbusfox-tab-suspend-keep-youtube-time",
++        control: "moz-checkbox",
+       },
+       {
+-        id: "nimbusFoxTabSuspendProtectPinned",
+-        l10nId: "personal-nimbusfox-tab-suspend-protect-pinned",
++        id: "nimbusFoxTabSuspendProtectForms",
++        l10nId: "personal-nimbusfox-tab-suspend-protect-forms",
+         control: "moz-checkbox",
+       },
+     ],
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index 091c17025b81..bc69b65b2512 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -404,6 +404,7 @@ const CONFIG_PANES = Object.freeze({
+       "nimbusFoxTabs",
+       "nimbusFoxTabBehavior",
+       "nimbusFoxTabSuspend",
++      "nimbusFoxTabSuspendExtra",
+       "nimbusFoxTopBar",
+       "nimbusFoxVideo",
+       "nimbusFoxGestures",
+diff --git a/browser/components/sessionstore/SessionStore.sys.mjs b/browser/components/sessionstore/SessionStore.sys.mjs
+index eb700eb3d347..2766daed6a8c 100644
+--- a/browser/components/sessionstore/SessionStore.sys.mjs
++++ b/browser/components/sessionstore/SessionStore.sys.mjs
+@@ -3033,8 +3033,11 @@ class _SessionStore {
+     browser.addEventListener("oop-browser-crashed", this);
+     browser.addEventListener("oop-browser-buildid-mismatch", this);
+ 
++    let keepSuspended = this.#shouldKeepSuspendedTab(aTab);
++
+     // Only restore if browser has been lazy.
+     if (
++      !keepSuspended &&
+       TAB_LAZY_STATES.has(aTab) &&
+       !TAB_STATE_FOR_BROWSER.has(browser) &&
+       lazy.TabStateCache.get(browser.permanentKey)
+@@ -3044,7 +3047,10 @@ class _SessionStore {
+     }
+ 
+     // The browser has been inserted now, so lazy data is no longer relevant.
+-    TAB_LAZY_STATES.delete(aTab);
++    // Keep it for suspended tabs that must stay unloaded until clicked.
++    if (!keepSuspended) {
++      TAB_LAZY_STATES.delete(aTab);
++    }
+   }
+ 
+   /**
+@@ -3296,6 +3302,14 @@ class _SessionStore {
+       return;
+     }
+ 
++    if (aTab.personalSuspendNoRestoreScroll) {
++      try {
++        lazy.TabStateCache.update(browser.permanentKey, { scroll: null });
++      } catch (error) {
++        // Best-effort: native scroll restore will be skipped if possible.
++      }
++    }
++
+     this.#cleanUpRemovedBrowser(aTab);
+ 
+     aTab.setAttribute("pending", "true");
+@@ -3523,10 +3537,32 @@ class _SessionStore {
+   /**
+    * @param {MozTabbrowserTab} tab
+    */
+-  #maybeRestoreTabContent(tab) {
++  #shouldKeepSuspendedTab(tab) {
++    try {
++      return (
++        tab.hasAttribute("personal-suspended") &&
++        Services.prefs.getBoolPref(
++          "browser.personal.tabs.suspend.keepSuspendedOnSelect",
++          false
++        )
++      );
++    } catch (error) {
++      return false;
++    }
++  }
++
++  /**
++   * @param {MozTabbrowserTab} tab
++   * @param {object} [options]
++   * @param {boolean} [options.force]
++   */
++  #maybeRestoreTabContent(tab, { force = false } = {}) {
+     let browser = tab.linkedBrowser;
+ 
+     if (TAB_STATE_FOR_BROWSER.get(browser) == TAB_STATE_NEEDS_RESTORE) {
++      if (!force && this.#shouldKeepSuspendedTab(tab)) {
++        return;
++      }
+       // If BROWSER_STATE is still available for the browser and it is
+       // If __SS_restoreState is still on the browser and it is
+       // TAB_STATE_NEEDS_RESTORE, then we haven't restored this tab yet.
+@@ -3544,6 +3580,38 @@ class _SessionStore {
+     }
+   }
+ 
++  /**
++   * Restores a tab that was kept suspended when selected.
++   *
++   * @param {MozTabbrowserTab} aTab
++   * @returns {boolean} Whether restoration was started.
++   */
++  restoreSuspendedTab(aTab) {
++    if (!aTab?.isConnected || aTab.closing) {
++      return false;
++    }
++    let browser = aTab.linkedBrowser;
++    if (!browser) {
++      return false;
++    }
++    if (TAB_STATE_FOR_BROWSER.get(browser) == TAB_STATE_NEEDS_RESTORE) {
++      TAB_LAZY_STATES.delete(aTab);
++      this.#restoreTabContent(aTab);
++      return true;
++    }
++    if (
++      TAB_LAZY_STATES.has(aTab) &&
++      lazy.TabStateCache.get(browser.permanentKey)
++    ) {
++      let tabState = lazy.TabState.clone(aTab, TAB_CUSTOM_VALUES.get(aTab));
++      TAB_LAZY_STATES.delete(aTab);
++      this.#restoreTab(aTab, tabState);
++      this.#maybeRestoreTabContent(aTab, { force: true });
++      return true;
++    }
++    return false;
++  }
++
+   /**
+    * @param {BrowserWindow} aWindow
+    * @param {MozTabbrowserTab} aTab
+@@ -6781,6 +6849,17 @@ class _SessionStore {
+     let tabbrowser = window.gBrowser;
+     let forceOnDemand = options.forceOnDemand;
+ 
++    if (
++      tabData.scroll &&
++      tab.hasAttribute("personal-suspended") &&
++      !Services.prefs.getBoolPref(
++        "browser.personal.tabs.suspend.restoreScroll",
++        true
++      )
++    ) {
++      delete tabData.scroll;
++    }
++
+     let willRestoreImmediately =
+       options.restoreImmediately ||
+       tabbrowser.selectedBrowser == browser ||
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 8ef6f9f3d8c3..5cca8373bb06 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -137,24 +137,65 @@ personal-nimbusfox-tabs-protect-pinned =
+     .description = Do not close pinned tabs (regular and in groups) with the mouse wheel or Ctrl+W. Unpin them to close.
+ personal-nimbusfox-tab-suspend-group =
+     .label = Suspend tabs
+-    .description = Unloads inactive tabs from memory to save RAM. Changes apply immediately.
++    .description = Unloads tabs from memory to save RAM. Changes apply immediately.
+ personal-nimbusfox-tab-suspend-enabled =
+     .label = Suspend inactive tabs
+-    .description = Automatically unloads inactive tabs after the selected time. Active, loading, playing media, picture-in-picture, sharing, private and protected pinned tabs are never suspended. Click a tab to restore it.
++    .description = Automatically unloads inactive tabs after the selected time. Loading tabs, picture-in-picture, sharing and private tabs are never suspended; the rest is configurable below.
+ personal-nimbusfox-tab-suspend-timeout =
+     .label = Inactivity time
+-    .description = How many minutes an inactive tab waits before being suspended.
+-personal-tab-suspend-timeout-5 =
++    .description = How long an inactive tab waits before being suspended.
++personal-tab-suspend-timeout-15s =
++    .label = 15 seconds
++personal-tab-suspend-timeout-30s =
++    .label = 30 seconds
++personal-tab-suspend-timeout-1m =
++    .label = 1 minute
++personal-tab-suspend-timeout-2m =
++    .label = 2 minutes
++personal-tab-suspend-timeout-5m =
+     .label = 5 minutes
+-personal-tab-suspend-timeout-15 =
++personal-tab-suspend-timeout-10m =
++    .label = 10 minutes
++personal-tab-suspend-timeout-15m =
+     .label = 15 minutes
+-personal-tab-suspend-timeout-30 =
++personal-tab-suspend-timeout-30m =
+     .label = 30 minutes
+-personal-tab-suspend-timeout-60 =
++personal-tab-suspend-timeout-1h =
+     .label = 1 hour
+-personal-nimbusfox-tab-suspend-protect-pinned =
+-    .label = Leave pinned tabs alone
+-    .description = Pinned tabs (regular and in groups) are never suspended.
++personal-tab-suspend-timeout-2h =
++    .label = 2 hours
++personal-tab-suspend-timeout-4h =
++    .label = 4 hours
++personal-tab-suspend-timeout-8h =
++    .label = 8 hours
++personal-tab-suspend-timeout-12h =
++    .label = 12 hours
++personal-tab-suspend-timeout-24h =
++    .label = 24 hours
++personal-nimbusfox-tab-suspend-allow-active =
++    .label = Suspend active tabs
++    .description = Allow suspending the active tab too when the computer has been idle for the selected time. Focus switches to another tab first.
++personal-nimbusfox-tab-suspend-allow-pinned =
++    .label = Suspend pinned tabs
++    .description = Allow suspending pinned tabs (regular and in groups).
++personal-nimbusfox-tab-suspend-allow-audio =
++    .label = Suspend tabs playing audio
++    .description = Allow suspending tabs that are playing audio. Playback stops until the tab is restored.
++personal-nimbusfox-tab-suspend-keep-on-select =
++    .label = Do not activate a tab when switching to it
++    .description = When a suspended tab is selected, keep it unloaded and show a placeholder instead. Click the page to restore it.
++personal-nimbusfox-tab-suspend-extra-group =
++    .label = Suspending tabs — advanced
++    .description = What to save and restore when suspending tabs.
++personal-nimbusfox-tab-suspend-restore-scroll =
++    .label = Restore scroll position
++    .description = Return the page to the same scroll position after restoring the tab.
++personal-nimbusfox-tab-suspend-keep-youtube-time =
++    .label = Save YouTube timestamp
++    .description = Remember the video position on YouTube and return to it after restoring the tab.
++personal-nimbusfox-tab-suspend-protect-forms =
++    .label = Do not suspend tabs with unsaved forms
++    .description = Skip tabs that contain changed but unsubmitted input fields.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips, and address bar display.
+@@ -453,6 +494,9 @@ personal-sync-error-not-ready = Sync is still starting.
+ personal-toolbar-button-new-private-tab =
+     .label = New private tab
+     .tooltiptext = Open a new private tab
++personal-toolbar-button-suspend-tab =
++    .label = Suspend tab
++    .tooltiptext = Suspend the active tab
+ personal-appmenuitem-new-private-tab =
+     .label = New private tab
+ personal-menu-file-new-private-tab =
+@@ -477,6 +521,8 @@ personal-tab-context-suspend =
+ personal-tab-context-suspend-selected =
+     .label = Suspend Selected Tabs
+ personal-tab-suspended-tooltip = Suspended — click to restore
++personal-tab-suspend-placeholder-title = Tab suspended
++personal-tab-suspend-placeholder-hint = Click to restore
+ personal-private-tab-info-panel-title = You’re in a Private Tab
+ personal-about-private-browsing-subheader = We’ll erase every search and sign-in when you close all your Private Tabs and Windows. { -brand-short-name }’s built-in protections are on here too, like blocking trackers.
+ personal-about-private-browsing-body = Closing all your Private Tabs and Windows deletes your cookies, history, and site data.
+diff --git a/browser/themes/shared/toolbarbutton-icons.css b/browser/themes/shared/toolbarbutton-icons.css
+index 18d308a1e192..8cc30de50274 100644
+--- a/browser/themes/shared/toolbarbutton-icons.css
++++ b/browser/themes/shared/toolbarbutton-icons.css
+@@ -126,6 +126,12 @@ toolbar .toolbarbutton-1 {
+   list-style-image: url("chrome://browser/skin/privateBrowsing.svg");
+ }
+ 
++#personal-suspend-tab-button {
++  list-style-image: url("chrome://browser/content/personal/personal-suspended.svg");
++  -moz-context-properties: fill;
++  fill: currentColor;
++}
++
+ #find-button {
+   list-style-image: url("chrome://global/skin/icons/search-glass.svg");
+ }

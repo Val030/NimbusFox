@@ -1,0 +1,28 @@
+From bf58ddf4e8d7c813668b152e5d6de72f80f3ccc1 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 14:25:06 +0300
+Subject: [PATCH 004/158] Stage 1: hide synced tabs sidebar when accounts are
+ disabled
+
+---
+ browser/components/sidebar/browser-sidebar.js | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/browser/components/sidebar/browser-sidebar.js b/browser/components/sidebar/browser-sidebar.js
+index 6d99d798528a..007b77c89677 100644
+--- a/browser/components/sidebar/browser-sidebar.js
++++ b/browser/components/sidebar/browser-sidebar.js
+@@ -300,6 +300,13 @@ var SidebarController = {
+       });
+     }
+ 
++    if (
++      this._sidebars.has("viewTabsSidebar") &&
++      !Services.prefs.getBoolPref("identity.fxaccounts.enabled", false)
++    ) {
++      this._sidebars.delete("viewTabsSidebar");
++    }
++
+     return this._sidebars;
+   },
+ 

@@ -1,0 +1,765 @@
+From 1e123fd07d54dbc42917ad0ec88f1137c6709be8 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 23 Dec 2026 21:32:12 +0300
+Subject: [PATCH 094/158] Collapse folders like tabs during drag and open new
+ tabs outside folders
+
+---
+ .../personal/content/personal-groups-ui.mjs   |  23 +-
+ .../personal/content/personal-groups.css      |   6 +-
+ .../personal/content/personal-tab-groups.mjs  | 132 ++++++++--
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |  79 +++++-
+ .../tabbrowser/content/drag-and-drop.mjs      | 232 +++++++++++++++++-
+ .../components/tabbrowser/content/tabs.mjs    |  22 +-
+ 6 files changed, 443 insertions(+), 51 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index f408d1bb1d3a..4d3442885a3b 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -119,7 +119,7 @@ export class PersonalGroupsUI {
+     this._stackHeaders = new Map();
+     this._stackMemberTabs = new Set();
+     this._dragCollapsedStacks = new Set();
+-    this._dragHiddenStacks = new Set();
++    this._tabDragCollapsedStacks = new Set();
+     this._stackPress = null;
+     this._stackDropIndicator = null;
+     this._suppressStackClick = null;
+@@ -2746,7 +2746,7 @@ export class PersonalGroupsUI {
+     const memberTabs = new Set();
+     const expectedHeaders = new Set();
+     const tempCollapsed = this._dragCollapsedStacks;
+-    const tempHidden = this._dragHiddenStacks;
++    const tabCollapsed = this._tabDragCollapsedStacks;
+     for (const group of gBrowser.tabGroups || []) {
+       if (!group?.isConnected) {
+         continue;
+@@ -2767,11 +2767,10 @@ export class PersonalGroupsUI {
+           header = this.#createStackHeader();
+           this._stackHeaders.set(key, header);
+         }
+-        const hiddenDuringTabDrag = Boolean(tempHidden?.has(key));
+         const collapsed =
+           Boolean(stack.collapsed) ||
+           Boolean(tempCollapsed?.has(key)) ||
+-          hiddenDuringTabDrag;
++          Boolean(tabCollapsed?.has(key));
+         const label =
+           stack.label || this.manager.defaultStackLabel || "Folder";
+         const color = stack.color || "blue";
+@@ -2787,9 +2786,7 @@ export class PersonalGroupsUI {
+               : "personal-stack-header-expanded"
+           }${hasTabs ? "" : " personal-stack-header-empty"}${
+             unnamed ? " personal-stack-header-unnamed" : ""
+-          }${dragging ? " personal-stack-header-dragging" : ""}${
+-            hiddenDuringTabDrag ? " personal-stack-header-drag-hidden" : ""
+-          }`;
++          }${dragging ? " personal-stack-header-dragging" : ""}`;
+         header.dataset.groupId = group.id;
+         header.dataset.stackId = stack.id;
+         header.dataset.color = color;
+@@ -3306,28 +3303,28 @@ export class PersonalGroupsUI {
+     const groupsToCollapse = sourceGroup?.isConnected
+       ? [sourceGroup]
+       : [this.manager.activeGroup].filter(group => group?.isConnected);
+-    const hidden = new Set();
++    const collapsed = new Set();
+     for (const group of groupsToCollapse) {
+       for (const stack of this.manager.getStacks?.(group) || []) {
+         if (group === sourceGroup && stack.id === sourceStackId) {
+           continue;
+         }
+-        hidden.add(`${group.id}:${stack.id}`);
++        collapsed.add(`${group.id}:${stack.id}`);
+       }
+     }
+-    if (!this._dragHiddenStacks.size && !hidden.size) {
++    if (!this._tabDragCollapsedStacks.size && !collapsed.size) {
+       return;
+     }
+-    this._dragHiddenStacks = hidden;
++    this._tabDragCollapsedStacks = collapsed;
+     this.#renderStackHeaders();
+     this.scheduleUpdate();
+   }
+ 
+   #endTabDragCollapse() {
+-    if (!this._dragHiddenStacks?.size) {
++    if (!this._tabDragCollapsedStacks?.size) {
+       return;
+     }
+-    this._dragHiddenStacks.clear();
++    this._tabDragCollapsedStacks.clear();
+     this.#renderStackHeaders();
+     this.scheduleUpdate();
+   }
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index b929c9c8ad80..aa03622ec7c7 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1664,8 +1664,10 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   opacity: 0.68;
+ }
+ 
+-tab-group > .personal-stack-header.personal-stack-header-drag-hidden {
+-  display: none !important;
++#tabbrowser-tabs[movingtab] .personal-stack-header,
++.personal-stack-header[tabdrop-samewindow] {
++  transition: var(--tab-dragover-transition);
++  will-change: transform;
+ }
+ 
+ .personal-stack-drop-indicator {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 0dc67ead98db..3c41aa1e9037 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -1066,6 +1066,65 @@ class PersonalTabGroupsManager {
+     return true;
+   }
+ 
++  syncEmptyStackSlotsFromDom() {
++    let changed = false;
++    for (const group of gBrowser.tabGroups) {
++      if (!group?.isConnected) {
++        continue;
++      }
++      const headers = new Map();
++      for (const child of group.children) {
++        if (
++          child.classList?.contains("personal-stack-header") &&
++          child.dataset.stackId
++        ) {
++          headers.set(child.dataset.stackId, child);
++        }
++      }
++      if (!headers.size) {
++        continue;
++      }
++      const stacks = readGroupStacks(group);
++      let groupChanged = false;
++      for (let index = 0; index < stacks.length; index++) {
++        const stack = stacks[index];
++        const header = headers.get(stack.id);
++        if (!header || getTabsForStack(group, stack.id).length) {
++          continue;
++        }
++        let slot = 0;
++        for (const child of group.children) {
++          if (child === header) {
++            break;
++          }
++          if (child.matches?.(".tabbrowser-tab")) {
++            if (!child.pinned && !child.hasAttribute(PERSONAL_PINNED)) {
++              slot++;
++            }
++          } else if (child.localName === "tab-split-view-wrapper") {
++            slot += child.tabs.filter(
++              tab => !tab.pinned && !tab.hasAttribute(PERSONAL_PINNED)
++            ).length;
++          }
++        }
++        if (stack.slot === slot) {
++          continue;
++        }
++        stacks[index] = normalizeStack({ ...stack, slot });
++        groupChanged = true;
++      }
++      if (groupChanged) {
++        writeGroupStacks(group, stacks);
++        changed = true;
++      }
++    }
++    if (changed) {
++      this.sync?.notifyLocalChange();
++      this.ui?.scheduleUpdate();
++    }
++    return changed;
++  }
++
+   moveStackBeforeNode(group, stackId, referenceNode = null) {
+     const stack = lookupStackById(group, stackId);
+     if (!group?.isConnected || !stack) {
+@@ -1224,11 +1283,25 @@ class PersonalTabGroupsManager {
+     this.#notifyStacksChanged(group);
+   }
+ 
+-  #maybeJoinNewTabToStack(newTab, previousSelectedTab, group) {
+-    if (!newTab?.isConnected || !group?.isConnected) {
++  #placeNewTabOutsideStack(newTab, previousSelectedTab, group) {
++    if (
++      !newTab?.isConnected ||
++      !group?.isConnected ||
++      newTab.group !== group ||
++      !isStackableTab(newTab) ||
++      !isStackableTab(previousSelectedTab)
++    ) {
+       return;
+     }
+-    if (newTab.group && newTab.group !== group) {
++    const stackId = getTabStackId(previousSelectedTab);
++    const stack = stackId ? lookupStackById(group, stackId) : null;
++    if (!stack) {
++      return;
++    }
++    const members = getTabsForStack(group, stack.id).filter(
++      tab => tab !== newTab && tab.parentNode === group
++    );
++    if (!members.length) {
+       return;
+     }
+     let insertAfterCurrent = false;
+@@ -1240,31 +1313,40 @@ class PersonalTabGroupsManager {
+     } catch (error) {
+       insertAfterCurrent = false;
+     }
+-    const previousStackId =
+-      insertAfterCurrent && previousSelectedTab?.group === group
+-        ? getTabStackId(previousSelectedTab)
+-        : "";
+-    const stack = previousStackId
+-      ? lookupStackById(group, previousStackId)
+-      : null;
++    const header = [...group.children].find(
++      child =>
++        child.classList?.contains("personal-stack-header") &&
++        child.dataset.stackId === stack.id
++    );
++    const last = members[members.length - 1];
++    let insideFolder = false;
+     if (
+-      !stack ||
+-      !isStackableTab(newTab) ||
+-      !isStackableTab(previousSelectedTab)
++      header?.parentNode === group &&
++      last?.parentNode === group &&
++      newTab.parentNode === group
+     ) {
++      insideFolder =
++        Boolean(
++          header.compareDocumentPosition(newTab) &
++            Node.DOCUMENT_POSITION_FOLLOWING
++        ) &&
++        Boolean(
++          newTab.compareDocumentPosition(last) &
++            Node.DOCUMENT_POSITION_FOLLOWING
++        );
++    }
++    if (!insertAfterCurrent && !insideFolder) {
+       return;
+     }
+-    setTabStackId(newTab, stack.id);
+-    queueMicrotask(() => {
+-      if (!this.initialized || !group.isConnected || !newTab.isConnected) {
+-        return;
+-      }
+-      if (newTab.group !== group || !isStackableTab(newTab)) {
+-        setTabStackId(newTab, "");
+-      } else {
+-        this.#ensureStackContiguous(group, stack.id);
+-      }
+-      this.#notifyStacksChanged(group);
++    if (getTabStackId(newTab)) {
++      setTabStackId(newTab, "");
++    }
++    if (newTab.previousSibling === last) {
++      return;
++    }
++    const reference = last.nextSibling;
++    gBrowser.handleTabMove(newTab, () => {
++      group.insertBefore(newTab, reference);
+     });
+   }
+ 
+@@ -1872,7 +1954,7 @@ class PersonalTabGroupsManager {
+           targetGroup?.isConnected &&
+           previousSelectedTab?.group === targetGroup
+         ) {
+-          this.#maybeJoinNewTabToStack(
++          this.#placeNewTabOutsideStack(
+             newTab,
+             previousSelectedTab,
+             targetGroup
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 382d2f27f40e..f27b1c76fa77 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4163,6 +4163,24 @@ export class Tabbrowser {
+       return this.tabs.length;
+     }
+     let element = this.tabContainer.dragAndDropElements[elementIndex];
++    if (Tabbrowser.isPersonalStackHeader(element)) {
++      let group = element.parentNode;
++      let before = 0;
++      for (let child of group.children) {
++        if (child === element) {
++          break;
++        }
++        if (Tabbrowser.isTab(child)) {
++          before++;
++        } else if (Tabbrowser.isSplitViewWrapper(child)) {
++          before += child.tabs.length;
++        }
++      }
++      let groupTabs = group.tabs || [];
++      return groupTabs.length
++        ? groupTabs[0].index + before
++        : this.tabs.length;
++    }
+     if (Tabbrowser.isTabGroupLabel(element)) {
+       element = element.group.tabs[0];
+     }
+@@ -5743,7 +5761,12 @@ export class Tabbrowser {
+ 
+     this.tabContainer._invalidateCachedTabs();
+ 
+-    if (tabGroup) {
++    if (
++      Tabbrowser.isPersonalStackHeader(itemAfter) &&
++      (!tabGroup || tabGroup === itemAfter.parentNode)
++    ) {
++      itemAfter.parentNode.insertBefore(tab, itemAfter);
++    } else if (tabGroup) {
+       if (
+         (Tabbrowser.isTab(itemAfter) ||
+           Tabbrowser.isSplitViewWrapper(itemAfter)) &&
+@@ -5785,6 +5808,7 @@ export class Tabbrowser {
+       tab.group.collapsed = false;
+     }
+ 
++    this.documentGlobal.PersonalTabGroups?.syncEmptyStackSlotsFromDom?.();
+     this.#updateTabsAfterInsert();
+ 
+     if (pinned) {
+@@ -8289,6 +8313,16 @@ export class Tabbrowser {
+     return !!element?.classList?.contains("tab-group-label");
+   }
+ 
++  /**
++   * Whether the element is a personal tab-folder header pill.
++   *
++   * @param {Element} element
++   * @returns {boolean}
++   */
++  static isPersonalStackHeader(element) {
++    return !!element?.classList?.contains("personal-stack-header");
++  }
++
+   /**
+    * Whether the element is a `<tab-split-view-wrapper>`.
+    *
+@@ -8345,6 +8379,24 @@ export class Tabbrowser {
+     element,
+     { elementIndex, tabIndex, forceUngrouped = false, metricsContext } = {}
+   ) {
++    if (
++      typeof elementIndex == "number" &&
++      Tabbrowser.isTab(element) &&
++      !element.pinned
++    ) {
++      let dropHeader = this.tabContainer.dragAndDropElements[elementIndex];
++      if (Tabbrowser.isPersonalStackHeader(dropHeader)) {
++        let targetGroup = dropHeader.parentNode;
++        if (targetGroup && element.nextSibling !== dropHeader) {
++          this.#handleTabMove(
++            element,
++            () => targetGroup.insertBefore(element, dropHeader),
++            { metricsContext }
++          );
++        }
++        return;
++      }
++    }
+     if (typeof elementIndex == "number") {
+       tabIndex = this.#elementIndexToTabIndex(elementIndex);
+     }
+@@ -8483,6 +8535,30 @@ export class Tabbrowser {
+     moveBefore = false,
+     { metricsContext } = {}
+   ) {
++    if (
++      Tabbrowser.isPersonalStackHeader(targetElement) &&
++      Tabbrowser.isTab(element) &&
++      !element.pinned
++    ) {
++      let targetGroup = targetElement.parentNode;
++      if (targetGroup) {
++        let stackId = targetElement.dataset.stackId || "";
++        let referenceNode = targetElement;
++        if (!moveBefore) {
++          let members = [...(targetGroup.tabs || [])].filter(
++            tab => (tab.getAttribute("personal-stack-id") || "") === stackId
++          );
++          let last = members[members.length - 1] || targetElement;
++          referenceNode = last.nextSibling;
++        }
++        this.#handleTabMove(
++          element,
++          () => targetGroup.insertBefore(element, referenceNode),
++          { metricsContext }
++        );
++        return;
++      }
++    }
+     if (Tabbrowser.isTabGroupLabel(targetElement)) {
+       targetElement = targetElement.group;
+       if (!moveBefore && !targetElement.collapsed) {
+@@ -8806,6 +8882,7 @@ export class Tabbrowser {
+     // Clear tabs cache after moving nodes because the order of tabs may have
+     // changed.
+     this.tabContainer._invalidateCachedTabs();
++    this.documentGlobal.PersonalTabGroups?.syncEmptyStackSlotsFromDom?.();
+     this.#lastRelatedTabMap = new WeakMap();
+     this.#updateTabsAfterInsert();
+ 
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index f88a58a398c3..cded434b0b69 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -21,7 +21,8 @@ const lazy = XPCOMUtils.declareLazy({
+   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+ });
+ 
+-const { isTab, isTabGroupLabel, isSplitViewWrapper } = Tabbrowser;
++const { isTab, isTabGroupLabel, isSplitViewWrapper, isPersonalStackHeader } =
++  Tabbrowser;
+ 
+ /**
+  * The elements in the tab strip from `this.dragAndDropElements` that contain
+@@ -48,7 +49,11 @@ const { isTab, isTabGroupLabel, isSplitViewWrapper } = Tabbrowser;
+  * @returns {MozTabbrowserTab|vbox}
+  */
+ const elementToMove = element => {
+-  if (isTab(element) || isSplitViewWrapper(element)) {
++  if (
++    isTab(element) ||
++    isSplitViewWrapper(element) ||
++    isPersonalStackHeader(element)
++  ) {
+     return element;
+   }
+   if (isTabGroupLabel(element)) {
+@@ -157,7 +162,7 @@ export class TabDragAndDrop {
+     }
+ 
+     let tab = this._getDragTarget(event, { findClosestTarget: false });
+-    if (!tab) {
++    if (!tab || isPersonalStackHeader(tab)) {
+       return;
+     }
+     if (tab.splitview) {
+@@ -246,7 +251,12 @@ export class TabDragAndDrop {
+           this._animateExpandedPinnedTabMove(event);
+           return;
+         }
+-        this.#updateDragAutoScroll(event);
++        if (
++          !this.#personalDragContext(draggedTab, draggedTab._dragData.movingTabs)
++            ?.stackId
++        ) {
++          this.#updateDragAutoScroll(event);
++        }
+         this._animateTabMove(event);
+         return;
+       }
+@@ -274,7 +284,7 @@ export class TabDragAndDrop {
+         ) {
+           if (overGroupLabel) {
+             target.group.collapsed = false;
+-          } else {
++          } else if (isTab(target) || isSplitViewWrapper(target)) {
+             this._tabbrowserTabs.selectedItem = target;
+           }
+         }
+@@ -1354,6 +1364,8 @@ export class TabDragAndDrop {
+     if (draggedItem) {
+       delete draggedItem._dragData;
+     }
++    draggedItem?.ownerDocument?.defaultView?.PersonalTabGroups?.ui
++      ?.endTabDragCollapse?.();
+   }
+ 
+   #personalDragContext(draggedTab, movingTabs = null) {
+@@ -1576,11 +1588,57 @@ export class TabDragAndDrop {
+   }
+ 
+   #performPersonalTabDrop(event, draggedTab, movingTabs, dropMetricsContext) {
++    const ctx = this.#personalDragContext(draggedTab, movingTabs);
++    if (!ctx) {
++      return false;
++    }
++    const { group, moving, stackId } = ctx;
++    const movingSet = new Set(moving);
++    const members = [...group.tabs].filter(
++      tab =>
++        tab.parentNode === group &&
++        !tab.pinned &&
++        !tab.hasAttribute(PERSONAL_STACK_HIDDEN_ATTR) &&
++        (tab.getAttribute(PERSONAL_STACK_ID_ATTR) || "") === stackId
++    );
++    const desiredIndex = draggedTab._dragData?.personalStackDropIndex;
++    if (
++      moving.length === 1 &&
++      members.length &&
++      Number.isFinite(desiredIndex)
++    ) {
++      const tab = moving[0];
++      const others = members.filter(item => item !== tab);
++      const target = Math.max(
++        0,
++        Math.min(others.length, Math.floor(desiredIndex))
++      );
++      const lastMember = members[members.length - 1];
++      const blockNext =
++        lastMember?.parentNode === group ? lastMember.nextSibling : null;
++      const reference = target < others.length ? others[target] : blockNext;
++      if (tab.parentNode !== group || tab.nextSibling === reference) {
++        return false;
++      }
++      let changed = false;
++      gBrowser.handleTabMove(
++        tab,
++        () => {
++          group.insertBefore(
++            tab,
++            reference?.parentNode === group ? reference : null
++          );
++          changed = true;
++        },
++        { metricsContext: dropMetricsContext }
++      );
++      return changed;
++    }
++
+     const target = this.#personalDropTarget(event, draggedTab, movingTabs);
+     if (!target) {
+       return false;
+     }
+-    const { group, moving, movingSet } = target;
+     let referenceNode =
+       target.referenceNode?.parentNode === group
+         ? target.referenceNode
+@@ -1670,7 +1728,8 @@ export class TabDragAndDrop {
+       if (
+         isTab(target) ||
+         isTabGroupLabel(target) ||
+-        isSplitViewWrapper(target)
++        isSplitViewWrapper(target) ||
++        isPersonalStackHeader(target)
+       ) {
+         break;
+       }
+@@ -2679,6 +2738,141 @@ export class TabDragAndDrop {
+     }
+   }
+ 
++  #animatePersonalStackTabMove(event, draggedTab, dragData, ctx) {
++    const container = this._tabbrowserTabs;
++    const vertical = container.verticalMode;
++    const screenAxis = vertical ? "screenY" : "screenX";
++    const size = vertical ? "height" : "width";
++    const translateAxis = vertical ? "translateY" : "translateX";
++    const pointerPos = event[screenAxis];
++    if (!Number.isFinite(pointerPos)) {
++      return;
++    }
++    dragData.animLastScreenPos ??= dragData[screenAxis];
++    if (
++      pointerPos == dragData.animLastScreenPos &&
++      dragData.personalStackLayout
++    ) {
++      return;
++    }
++    dragData.animLastScreenPos = pointerPos;
++
++    if (!dragData.personalStackLayout) {
++      const members = [...ctx.group.tabs].filter(
++        tab =>
++          tab.parentNode === ctx.group &&
++          !tab.pinned &&
++          !tab.hasAttribute(PERSONAL_STACK_HIDDEN_ATTR) &&
++          (tab.getAttribute(PERSONAL_STACK_ID_ATTR) || "") === ctx.stackId
++      );
++      if (!members.length || !members.includes(draggedTab)) {
++        return;
++      }
++      const slots = [];
++      let regionStart = Infinity;
++      let regionEnd = -Infinity;
++      for (const member of members) {
++        const rect = window.windowUtils.getBoundsWithoutFlushing(
++          elementToMove(member)
++        );
++        const start = member[screenAxis];
++        const end = start + rect[size];
++        slots.push({ start, end, member });
++        regionStart = Math.min(regionStart, start);
++        regionEnd = Math.max(regionEnd, end);
++      }
++      const draggedRect = window.windowUtils.getBoundsWithoutFlushing(
++        elementToMove(draggedTab)
++      );
++      dragData.personalStackLayout = {
++        slots,
++        regionStart,
++        regionEnd,
++        tabSize: draggedRect[size],
++        fromIndex: members.indexOf(draggedTab),
++        startTabScreen: draggedTab[screenAxis],
++      };
++      dragData.personalStackDropIndex =
++        dragData.personalStackLayout.fromIndex;
++    }
++
++    const layout = dragData.personalStackLayout;
++    if (!layout.slots.length) {
++      return;
++    }
++    const minTranslate = layout.regionStart - layout.startTabScreen;
++    const maxTranslate =
++      layout.regionEnd - (layout.startTabScreen + layout.tabSize);
++    let translate = pointerPos - dragData[screenAxis];
++    if (minTranslate <= maxTranslate) {
++      translate = Math.min(Math.max(translate, minTranslate), maxTranslate);
++    } else {
++      translate = 0;
++    }
++
++    for (const tab of ctx.moving) {
++      const element = elementToMove(tab);
++      if (element) {
++        element.style.transform = `${translateAxis}(${translate}px)`;
++      }
++    }
++
++    const currentStart = layout.startTabScreen + translate;
++    const currentEnd = currentStart + layout.tabSize;
++    const overlaps = layout.slots.map(slot =>
++      Math.max(
++        0,
++        Math.min(currentEnd, slot.end) - Math.max(currentStart, slot.start)
++      )
++    );
++    let maxOverlap = -Infinity;
++    let maxIndex = layout.fromIndex;
++    for (let index = 0; index < overlaps.length; index++) {
++      if (overlaps[index] > maxOverlap) {
++        maxOverlap = overlaps[index];
++        maxIndex = index;
++      }
++    }
++    const previousIndex = dragData.personalStackDropIndex;
++    let desiredIndex = maxIndex;
++    if (
++      previousIndex != null &&
++      overlaps[previousIndex] != null &&
++      overlaps[previousIndex] >= maxOverlap - 0.5
++    ) {
++      desiredIndex = previousIndex;
++    }
++    dragData.personalStackDropIndex = desiredIndex;
++
++    const visualDirection =
++      Math.sign(
++        layout.slots[desiredIndex].start - layout.slots[layout.fromIndex].start
++      ) || 1;
++    const shift = -visualDirection * layout.tabSize;
++    const movingSet = new Set(ctx.moving);
++    for (let index = 0; index < layout.slots.length; index++) {
++      const member = layout.slots[index].member;
++      if (movingSet.has(member)) {
++        continue;
++      }
++      let transform = "";
++      if (
++        layout.fromIndex < desiredIndex &&
++        index > layout.fromIndex &&
++        index <= desiredIndex
++      ) {
++        transform = `${translateAxis}(${shift}px)`;
++      } else if (
++        layout.fromIndex > desiredIndex &&
++        index >= desiredIndex &&
++        index < layout.fromIndex
++      ) {
++        transform = `${translateAxis}(${shift}px)`;
++      }
++      member.style.transform = transform;
++    }
++  }
++
+   // eslint-disable-next-line complexity
+   _animateTabMove(event, { force = false, scrollDirection = 0 } = {}) {
+     let draggedTab = event.dataTransfer.mozGetDataAt(TAB_DROP_TYPE, 0);
+@@ -2686,6 +2880,17 @@ export class TabDragAndDrop {
+     let movingTabs = dragData.movingTabs;
+     let movingTabsSet = dragData.movingTabsSet;
+ 
++    const personalStackCtx = this.#personalDragContext(draggedTab, movingTabs);
++    if (personalStackCtx?.stackId) {
++      this.#animatePersonalStackTabMove(
++        event,
++        draggedTab,
++        dragData,
++        personalStackCtx
++      );
++      return;
++    }
++
+     dragData.animLastScreenPos ??= this._tabbrowserTabs.verticalMode
+       ? dragData.screenY
+       : dragData.screenX;
+@@ -3545,6 +3750,19 @@ export class TabDragAndDrop {
+       splitviewWrapper.removeAttribute("small-stack");
+       splitviewWrapper.removeAttribute("big-stack");
+     }
++    for (let header of draggedTabDocument.getElementsByClassName(
++      "personal-stack-header"
++    )) {
++      header.style.width = "";
++      header.style.maxWidth = "";
++      header.style.height = "";
++      header.style.left = "";
++      header.style.top = "";
++      header.style.pointerEvents = "";
++      header.style.transition = "";
++      header.removeAttribute("dragtarget");
++      delete header.currentIndex;
++    }
+   }
+ 
+   /**
+diff --git a/browser/components/tabbrowser/content/tabs.mjs b/browser/components/tabbrowser/content/tabs.mjs
+index 0498a396f3e5..eb740cd22ab9 100644
+--- a/browser/components/tabbrowser/content/tabs.mjs
++++ b/browser/components/tabbrowser/content/tabs.mjs
+@@ -1202,9 +1202,25 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+           dragAndDropElements.push(child.labelElement);
+         }
+ 
+-        let tabsAndSplitViews = child.tabsAndSplitViews.filter(
+-          node => node.visible
+-        );
++        let tabsAndSplitViews = [];
++        if (personalGroup) {
++          for (const node of child.children) {
++            if (node.classList?.contains("personal-stack-header")) {
++              if (!child.collapsed && node.getClientRects().length) {
++                tabsAndSplitViews.push(node);
++              }
++            } else if (
++              (isTab(node) || isSplitViewWrapper(node)) &&
++              node.visible
++            ) {
++              tabsAndSplitViews.push(node);
++            }
++          }
++        } else {
++          tabsAndSplitViews = child.tabsAndSplitViews.filter(
++            node => node.visible
++          );
++        }
+         if (personalPinnedFixed) {
+           tabsAndSplitViews = tabsAndSplitViews.filter(
+             node => !(isTab(node) && node.hasAttribute("personal-pinned"))

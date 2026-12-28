@@ -1,0 +1,320 @@
+From 197a857946c3c34fb60aca31e331d52c1f022cf8 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 18 Dec 2026 17:58:12 +0300
+Subject: [PATCH 033/158] Fix sync reset race, refine group cloud UI and hide
+ New Tab widgets
+
+---
+ browser/app/profile/00-personal.js            |   6 +
+ .../personal/content/personal-groups-ui.mjs   |  28 +---
+ .../personal/content/personal-groups.css      |  15 --
+ .../personal/content/personal-sync.mjs        | 132 +++++++++++-------
+ browser/locales/en-US/browser/personal.ftl    |   2 +-
+ 5 files changed, 93 insertions(+), 90 deletions(-)
+
+diff --git a/browser/app/profile/00-personal.js b/browser/app/profile/00-personal.js
+index c8dd430c6c44..55b24c1449e8 100644
+--- a/browser/app/profile/00-personal.js
++++ b/browser/app/profile/00-personal.js
+@@ -103,3 +103,9 @@ pref("intl.multilingual.liveReloadBidirectional", false);
+ pref("intl.multilingual.aboutWelcome.languageMismatchEnabled", false);
+ // Our Russian langpack is built locally from firefox-l10n and is unsigned.
+ pref("extensions.langpacks.signatures.required", false);
++
++
++// New Tab widgets are not ported to the Release branch yet; hide their
++// non-working controls (Customize menu toggle/panel and Home settings).
++pref("browser.newtabpage.activity-stream.widgets.system.enabled", false);
++pref("browser.newtabpage.activity-stream.widgets.enabled", false);
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 2f1a8199d5c9..cb0e3238ccce 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -1319,7 +1319,8 @@ export class PersonalGroupsUI {
+     const isDefault = this.manager.isDefaultGroup(group);
+     const isUnnamed = !isDefault && !name;
+     const countLabel = count > 99 ? "∞" : String(count);
+-    const chipTitle = name ? `${name} (${count})` : String(count);
++    const chipTitle = name || String(count);
++    const chipAriaLabel = name ? `${name} (${count})` : String(count);
+     const chipAttrs = {
+       type: "button",
+       class: `personal-group-chip${active ? " personal-group-chip-active" : ""}${isDefault ? " personal-group-chip-default" : ""}${isUnnamed ? " personal-group-chip-unnamed" : ""}`,
+@@ -1330,7 +1331,7 @@ export class PersonalGroupsUI {
+     };
+     if (count > 99) {
+       // The visible badge shows "∞"; keep the real tab count for assistive tech.
+-      chipAttrs["aria-label"] = chipTitle;
++      chipAttrs["aria-label"] = chipAriaLabel;
+     }
+     const chip = h("button", chipAttrs, []);
+     chip.style.setProperty("--personal-group-color", groupColorValue(group.color));
+@@ -1368,27 +1369,6 @@ export class PersonalGroupsUI {
+         ])
+       );
+     }
+-    const cloudVisual = this.manager.getGroupCloudVisualState(group);
+-    if (
+-      cloudVisual === "on" ||
+-      cloudVisual === "off" ||
+-      cloudVisual === "paused" ||
+-      (cloudVisual === "inactive" && this.manager.isCloudGroup(group))
+-    ) {
+-      const cloudOn = cloudVisual === "on" || cloudVisual === "inactive";
+-      chip.append(
+-        h("img", {
+-          class: `personal-group-chip-cloud${
+-            cloudOn ? "" : " personal-group-chip-cloud-off"
+-          }`,
+-          src: cloudOn
+-            ? "chrome://browser/content/personal/personal-cloud.svg"
+-            : "chrome://browser/content/personal/personal-cloud-off.svg",
+-          alt: "",
+-          "aria-hidden": "true",
+-        })
+-      );
+-    }
+     chip.addEventListener("click", event => {
+       if (event.button !== 0) {
+         return;
+@@ -1802,7 +1782,7 @@ export class PersonalGroupsUI {
+           cloudOn
+             ? "personal-groups-menu-cloud-remove"
+             : "personal-groups-menu-cloud-save",
+-          cloudOn ? "Remove from cloud" : "Save to cloud",
++          cloudOn ? "Remove from cloud" : "Make cloud group",
+           () => {
+             this.closePopups();
+             this.#requestCloudToggle(group);
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 5e1c29bf0dce..31ab33464afd 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -562,21 +562,6 @@
+   }
+ }
+ 
+-.personal-group-chip-cloud {
+-  flex: 0 0 auto;
+-  width: 14px;
+-  height: 14px;
+-  -moz-context-properties: fill, stroke;
+-  fill: none;
+-  stroke: currentColor;
+-  color: light-dark(#168239, #70e08b);
+-}
+-
+-.personal-group-chip-cloud-off {
+-  color: var(--personal-text-muted);
+-  opacity: 0.7;
+-}
+-
+ .personal-group-chip-home {
+   flex: 0 0 auto;
+   width: 13px;
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index e79de73ae0a2..cdb03390319b 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -106,6 +106,7 @@ export class PersonalSync {
+     this._forceSync = false;
+     this._syncPromise = null;
+     this._syncAgain = false;
++    this._resetting = false;
+     this._pushTimer = 0;
+     this._initialTimer = 0;
+     this._periodicTimer = 0;
+@@ -986,6 +987,19 @@ export class PersonalSync {
+     this.#emit();
+   }
+ 
++  async #waitForInFlightSync() {
++    const inFlight = this._syncPromise;
++    if (!inFlight) {
++      return;
++    }
++    try {
++      await inFlight;
++    } catch (error) {
++      // A failing in-flight sync must not block reset; the reset clears its
++      // error state and any partial progress.
++    }
++  }
++
+   async resetCloud() {
+     if (!this.active) {
+       throw makeError("inactive");
+@@ -993,25 +1007,31 @@ export class PersonalSync {
+     if (!this.store) {
+       await this.ready;
+     }
+-    let provider;
++    this._resetting = true;
+     try {
+-      provider = await this.#createProvider();
+-    } catch (error) {
+-      throw normalizeError(error, "provider-not-connected");
+-    }
+-    try {
+-      await provider.reset();
+-    } catch (error) {
+-      throw normalizeError(error, "cloud-reset-failed");
++      await this.#waitForInFlightSync();
++      let provider;
++      try {
++        provider = await this.#createProvider();
++      } catch (error) {
++        throw normalizeError(error, "provider-not-connected");
++      }
++      try {
++        await provider.reset();
++      } catch (error) {
++        throw normalizeError(error, "cloud-reset-failed");
++      }
++      this.#cancelYandexFlow({ notify: false });
++      this._oauthPending = null;
++      this._lastError = null;
++      await this.#clearLocalSyncState({ removeCloudAttrs: true });
++      await this.#refreshProviderInfo();
++      this.manager.ui?.scheduleUpdate();
++      this.#emit();
++      return true;
++    } finally {
++      this._resetting = false;
+     }
+-    this.#cancelYandexFlow({ notify: false });
+-    this._oauthPending = null;
+-    this._lastError = null;
+-    await this.#clearLocalSyncState({ removeCloudAttrs: true });
+-    await this.#refreshProviderInfo();
+-    this.manager.ui?.scheduleUpdate();
+-    this.#emit();
+-    return true;
+   }
+ 
+   async fullResetSync() {
+@@ -1021,44 +1041,50 @@ export class PersonalSync {
+     if (!this.store) {
+       await this.ready;
+     }
+-    let cloudDeleted = false;
+-    let provider = null;
++    this._resetting = true;
+     try {
+-      provider = await this.#createProvider();
+-    } catch (error) {
+-      provider = null;
+-    }
+-    if (provider) {
++      await this.#waitForInFlightSync();
++      let cloudDeleted = false;
++      let provider = null;
+       try {
+-        await provider.reset();
+-        cloudDeleted = true;
++        provider = await this.#createProvider();
+       } catch (error) {
+-        const normalized = normalizeError(error, "cloud-reset-failed");
+-        if (
+-          normalized.code !== "yandex-auth-required" &&
+-          normalized.code !== "yandex-forbidden"
+-        ) {
+-          throw normalized;
++        provider = null;
++      }
++      if (provider) {
++        try {
++          await provider.reset();
++          cloudDeleted = true;
++        } catch (error) {
++          const normalized = normalizeError(error, "cloud-reset-failed");
++          if (
++            normalized.code !== "yandex-auth-required" &&
++            normalized.code !== "yandex-forbidden"
++          ) {
++            throw normalized;
++          }
+         }
+       }
++      this.#cancelYandexFlow({ notify: false });
++      this._oauthPending = null;
++      this._lastError = null;
++      await this.#clearLocalSyncState({
++        removeCloudAttrs: true,
++        newDeviceId: true,
++      });
++      try {
++        await this.store.clearYandexToken();
++      } catch (error) {
++        console.error("PersonalSync: cannot clear Yandex token", error);
++      }
++      this._providerConnected = false;
++      await this.#refreshProviderInfo();
++      this.manager.ui?.scheduleUpdate();
++      this.#emit();
++      return { cloudDeleted };
++    } finally {
++      this._resetting = false;
+     }
+-    this.#cancelYandexFlow({ notify: false });
+-    this._oauthPending = null;
+-    this._lastError = null;
+-    await this.#clearLocalSyncState({
+-      removeCloudAttrs: true,
+-      newDeviceId: true,
+-    });
+-    try {
+-      await this.store.clearYandexToken();
+-    } catch (error) {
+-      console.error("PersonalSync: cannot clear Yandex token", error);
+-    }
+-    this._providerConnected = false;
+-    await this.#refreshProviderInfo();
+-    this.manager.ui?.scheduleUpdate();
+-    this.#emit();
+-    return { cloudDeleted };
+   }
+ 
+   #openSyncRequiredNotice() {
+@@ -1138,7 +1164,7 @@ export class PersonalSync {
+   }
+ 
+   notifyLocalChange() {
+-    if (!this.active || this._destroyed || this._applying) {
++    if (!this.active || this._destroyed || this._applying || this._resetting) {
+       return;
+     }
+     const prefs = getSyncPrefs();
+@@ -1173,6 +1199,9 @@ export class PersonalSync {
+     if (!this.store) {
+       return Promise.resolve({ ok: false, code: "not-ready" });
+     }
++    if (this._resetting) {
++      return Promise.resolve({ ok: false, code: "reset-in-progress" });
++    }
+     if (!onlyIfLocalChanges) {
+       if (this._pushTimer) {
+         window.clearTimeout(this._pushTimer);
+@@ -1208,6 +1237,9 @@ export class PersonalSync {
+     if (this._destroyed || !this.active) {
+       return { ok: false, code: "inactive" };
+     }
++    if (this._resetting) {
++      return { ok: false, code: "reset-in-progress" };
++    }
+     const prefs = getSyncPrefs();
+     if (!prefs.enabled || !this.state?.vault) {
+       return { ok: false, code: "disabled" };
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index b92cfcc40166..7e45ca4140fe 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -93,7 +93,7 @@ personal-preferences-topbar-font-default =
+ 
+ ## Personal browser: end-to-end encrypted sync
+ 
+-personal-groups-menu-cloud-save = Save to cloud
++personal-groups-menu-cloud-save = Make cloud group
+ personal-groups-cloud-toggle-on-tooltip =
+     .title = Group sync is on. Click to turn it off
+     .aria-label = Group sync is on. Click to turn it off

@@ -1,0 +1,261 @@
+From db9371e00f9611aec0d97f6ec650e3b12dc4adbb Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 18:05:58 +0300
+Subject: [PATCH 133/158] Strengthen gesture trail smoothing with distance
+ decimation and moving average
+
+---
+ .../content/personal-mouse-gestures.mjs       | 170 ++++++++++++++++--
+ 1 file changed, 152 insertions(+), 18 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-mouse-gestures.mjs b/browser/components/personal/content/personal-mouse-gestures.mjs
+index 6fe7315aea80..58c496dd922b 100644
+--- a/browser/components/personal/content/personal-mouse-gestures.mjs
++++ b/browser/components/personal/content/personal-mouse-gestures.mjs
+@@ -44,6 +44,7 @@ const NO_ACTION_L10N_ID = "personal-gesture-hint-no-action";
+ const NATIVE_START_THRESHOLD_PX = 6;
+ const TRAIL_HISTORY_LIMIT = 4096;
+ const NATIVE_POLL_MAX_EVENTS = 8192;
++const TRAIL_MIN_POINT_DISTANCE = 2.5;
+ 
+ export class PersonalMouseGesturesManager {
+   constructor(win) {
+@@ -434,6 +435,10 @@ export class PersonalMouseGesturesManager {
+       pointCount: 1,
+       trailLastPoint: point,
+       trailLastEnd: point,
++      trailFilterPrev: null,
++      trailFilterCurr: point,
++      trailLastAccepted: point,
++      trailEndTarget: null,
+       currentPoint: point,
+       showTrail,
+       showHint,
+@@ -526,12 +531,9 @@ export class PersonalMouseGesturesManager {
+       ) {
+         gesture.cancelled = true;
+       } else {
+-        const previous = gesture.currentPoint;
+         gesture.currentPoint = point;
+         gesture.recognizer.move(point.x, point.y);
+-        if (!previous || point.x !== previous.x || point.y !== previous.y) {
+-          this._recordTrailPoint(point);
+-        }
++        this._recordTrailPoint(point, { final: true });
+         if (gesture.showTrail) {
+           this._flushTrail();
+           this._finishTrailPath();
+@@ -765,20 +767,98 @@ export class PersonalMouseGesturesManager {
+     gesture.trailLastEnd = point;
+   }
+ 
+-  _recordTrailPoint(point) {
++  _recordTrailPoint(point, { final = false } = {}) {
+     const gesture = this._gesture;
+     if (!gesture) {
+       return;
+     }
+     gesture.pointCount++;
+     const history = gesture.trailPoints;
+-    history.push(point);
+-    if (history.length >= TRAIL_HISTORY_LIMIT * 2) {
+-      history.splice(0, history.length - TRAIL_HISTORY_LIMIT);
++    const lastHistory = history[history.length - 1];
++    if (
++      !lastHistory ||
++      lastHistory.x !== point.x ||
++      lastHistory.y !== point.y
++    ) {
++      history.push(point);
++      if (history.length >= TRAIL_HISTORY_LIMIT * 2) {
++        history.splice(0, history.length - TRAIL_HISTORY_LIMIT);
++      }
++    }
++    if (!gesture.showTrail || gesture.cancelled) {
++      return;
+     }
+-    if (gesture.showTrail && !gesture.cancelled) {
+-      gesture.pendingTrailPoints.push(point);
++    const lastAccepted = gesture.trailLastAccepted;
++    const sameAsAccepted =
++      lastAccepted &&
++      lastAccepted.x === point.x &&
++      lastAccepted.y === point.y;
++    if (!final) {
++      if (
++        lastAccepted &&
++        Math.hypot(point.x - lastAccepted.x, point.y - lastAccepted.y) <
++          TRAIL_MIN_POINT_DISTANCE
++      ) {
++        return;
++      }
++    } else if (sameAsAccepted) {
++      this._finalizeTrailFilter(gesture);
++      gesture.trailEndTarget = lastAccepted;
++      return;
+     }
++    if (sameAsAccepted) {
++      return;
++    }
++    gesture.trailLastAccepted = point;
++    gesture.trailEndTarget = point;
++    this._feedTrailFilter(gesture, point);
++    if (final) {
++      this._finalizeTrailFilter(gesture);
++    }
++  }
++
++  _emitTrailPoint(gesture, point) {
++    if (!gesture.showTrail || gesture.cancelled) {
++      return;
++    }
++    gesture.pendingTrailPoints.push(point);
++  }
++
++  _feedTrailFilter(gesture, point) {
++    const prev = gesture.trailFilterPrev;
++    const curr = gesture.trailFilterCurr;
++    if (!curr) {
++      gesture.trailFilterCurr = point;
++      return;
++    }
++    if (!prev) {
++      gesture.trailFilterPrev = curr;
++      gesture.trailFilterCurr = point;
++      return;
++    }
++    this._emitTrailPoint(gesture, {
++      x: (prev.x + 2 * curr.x + point.x) / 4,
++      y: (prev.y + 2 * curr.y + point.y) / 4,
++    });
++    gesture.trailFilterPrev = curr;
++    gesture.trailFilterCurr = point;
++  }
++
++  _finalizeTrailFilter(gesture) {
++    const prev = gesture.trailFilterPrev;
++    const curr = gesture.trailFilterCurr;
++    if (curr) {
++      if (prev) {
++        this._emitTrailPoint(gesture, {
++          x: (prev.x + 3 * curr.x) / 4,
++          y: (prev.y + 3 * curr.y) / 4,
++        });
++      } else if (curr !== gesture.trailPoints[0]) {
++        this._emitTrailPoint(gesture, curr);
++      }
++    }
++    gesture.trailFilterPrev = null;
++    gesture.trailFilterCurr = null;
+   }
+ 
+   _flushTrail() {
+@@ -837,8 +917,8 @@ export class PersonalMouseGesturesManager {
+       return;
+     }
+     const end = gesture.trailLastEnd;
+-    const target = gesture.trailLastPoint;
+-    if (end.x === target.x && end.y === target.y) {
++    const target = gesture.trailEndTarget || gesture.trailLastPoint;
++    if (!target || (end.x === target.x && end.y === target.y)) {
+       return;
+     }
+     const ctx = this._ctx;
+@@ -850,6 +930,55 @@ export class PersonalMouseGesturesManager {
+     gesture.trailLastEnd = target;
+   }
+ 
++  _buildSmoothedTrail(points) {
++    const smoothed = [];
++    if (!points.length) {
++      return { smoothed, prev: null, curr: null, lastAccepted: null };
++    }
++    let prev = null;
++    let curr = points[0];
++    let lastAccepted = points[0];
++    for (let i = 1; i < points.length; i++) {
++      const point = points[i];
++      const isLast = i === points.length - 1;
++      const same =
++        lastAccepted &&
++        lastAccepted.x === point.x &&
++        lastAccepted.y === point.y;
++      if (same) {
++        continue;
++      }
++      if (
++        !isLast &&
++        Math.hypot(point.x - lastAccepted.x, point.y - lastAccepted.y) <
++          TRAIL_MIN_POINT_DISTANCE
++      ) {
++        continue;
++      }
++      lastAccepted = point;
++      if (!prev) {
++        prev = curr;
++        curr = point;
++        continue;
++      }
++      smoothed.push({
++        x: (prev.x + 2 * curr.x + point.x) / 4,
++        y: (prev.y + 2 * curr.y + point.y) / 4,
++      });
++      prev = curr;
++      curr = point;
++    }
++    if (prev) {
++      smoothed.push({
++        x: (prev.x + 3 * curr.x) / 4,
++        y: (prev.y + 3 * curr.y) / 4,
++      });
++    } else if (curr !== points[0]) {
++      smoothed.push(curr);
++    }
++    return { smoothed, prev, curr, lastAccepted };
++  }
++
+   _redrawTrail(gesture) {
+     const ctx = this._ctx;
+     if (!ctx || !gesture) {
+@@ -862,7 +991,9 @@ export class PersonalMouseGesturesManager {
+     if (!points.length) {
+       return;
+     }
+-    if (points.length === 1) {
++    const { smoothed, prev, curr, lastAccepted } =
++      this._buildSmoothedTrail(points);
++    if (!smoothed.length) {
+       ctx.beginPath();
+       ctx.arc(
+         points[0].x,
+@@ -880,8 +1011,7 @@ export class PersonalMouseGesturesManager {
+       let lastPoint = points[0];
+       let endX = points[0].x;
+       let endY = points[0].y;
+-      for (let i = 1; i < points.length; i++) {
+-        const point = points[i];
++      for (const point of smoothed) {
+         const midX = (lastPoint.x + point.x) / 2;
+         const midY = (lastPoint.y + point.y) / 2;
+         ctx.quadraticCurveTo(lastPoint.x, lastPoint.y, midX, midY);
+@@ -889,13 +1019,17 @@ export class PersonalMouseGesturesManager {
+         endX = midX;
+         endY = midY;
+       }
+-      if (endX !== lastPoint.x || endY !== lastPoint.y) {
+-        ctx.lineTo(lastPoint.x, lastPoint.y);
++      const target = lastAccepted || lastPoint;
++      if (endX !== target.x || endY !== target.y) {
++        ctx.lineTo(target.x, target.y);
+       }
+       ctx.stroke();
+       gesture.trailLastPoint = lastPoint;
+-      gesture.trailLastEnd = lastPoint;
++      gesture.trailLastEnd = target;
+     }
++    gesture.trailFilterPrev = prev;
++    gesture.trailFilterCurr = curr;
++    gesture.trailLastAccepted = lastAccepted;
+     gesture.pendingTrailPoints.length = 0;
+   }
+ 

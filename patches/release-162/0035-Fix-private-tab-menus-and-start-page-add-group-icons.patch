@@ -1,0 +1,1643 @@
+From e24d545dd54f9c307a39cd3c24cc8038b9056e64 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 19 Dec 2026 01:24:43 +0300
+Subject: [PATCH 035/158] Fix private tab menus and start page, add group icons
+ and container pref handling
+
+---
+ .../base/content/appmenu-viewcache.inc.xhtml  |   4 +
+ .../personal/content/personal-containers.mjs  |  53 +++
+ .../personal/content/personal-groups-ui.mjs   | 312 +++++++++++-------
+ .../personal/content/personal-groups.css      | 100 +++++-
+ .../content/personal-private-tabs.mjs         | 126 ++++++-
+ .../personal/content/personal-sync-engine.mjs |   5 +
+ .../personal/content/personal-sync-groups.mjs |  16 +
+ .../personal/content/personal-tab-groups.mjs  | 148 ++++++++-
+ .../content/aboutPrivateBrowsing.html         |   1 +
+ .../content/aboutPrivateBrowsing.js           |  21 +-
+ .../sessionstore/TabGroupState.sys.mjs        |   7 +
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |  22 +-
+ .../tabbrowser/content/tab-context-menu.js    |   9 +-
+ .../components/tabbrowser/content/tabs.mjs    |  16 +-
+ browser/locales/en-US/browser/personal.ftl    |  47 ++-
+ browser/themes/shared/toolbarbutton-icons.css |   3 +-
+ toolkit/actors/RemotePageChild.sys.mjs        |  12 +
+ .../ContextualIdentityService.sys.mjs         |  21 +-
+ .../modules/RemotePageAccessManager.sys.mjs   |   1 +
+ 19 files changed, 753 insertions(+), 171 deletions(-)
+
+diff --git a/browser/base/content/appmenu-viewcache.inc.xhtml b/browser/base/content/appmenu-viewcache.inc.xhtml
+index bf9035588db9..7b7032119504 100644
+--- a/browser/base/content/appmenu-viewcache.inc.xhtml
++++ b/browser/base/content/appmenu-viewcache.inc.xhtml
+@@ -214,6 +214,10 @@
+                      key="key_preferencesCmdMac"
+ #endif
+                      />
++      <toolbarbutton id="appMenu-containers-button"
++                     class="subviewbutton"
++                     data-l10n-id="personal-appmenuitem-containers"
++                     command="Browser:OpenAboutContainers"/>
+       <toolbarbutton id="appMenu-more-button2"
+                      class="subviewbutton subviewbutton-nav"
+                      data-l10n-id="appmenuitem-more-tools"
+diff --git a/browser/components/personal/content/personal-containers.mjs b/browser/components/personal/content/personal-containers.mjs
+index 59f7206af776..cdab12101158 100644
+--- a/browser/components/personal/content/personal-containers.mjs
++++ b/browser/components/personal/content/personal-containers.mjs
+@@ -16,6 +16,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
+ export const PRIVATE_CONTAINER_ID = 65535;
+ export const ATTR_PRIVATE_TAB = "personal-private";
+ export const ATTR_GROUP_CONTAINER = "personal-container-id";
++export const ATTR_GROUP_ICON = "personal-group-icon";
+ 
+ export const GROUP_COLORS = new Set([
+   "blue",
+@@ -27,8 +28,60 @@ export const GROUP_COLORS = new Set([
+   "green",
+   "gray",
+   "red",
++  "violet",
+ ]);
+ 
++export function isContainersEnabled() {
++  try {
++    return Services.prefs.getBoolPref("privacy.userContext.enabled", true);
++  } catch (error) {
++    return true;
++  }
++}
++
++export function isContainersUiEnabled() {
++  try {
++    return Services.prefs.getBoolPref("privacy.userContext.ui.enabled", true);
++  } catch (error) {
++    return true;
++  }
++}
++
++export function getContainerIcons() {
++  try {
++    const icons = lazy.ContextualIdentityService.containerIcons;
++    return Array.isArray(icons) ? [...icons] : [];
++  } catch (error) {
++    return [];
++  }
++}
++
++export function isValidGroupIcon(icon) {
++  if (!icon || typeof icon !== "string" || icon === "home") {
++    return false;
++  }
++  try {
++    return Boolean(lazy.ContextualIdentityService.getContainerIconURL(icon));
++  } catch (error) {
++    return false;
++  }
++}
++
++export function normalizeGroupIcon(icon) {
++  return isValidGroupIcon(icon) ? icon : "";
++}
++
++export function getContainerIconLabel(icon) {
++  try {
++    return (
++      lazy.ContextualIdentityService.getContainerIconLabel(icon) ||
++      String(icon || "")
++    );
++  } catch (error) {
++    return String(icon || "");
++  }
++}
++
+ export function toContainerId(value) {
+   const id = Number(value);
+   if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) {
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 51c07c877605..09c31e3c5d9b 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -1,4 +1,9 @@
+-import { getPublicContainers } from "chrome://browser/content/personal/personal-containers.mjs";
++import {
++  getContainerIconLabel,
++  getContainerIcons,
++  getPublicContainers,
++  isContainersEnabled,
++} from "chrome://browser/content/personal/personal-containers.mjs";
+ 
+ const XHTML_NS = "http://www.w3.org/1999/xhtml";
+ 
+@@ -12,6 +17,7 @@ const GROUP_COLORS = [
+   "green",
+   "gray",
+   "red",
++  "violet",
+ ];
+ 
+ const MAX_GROUP_NAME_LENGTH = 40;
+@@ -1539,29 +1545,48 @@ export class PersonalGroupsUI {
+     }
+     const chip = h("button", chipAttrs, []);
+     chip.style.setProperty("--personal-group-color", groupColorValue(group.color));
++    const icon = this.manager.getGroupIcon(group);
++    const appendCustomIcon = () => {
++      if (!icon) {
++        return false;
++      }
++      const iconEl = h("span", {
++        class: `personal-group-chip-icon userContext-icon identity-icon-${icon}`,
++        "aria-hidden": "true",
++      });
++      chip.append(iconEl);
++      return true;
++    };
+     if (isDefault) {
+-      chip.append(
+-        h("img", {
+-          class: "personal-group-chip-home",
+-          src: "chrome://browser/skin/home.svg",
+-          alt: "",
+-          "aria-hidden": "true",
+-        })
+-      );
+-    } else if (name) {
+-      chip.append(
+-        h("span", {
+-          class: "personal-group-chip-name",
+-          text: truncateChipName(name),
+-        })
+-      );
++      if (!icon || icon === "home") {
++        chip.append(
++          h("img", {
++            class: "personal-group-chip-home",
++            src: "chrome://browser/skin/home.svg",
++            alt: "",
++            "aria-hidden": "true",
++          })
++        );
++      } else {
++        appendCustomIcon();
++      }
+     } else {
+-      chip.append(
+-        h("span", {
+-          class: "personal-group-chip-color",
+-          "aria-hidden": "true",
+-        })
+-      );
++      const hasIcon = appendCustomIcon();
++      if (name) {
++        chip.append(
++          h("span", {
++            class: "personal-group-chip-name",
++            text: truncateChipName(name),
++          })
++        );
++      } else if (!hasIcon) {
++        chip.append(
++          h("span", {
++            class: "personal-group-chip-color",
++            "aria-hidden": "true",
++          })
++        );
++      }
+     }
+     if (this.manager.showCounts) {
+       chip.append(
+@@ -1998,12 +2023,6 @@ export class PersonalGroupsUI {
+       status.setAttribute("data-l10n-args", JSON.stringify({ name: containerName }));
+       popup.append(status);
+     }
+-    popup.append(
+-      this.#createMenuItem("personal-groups-menu-rename", "Rename", () => {
+-        this.closePopups();
+-        this.openRenameDialog(group);
+-      })
+-    );
+     {
+       const orderedGroups = [...this.manager.groups];
+       const index = orderedGroups.indexOf(group);
+@@ -2167,6 +2186,23 @@ export class PersonalGroupsUI {
+     this.dialogBackdrop = null;
+   }
+ 
++  openContainerSettings() {
++    try {
++      if (typeof window.openPreferences === "function") {
++        window.openPreferences("paneContainers", {
++          urlParams: { entrypoint: "personal_group_settings" },
++        });
++      } else if (typeof window.openTrustedLinkIn === "function") {
++        window.openTrustedLinkIn("about:preferences#containers", "tab");
++      }
++    } catch (error) {
++      console.error(
++        "PersonalGroupsUI: cannot open container settings",
++        error
++      );
++    }
++  }
++
+   #createColorSwatches(initialColor) {
+     let selectedColor = initialColor || "blue";
+     const swatches = h("div", { class: "personal-swatches" });
+@@ -2206,6 +2242,67 @@ export class PersonalGroupsUI {
+     };
+   }
+ 
++  #createIconSwatches(initialIcon) {
++    const initial =
++      initialIcon && initialIcon !== "home" ? String(initialIcon) : "";
++    let selectedIcon = initial;
++    const swatches = h("div", { class: "personal-icon-swatches" });
++    const picker = h("div", { class: "personal-swatches" });
++    const clear = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-dialog-button personal-icon-clear",
++      }),
++      "personal-groups-dialog-icon-clear",
++      "No icon"
++    );
++    const swatchButtons = [];
++    const update = () => {
++      for (const btn of swatchButtons) {
++        btn.setAttribute(
++          "aria-pressed",
++          String(btn.dataset.icon === selectedIcon)
++        );
++      }
++      clear.setAttribute("aria-pressed", String(!selectedIcon));
++    };
++    for (const icon of getContainerIcons()) {
++      const title = getContainerIconLabel(icon);
++      const swatch = h("button", {
++        type: "button",
++        class: "personal-swatch personal-icon-swatch",
++        "data-icon": icon,
++        title,
++        "aria-label": title,
++        "aria-pressed": String(icon === selectedIcon),
++      });
++      swatch.append(
++        h("span", {
++          class: `userContext-icon identity-icon-${icon}`,
++          "aria-hidden": "true",
++        })
++      );
++      swatch.addEventListener("click", event => {
++        event.preventDefault();
++        selectedIcon = icon;
++        update();
++      });
++      swatchButtons.push(swatch);
++      picker.append(swatch);
++    }
++    clear.addEventListener("click", event => {
++      event.preventDefault();
++      selectedIcon = "";
++      update();
++    });
++    swatches.append(picker, clear);
++    update();
++    return {
++      swatches,
++      getIcon: () => selectedIcon,
++    };
++  }
++
+   #cloudTooltipId(state) {
+     switch (state) {
+       case "on":
+@@ -2420,67 +2517,6 @@ export class PersonalGroupsUI {
+     });
+   }
+ 
+-  async openRenameDialog(group) {
+-    if (!group?.isConnected) {
+-      return;
+-    }
+-    const dialog = this.#createDialog(
+-      "personal-groups-dialog-rename-title",
+-      "Rename group"
+-    );
+-    const label = l10n(
+-      h("label", { class: "personal-dialog-field-label" }),
+-      "personal-groups-dialog-name",
+-      "Name"
+-    );
+-    const input = h("input", {
+-      type: "text",
+-      class: "personal-dialog-input",
+-      value: this.manager.getGroupLabel(group),
+-      maxlength: String(MAX_GROUP_NAME_LENGTH),
+-    });
+-    const colorLabel = l10n(
+-      h("div", { class: "personal-dialog-field-label" }),
+-      "personal-groups-dialog-color",
+-      "Color"
+-    );
+-    const colors = this.#createColorSwatches(group.color || "blue");
+-    const footer = h("div", { class: "personal-dialog-footer" });
+-    const cancel = l10n(
+-      h("button", { type: "button", class: "personal-dialog-button" }),
+-      "personal-groups-dialog-cancel",
+-      "Cancel"
+-    );
+-    cancel.addEventListener("click", () => this.closeDialogs());
+-    const save = l10n(
+-      h("button", {
+-        type: "button",
+-        class: "personal-dialog-button personal-dialog-button-primary",
+-      }),
+-      "personal-groups-dialog-save",
+-      "Save"
+-    );
+-    const submit = () => {
+-      const name = input.value.trim();
+-      this.closeDialogs();
+-      this.manager.renameGroup(group, name, colors.getColor());
+-    };
+-    save.addEventListener("click", event => {
+-      event.preventDefault();
+-      submit();
+-    });
+-    input.addEventListener("keydown", event => {
+-      if (event.key === "Enter") {
+-        event.preventDefault();
+-        submit();
+-      }
+-    });
+-    footer.append(cancel, save);
+-    dialog.append(label, input, colorLabel, colors.swatches, footer);
+-    input.focus();
+-    input.select();
+-  }
+-
+   #confirmContainerChange(group, targetContainer, onConfirm) {
+     if (!group?.isConnected) {
+       return;
+@@ -2538,7 +2574,16 @@ export class PersonalGroupsUI {
+       "Color"
+     );
+     const colors = this.#createColorSwatches(group.color || "blue");
++    const iconLabel = l10n(
++      h("div", { class: "personal-dialog-field-label" }),
++      "personal-groups-dialog-icon",
++      "Icon"
++    );
++    const iconPicker = this.#createIconSwatches(
++      this.manager.getGroupIcon?.(group) || ""
++    );
+     const currentContainerId = this.manager.getGroupContainerId(group);
++    const containersEnabled = isContainersEnabled();
+     const containerLabel = l10n(
+       h("label", { class: "personal-dialog-field-label" }),
+       "personal-groups-dialog-container",
+@@ -2547,40 +2592,65 @@ export class PersonalGroupsUI {
+     const containerSelect = h("select", {
+       class: "personal-dialog-input personal-dialog-select",
+     });
+-    containerSelect.append(
+-      l10n(
+-        h("option", { value: "0" }),
+-        "personal-groups-container-none",
+-        "No container"
+-      )
+-    );
+-    for (const container of getPublicContainers()) {
+-      const id = Number(container.userContextId);
+-      if (!id) {
+-        continue;
++    if (containersEnabled) {
++      containerSelect.append(
++        l10n(
++          h("option", { value: "0" }),
++          "personal-groups-container-none",
++          "No container"
++        )
++      );
++      for (const container of getPublicContainers()) {
++        const id = Number(container.userContextId);
++        if (!id) {
++          continue;
++        }
++        const name =
++          this.manager.getContainerName(id) ||
++          container.name ||
++          `Container ${id}`;
++        const occupied = Boolean(this.manager.getGroupForContainer(id, group));
++        let option;
++        if (occupied) {
++          option = l10n(
++            h("option", { value: String(id), disabled: true }),
++            "personal-groups-container-occupied",
++            `${name} (used by another group)`,
++            { name }
++          );
++        } else {
++          option = h("option", { value: String(id), text: name });
++        }
++        containerSelect.append(option);
+       }
+-      const name =
+-        this.manager.getContainerName(id) ||
+-        container.name ||
+-        `Container ${id}`;
+-      const occupied = Boolean(this.manager.getGroupForContainer(id, group));
+-      let option;
+-      if (occupied) {
+-        option = l10n(
+-          h("option", { value: String(id), disabled: true }),
+-          "personal-groups-container-occupied",
+-          `${name} (used by another group)`,
+-          { name }
+-        );
+-      } else {
+-        option = h("option", { value: String(id), text: name });
++      containerSelect.value = String(currentContainerId || 0);
++      if (containerSelect.value !== String(currentContainerId || 0)) {
++        containerSelect.value = "0";
+       }
+-      containerSelect.append(option);
+-    }
+-    containerSelect.value = String(currentContainerId || 0);
+-    if (containerSelect.value !== String(currentContainerId || 0)) {
++    } else {
++      containerSelect.append(
++        l10n(
++          h("option", { value: "0" }),
++          "personal-groups-container-disabled",
++          "Containers are disabled in Settings"
++        )
++      );
+       containerSelect.value = "0";
++      containerSelect.disabled = true;
+     }
++    const manageContainers = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-dialog-link-button",
++      }),
++      "personal-groups-dialog-manage-containers",
++      "Manage containers…"
++    );
++    manageContainers.addEventListener("click", event => {
++      event.preventDefault();
++      this.closeDialogs();
++      this.openContainerSettings();
++    });
+     const pinnedLabel = h("label", { class: "personal-settings-row" });
+     const pinnedInput = h("input", {
+       type: "checkbox",
+@@ -2638,6 +2708,7 @@ export class PersonalGroupsUI {
+       const finish = async () => {
+         this.closeDialogs();
+         this.manager.renameGroup(group, name, colors.getColor());
++        this.manager.setGroupIcon?.(group, iconPicker.getIcon());
+         this.manager.setPinnedToPanel(group, pinnedInput.checked);
+         this.manager.showCounts = countsInput.checked;
+         if (containerChanged) {
+@@ -2670,8 +2741,11 @@ export class PersonalGroupsUI {
+       input,
+       colorLabel,
+       colors.swatches,
++      iconLabel,
++      iconPicker.swatches,
+       containerLabel,
+       containerSelect,
++      manageContainers,
+       pinnedLabel,
+       countsLabel,
+       footer
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 9fe64fdb84f1..6e353ced6308 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -44,6 +44,8 @@
+   --personal-dialog-button-padding: 6px 14px;
+   --personal-dialog-button-min-width: 74px;
+   --personal-swatch-size: 26px;
++  --tab-group-violet: light-dark(var(--color-violet-50), var(--color-violet-30));
++  --tab-group-violet-invert: light-dark(var(--color-violet-30), var(--color-violet-50));
+ }
+ 
+ :root[uidensity="compact"] {
+@@ -600,6 +602,18 @@
+   fill: var(--personal-group-color, currentColor);
+ }
+ 
++.personal-group-chip-icon {
++  flex: 0 0 auto;
++  width: 13px;
++  height: 13px;
++  background-size: contain;
++  background-repeat: no-repeat;
++  background-position: center;
++  -moz-context-properties: fill;
++  fill: var(--personal-group-color, currentColor);
++  --identity-icon-color: var(--personal-group-color, currentColor);
++}
++
+ .personal-groups-menu-button {
+   display: inline-flex;
+   align-items: center;
+@@ -760,18 +774,36 @@ tab-group[personal-inactive] {
+   display: none !important;
+ }
+ 
+-/* Private tabs: dashed tab label plus the window private indicator. */
++/* Private tabs: dashed tab label plus the same compact indicator as a private window. */
+ 
+ .tabbrowser-tab[personal-private] .tab-label {
+   text-decoration: underline dashed;
+   text-underline-offset: 2px;
+ }
+ 
+-:root[personal-private-tab] #TabsToolbar .private-browsing-indicator-with-label,
+-:root[personal-private-tab] #navigator-toolbox[tabs-hidden] #nav-bar > .private-browsing-indicator-with-label {
++:root[personal-private-tab] #TabsToolbar > .private-browsing-indicator-button,
++:root[personal-private-tab] #navigator-toolbox[tabs-hidden] #nav-bar > .private-browsing-indicator-button {
+   display: flex !important;
+ }
+ 
++@media not -moz-pref("browser.nova.enabled") {
++  :root[personal-private-tab] #TabsToolbar > .private-browsing-indicator-button,
++  :root[personal-private-tab] #navigator-toolbox[tabs-hidden] #nav-bar > .private-browsing-indicator-button {
++    display: none !important;
++  }
++
++  :root[personal-private-tab] #TabsToolbar .private-browsing-indicator-with-label,
++  :root[personal-private-tab] #navigator-toolbox[tabs-hidden] #nav-bar > .private-browsing-indicator-with-label {
++    display: flex !important;
++  }
++}
++
++@media not -moz-pref("privacy.userContext.ui.enabled") {
++  #appMenu-containers-button {
++    display: none !important;
++  }
++}
++
+ /* Private tabs only exist in regular windows. */
+ :root[privatebrowsingmode] #appMenu-new-private-tab-button,
+ :root[privatebrowsingmode] #menu_newPrivateTab,
+@@ -1075,6 +1107,8 @@ tab-group[personal-inactive] {
+   gap: var(--personal-dialog-gap);
+   box-sizing: border-box;
+   width: min(400px, calc(100vw - 32px));
++  max-height: calc(100vh - 32px);
++  overflow-y: auto;
+   padding: var(--personal-dialog-padding);
+   border: 1px solid var(--personal-border);
+   border-radius: 12px;
+@@ -1157,6 +1191,66 @@ tab-group[personal-inactive] {
+   outline-offset: 2px;
+ }
+ 
++.personal-icon-swatches {
++  display: flex;
++  flex-direction: column;
++  align-items: flex-start;
++  gap: 8px;
++}
++
++.personal-icon-swatches .personal-swatches {
++  width: 100%;
++}
++
++.personal-icon-swatch {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  background: transparent;
++}
++
++.personal-icon-swatch .userContext-icon {
++  display: block;
++  width: 16px;
++  height: 16px;
++  background-size: 16px;
++  fill: var(--personal-text);
++  --identity-icon-color: var(--personal-text);
++}
++
++.personal-icon-clear {
++  min-width: 0;
++  min-height: calc(var(--personal-dialog-control-height) - 2px);
++  padding: 4px 10px;
++  font-size: 0.92em;
++}
++
++.personal-icon-clear[aria-pressed="true"] {
++  border-color: var(--personal-text);
++  box-shadow: 0 0 0 1px var(--personal-border);
++}
++
++.personal-dialog-link-button {
++  align-self: flex-start;
++  padding: 0;
++  border: 0;
++  background: transparent;
++  color: var(--link-color, #0061e0);
++  font: inherit;
++  text-decoration: underline;
++  cursor: pointer;
++  appearance: none;
++}
++
++.personal-dialog-link-button:hover {
++  color: var(--link-color-hover, #0250bb);
++}
++
++.personal-dialog-link-button:focus-visible {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: 2px;
++}
++
+ .personal-dialog-footer {
+   display: flex;
+   justify-content: flex-end;
+diff --git a/browser/components/personal/content/personal-private-tabs.mjs b/browser/components/personal/content/personal-private-tabs.mjs
+index 14d60ef84028..38acd3cc6c6f 100644
+--- a/browser/components/personal/content/personal-private-tabs.mjs
++++ b/browser/components/personal/content/personal-private-tabs.mjs
+@@ -23,6 +23,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
+     "moz-src:///browser/components/sessionstore/TabStateCache.sys.mjs",
+ });
+ 
++const PRIVATE_START_URL = "about:privatebrowsing";
++
+ const NEW_PRIVATE_TAB_IDS = [
+   "appMenu-new-private-tab-button",
+   "menu_newPrivateTab",
+@@ -344,7 +346,12 @@ export class PersonalPrivateTabs {
+           return;
+         }
+         const openInTab = doc.getElementById("context-openlinkintab");
+-        linkItem.hidden = !openInTab || openInTab.hidden;
++        const openInContainerTab = doc.getElementById(
++          "context-openlinkincontainertab"
++        );
++        linkItem.hidden =
++          (!openInTab || openInTab.hidden) &&
++          (!openInContainerTab || openInContainerTab.hidden);
+       });
+       this.#addMenuListener(linkItem, "command", event => {
+         window.gContextMenu?.openLinkInTab(event);
+@@ -352,6 +359,25 @@ export class PersonalPrivateTabs {
+     } else if (linkItem && pbWindow) {
+       linkItem.hidden = true;
+     }
++
++    const infoPanel = doc.getElementById("private-browsing-info-panel");
++    if (infoPanel && !pbWindow) {
++      this.#addMenuListener(infoPanel, "popupshowing", event => {
++        if (event.target !== infoPanel) {
++          return;
++        }
++        const title = doc.getElementById("private-browsing-info-title");
++        if (!title) {
++          return;
++        }
++        doc.l10n.setAttributes(
++          title,
++          this.isSelectedPrivate()
++            ? "personal-private-tab-info-panel-title"
++            : "private-browsing-info-panel-title"
++        );
++      });
++    }
+   }
+ 
+   #attachShortcuts() {
+@@ -472,6 +498,70 @@ export class PersonalPrivateTabs {
+     }
+   }
+ 
++  #getTabURL(tab) {
++    try {
++      return tab?.linkedBrowser?.currentURI?.spec || "";
++    } catch (error) {
++      return "";
++    }
++  }
++
++  #isBlankStartURL(url) {
++    if (!url) {
++      return true;
++    }
++    const normalStart = window.BROWSER_NEW_TAB_URL || "about:newtab";
++    return (
++      url === "about:newtab" ||
++      url === "about:home" ||
++      url === "about:blank" ||
++      url === "chrome://browser/content/blanktab.html" ||
++      url === normalStart
++    );
++  }
++
++  #setPrivateStartLabel(tab) {
++    try {
++      const title = gBrowser.tabLocalization.formatValueSync(
++        "tabbrowser-empty-private-tab-title"
++      );
++      if (title && tab.getAttribute("label") !== title) {
++        tab.setAttribute("label", title);
++      }
++    } catch (error) {
++      // Localization may not be ready while the window is closing.
++    }
++  }
++
++  #setNormalStartLabel(tab) {
++    try {
++      const title =
++        typeof gBrowser.tabContainer?.getEmptyTabTitle === "function"
++          ? gBrowser.tabContainer.getEmptyTabTitle(tab)
++          : gBrowser.tabLocalization.formatValueSync(
++              "tabbrowser-empty-tab-title"
++            );
++      if (title && tab.getAttribute("label") !== title) {
++        tab.setAttribute("label", title);
++      }
++    } catch (error) {
++      // Localization may not be ready while the window is closing.
++    }
++  }
++
++  #loadTabURL(tab, url) {
++    try {
++      tab.linkedBrowser.loadURI(Services.io.newURI(url), {
++        triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
++      });
++    } catch (error) {
++      console.error(
++        "PersonalPrivateTabs: cannot load private tab start page",
++        error
++      );
++    }
++  }
++
+   #getGroupPlacementReference(group, anchorTab) {
+     const tabs = [...group.tabs];
+     if (anchorTab?.group !== group) {
+@@ -502,18 +592,16 @@ export class PersonalPrivateTabs {
+         ? openerTab
+         : gBrowser.selectedTab;
+     const reference = this.#getGroupPlacementReference(group, anchorTab);
++    const targetURL = url || PRIVATE_START_URL;
+     let tab = null;
+     try {
+-      tab = gBrowser.addTrustedTab(
+-        url || window.BROWSER_NEW_TAB_URL || "about:newtab",
+-        {
+-          userContextId: PRIVATE_CONTAINER_ID,
+-          inBackground: Boolean(inBackground),
+-          focusUrlBar: Boolean(focusUrlBar && !inBackground),
+-          skipAnimation: true,
+-          relatedToCurrent: false,
+-        }
+-      );
++      tab = gBrowser.addTrustedTab(targetURL, {
++        userContextId: PRIVATE_CONTAINER_ID,
++        inBackground: Boolean(inBackground),
++        focusUrlBar: Boolean(focusUrlBar && !inBackground),
++        skipAnimation: true,
++        relatedToCurrent: false,
++      });
+     } catch (error) {
+       console.error("PersonalPrivateTabs: cannot open private tab", error);
+       return null;
+@@ -522,6 +610,9 @@ export class PersonalPrivateTabs {
+       return null;
+     }
+     this.markTabPrivate(tab);
++    if (!url) {
++      this.#setPrivateStartLabel(tab);
++    }
+     this.manager.suppressEvents++;
+     this.manager.switching = true;
+     try {
+@@ -560,6 +651,8 @@ export class PersonalPrivateTabs {
+       return null;
+     }
+     const wasPrivate = isPrivateTab(tab);
++    const sourceURL = this.#getTabURL(tab);
++    const blankStart = this.#isBlankStartURL(sourceURL);
+     const group = tab.group?.isConnected ? tab.group : null;
+     const groupContainer = this.manager.getGroupContainerId(group);
+     const targetContextId = wasPrivate
+@@ -580,8 +673,19 @@ export class PersonalPrivateTabs {
+     }
+     if (!wasPrivate) {
+       this.markTabPrivate(newTab);
++      if (blankStart) {
++        this.#loadTabURL(newTab, PRIVATE_START_URL);
++        this.#setPrivateStartLabel(newTab);
++      }
+     } else {
+       unmarkPrivateTab(newTab);
++      if (sourceURL === PRIVATE_START_URL) {
++        this.#loadTabURL(
++          newTab,
++          window.BROWSER_NEW_TAB_URL || "about:newtab"
++        );
++        this.#setNormalStartLabel(newTab);
++      }
+       this.#scheduleClearIfNone();
+     }
+     this.manager.sync?.notifyLocalChange();
+diff --git a/browser/components/personal/content/personal-sync-engine.mjs b/browser/components/personal/content/personal-sync-engine.mjs
+index b5fd7fa842f1..18db5adbef92 100644
+--- a/browser/components/personal/content/personal-sync-engine.mjs
++++ b/browser/components/personal/content/personal-sync-engine.mjs
+@@ -57,6 +57,7 @@ function normalizeGroupFields(fields, { deleted = false, updatedAt, deviceId })
+   return {
+     label: deleted ? "" : String(fields?.label ?? ""),
+     color: String(fields?.color || "blue"),
++    icon: deleted ? "" : String(fields?.icon || ""),
+     defaultLabel: deleted ? false : Boolean(fields?.defaultLabel),
+     pinnedToPanel: deleted ? true : fields?.pinnedToPanel !== false,
+     order: deleted ? null : normalizeOrder(fields?.order),
+@@ -91,6 +92,7 @@ function cloneGroup(group) {
+     return {
+       label: "",
+       color: group.color || "blue",
++      icon: "",
+       defaultLabel: false,
+       pinnedToPanel: true,
+       order: null,
+@@ -102,6 +104,7 @@ function cloneGroup(group) {
+   return {
+     label: String(group.label ?? ""),
+     color: String(group.color || "blue"),
++    icon: String(group.icon || ""),
+     defaultLabel: Boolean(group.defaultLabel),
+     pinnedToPanel: group.pinnedToPanel !== false,
+     order: normalizeOrder(group.order),
+@@ -268,6 +271,7 @@ function groupFieldsFromSnapshot(group) {
+     defaultLabel: Boolean(group.defaultLabel),
+     label: group.defaultLabel ? "" : String(group.label ?? "").trim(),
+     color: String(group.color || "blue"),
++    icon: String(group.icon || ""),
+     pinnedToPanel: group.pinnedToPanel !== false,
+     order: normalizeOrder(group.order),
+   };
+@@ -286,6 +290,7 @@ function groupFieldsEqual(group, fields) {
+     !group.deleted &&
+     group.label === fields.label &&
+     group.color === fields.color &&
++    group.icon === fields.icon &&
+     group.defaultLabel === fields.defaultLabel &&
+     group.pinnedToPanel === fields.pinnedToPanel &&
+     normalizeOrder(group.order) === fields.order
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 19fb7c9ea6c8..7eeaec446281 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -5,9 +5,11 @@
+ import { tabsInOrder } from "chrome://browser/content/personal/personal-sync-engine.mjs";
+ import {
+   ATTR_GROUP_CONTAINER,
++  ATTR_GROUP_ICON,
+   getGroupContainerId,
+   getTabContainerId,
+   isPrivateTab,
++  normalizeGroupIcon,
+ } from "chrome://browser/content/personal/personal-containers.mjs";
+ 
+ export const ATTR_CLOUD = "personal-cloud";
+@@ -30,6 +32,7 @@ const VALID_COLORS = new Set([
+   "green",
+   "gray",
+   "red",
++  "violet",
+ ]);
+ 
+ function newId() {
+@@ -189,6 +192,7 @@ export function collectLocalSnapshot(manager) {
+       cloudId,
+       label: defaultLabel ? "" : String(group.label || "").trim(),
+       color: String(group.color || "blue"),
++      icon: normalizeGroupIcon(group.getAttribute(ATTR_GROUP_ICON) || ""),
+       defaultLabel,
+       // Panel pinning is a local UI preference and is intentionally not synced.
+       pinnedToPanel: true,
+@@ -232,6 +236,10 @@ function createCloudGroup(manager, cloudId, groupRecord) {
+   if (cloudId === "main") {
+     group.setAttribute(ATTR_MAIN_GROUP, "true");
+   }
++  const icon = normalizeGroupIcon(groupRecord.icon);
++  if (icon) {
++    group.setAttribute(ATTR_GROUP_ICON, icon);
++  }
+   if (groupRecord.defaultLabel) {
+     group.setAttribute(ATTR_DEFAULT_LABEL, "true");
+   }
+@@ -280,6 +288,14 @@ function updateCloudGroup(manager, group, record, cloudId) {
+       // Ignore invalid color.
+     }
+   }
++  const icon = normalizeGroupIcon(groupRecord.icon);
++  if (icon) {
++    if (group.getAttribute(ATTR_GROUP_ICON) !== icon) {
++      group.setAttribute(ATTR_GROUP_ICON, icon);
++    }
++  } else if (group.hasAttribute(ATTR_GROUP_ICON)) {
++    group.removeAttribute(ATTR_GROUP_ICON);
++  }
+ }
+ 
+ function findCloudGroupInWindow(manager, syncId, excludedGroup) {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 708bec6c85e3..2b7422c10caf 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -3,6 +3,7 @@ import { PersonalSync } from "chrome://browser/content/personal/personal-sync.mj
+ import { PersonalPrivateTabs } from "chrome://browser/content/personal/personal-private-tabs.mjs";
+ import {
+   ATTR_GROUP_CONTAINER,
++  ATTR_GROUP_ICON,
+   PRIVATE_CONTAINER_ID,
+   getContainerColor,
+   getContainerLabel,
+@@ -10,10 +11,12 @@ import {
+   getPublicContainer,
+   getTabContainerId,
+   getTabUserContextId,
++  isContainersEnabled,
+   isPrivateContainerTab,
+   isPrivateTab,
+   isPublicContainerId,
+   markPrivateTab,
++  normalizeGroupIcon,
+   toContainerId,
+ } from "chrome://browser/content/personal/personal-containers.mjs";
+ 
+@@ -37,7 +40,9 @@ const PERSONAL_MAIN_GROUP = "personal-main-group";
+ const PERSONAL_CLOUD = "personal-cloud";
+ const PERSONAL_CLOUD_ID = "personal-cloud-id";
+ const PERSONAL_LOCAL_ONLY = "personal-local-only";
++const PERSONAL_CONTAINER_AUTO_LABEL = "personal-container-auto-label";
+ const PREF_SHOW_COUNTS = "browser.personal.groups.showCounts";
++const PREF_CONTAINERS_ENABLED = "privacy.userContext.enabled";
+ const PREF_RAIL_WIDTH = "browser.personal.groups.railWidth";
+ const PREF_UI_FONT_SIZE = "browser.personal.ui.fontSize";
+ const MIN_UI_FONT_SIZE = 10;
+@@ -133,6 +138,9 @@ class PersonalTabGroupsManager {
+   }
+ 
+   getGroupContainerId(group) {
++    if (!isContainersEnabled()) {
++      return 0;
++    }
+     const containerId = readGroupContainerId(group);
+     if (!containerId || !isPublicContainerId(containerId)) {
+       return 0;
+@@ -144,6 +152,36 @@ class PersonalTabGroupsManager {
+     return this.getGroupContainerId(group) > 0;
+   }
+ 
++  getGroupIcon(group) {
++    if (!group?.isConnected) {
++      return "";
++    }
++    const custom = normalizeGroupIcon(group.getAttribute(ATTR_GROUP_ICON));
++    if (custom) {
++      return custom;
++    }
++    return this.isDefaultGroup(group) ? "home" : "";
++  }
++
++  setGroupIcon(group, icon) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    const normalized = normalizeGroupIcon(icon);
++    const current = normalizeGroupIcon(group.getAttribute(ATTR_GROUP_ICON));
++    if (normalized === current) {
++      return false;
++    }
++    if (normalized) {
++      group.setAttribute(ATTR_GROUP_ICON, normalized);
++    } else {
++      group.removeAttribute(ATTR_GROUP_ICON);
++    }
++    this.sync?.notifyLocalChange();
++    this.ui?.scheduleUpdate();
++    return true;
++  }
++
+   getContainerName(containerId) {
+     try {
+       return String(
+@@ -174,7 +212,7 @@ class PersonalTabGroupsManager {
+ 
+   ensureContainerGroup(containerId) {
+     const targetId = toContainerId(containerId);
+-    if (!targetId || !isPublicContainerId(targetId)) {
++    if (!isContainersEnabled() || !targetId || !isPublicContainerId(targetId)) {
+       return null;
+     }
+     const existing = this.getGroupForContainer(targetId);
+@@ -191,6 +229,7 @@ class PersonalTabGroupsManager {
+       return null;
+     }
+     group.setAttribute(ATTR_GROUP_CONTAINER, String(targetId));
++    group.setAttribute(PERSONAL_CONTAINER_AUTO_LABEL, "true");
+     group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
+     group.removeAttribute(PERSONAL_CLOUD);
+     group.removeAttribute(PERSONAL_CLOUD_ID);
+@@ -226,7 +265,7 @@ class PersonalTabGroupsManager {
+       return true;
+     }
+     if (targetId) {
+-      if (!isPublicContainerId(targetId)) {
++      if (!isContainersEnabled() || !isPublicContainerId(targetId)) {
+         return false;
+       }
+       if (this.getGroupForContainer(targetId, group)) {
+@@ -658,6 +697,14 @@ class PersonalTabGroupsManager {
+       return;
+     }
+     this._containerObserver = (subject, topic) => {
++      if (
++        topic === "contextual-identity-created" ||
++        topic === "contextual-identity-updated" ||
++        topic === "contextual-identity-reordered"
++      ) {
++        queueMicrotask(() => this.#refreshContainerAutoLabels());
++        return;
++      }
+       if (topic !== "contextual-identity-deleted") {
+         return;
+       }
+@@ -676,7 +723,62 @@ class PersonalTabGroupsManager {
+       }
+       this.#handleContainerRemoved(containerId);
+     };
+-    Services.obs.addObserver(this._containerObserver, "contextual-identity-deleted");
++    for (const topic of [
++      "contextual-identity-created",
++      "contextual-identity-updated",
++      "contextual-identity-reordered",
++      "contextual-identity-deleted",
++    ]) {
++      Services.obs.addObserver(this._containerObserver, topic);
++    }
++  }
++
++  #refreshContainerAutoLabels() {
++    if (!this.initialized) {
++      return;
++    }
++    let changed = false;
++    for (const group of gBrowser.tabGroups) {
++      if (!group.hasAttribute(PERSONAL_CONTAINER_AUTO_LABEL)) {
++        continue;
++      }
++      const containerId = readGroupContainerId(group);
++      if (!containerId) {
++        continue;
++      }
++      const name = this.getContainerName(containerId);
++      if (name && group.label !== name) {
++        try {
++          group.label = name;
++          changed = true;
++        } catch (error) {
++          // Ignore invalid label updates while the group is closing.
++        }
++      }
++    }
++    if (changed) {
++      this.sync?.notifyLocalChange();
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  #handleContainersDisabled() {
++    let changed = false;
++    for (const group of gBrowser.tabGroups) {
++      if (!group.hasAttribute(ATTR_GROUP_CONTAINER)) {
++        continue;
++      }
++      group.removeAttribute(ATTR_GROUP_CONTAINER);
++      group.removeAttribute(PERSONAL_CONTAINER_AUTO_LABEL);
++      if (!group.hasAttribute(PERSONAL_LOCAL_ONLY)) {
++        group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
++      }
++      changed = true;
++    }
++    if (changed) {
++      this.sync?.notifyLocalChange();
++    }
++    this.ui?.scheduleUpdate();
+   }
+ 
+   #handleContainerRemoved(containerId) {
+@@ -692,6 +794,7 @@ class PersonalTabGroupsManager {
+     }
+     for (const group of groups) {
+       group.removeAttribute(ATTR_GROUP_CONTAINER);
++      group.removeAttribute(PERSONAL_CONTAINER_AUTO_LABEL);
+       if (!group.hasAttribute(PERSONAL_LOCAL_ONLY)) {
+         group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
+       }
+@@ -725,19 +828,21 @@ class PersonalTabGroupsManager {
+   }
+ 
+   #validateGroupContainers() {
++    const containersEnabled = isContainersEnabled();
+     for (const group of gBrowser.tabGroups) {
+       if (!group.hasAttribute(ATTR_GROUP_CONTAINER)) {
+         continue;
+       }
+       const rawId = readGroupContainerId(group);
+-      if (rawId && isPublicContainerId(rawId)) {
++      if (containersEnabled && rawId && isPublicContainerId(rawId)) {
+         continue;
+       }
+       group.removeAttribute(ATTR_GROUP_CONTAINER);
++      group.removeAttribute(PERSONAL_CONTAINER_AUTO_LABEL);
+       if (!group.hasAttribute(PERSONAL_LOCAL_ONLY)) {
+         group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
+       }
+-      if (!rawId) {
++      if (!containersEnabled || !rawId) {
+         continue;
+       }
+       const tabs = [...group.tabs].filter(
+@@ -880,10 +985,17 @@ class PersonalTabGroupsManager {
+         this.#applyUiFontSize();
+       } else if (data === PREF_RAIL_WIDTH) {
+         this.ui?.applyRailWidth();
++      } else if (data === PREF_CONTAINERS_ENABLED) {
++        if (!Services.prefs.getBoolPref(PREF_CONTAINERS_ENABLED, true)) {
++          this.#handleContainersDisabled();
++        } else {
++          this.ui?.scheduleUpdate();
++        }
+       }
+     };
+     Services.prefs.addObserver(PREF_UI_FONT_SIZE, this._prefObserver);
+     Services.prefs.addObserver(PREF_RAIL_WIDTH, this._prefObserver);
++    Services.prefs.addObserver(PREF_CONTAINERS_ENABLED, this._prefObserver);
+   }
+ 
+   #scheduleLocaleRefresh() {
+@@ -1185,10 +1297,14 @@ class PersonalTabGroupsManager {
+       this._originalAddTab = null;
+     }
+     if (this._containerObserver) {
+-      Services.obs.removeObserver(
+-        this._containerObserver,
+-        "contextual-identity-deleted"
+-      );
++      for (const topic of [
++        "contextual-identity-created",
++        "contextual-identity-updated",
++        "contextual-identity-reordered",
++        "contextual-identity-deleted",
++      ]) {
++        Services.obs.removeObserver(this._containerObserver, topic);
++      }
+       this._containerObserver = null;
+     }
+     if (this._localeObserver) {
+@@ -1201,6 +1317,7 @@ class PersonalTabGroupsManager {
+     if (this._prefObserver) {
+       Services.prefs.removeObserver(PREF_UI_FONT_SIZE, this._prefObserver);
+       Services.prefs.removeObserver(PREF_RAIL_WIDTH, this._prefObserver);
++      Services.prefs.removeObserver(PREF_CONTAINERS_ENABLED, this._prefObserver);
+       this._prefObserver = null;
+     }
+     if (this._localeRefreshTimer) {
+@@ -1601,7 +1718,12 @@ class PersonalTabGroupsManager {
+     let group = this.activeGroup;
+     let shouldActivate = false;
+     const contextId = getTabContainerId(tab);
+-    if (!isPrivateTab(tab) && contextId > 0 && isPublicContainerId(contextId)) {
++    if (
++      !isPrivateTab(tab) &&
++      contextId > 0 &&
++      isContainersEnabled() &&
++      isPublicContainerId(contextId)
++    ) {
+       group = this.getGroupForContainer(contextId);
+       if (!group) {
+         group = this.ensureContainerGroup(contextId);
+@@ -1990,6 +2112,12 @@ class PersonalTabGroupsManager {
+     if (color && group.color !== color) {
+       group.color = color;
+     }
++    if (
++      trimmedLabel !== currentLabel &&
++      group.hasAttribute(PERSONAL_CONTAINER_AUTO_LABEL)
++    ) {
++      group.removeAttribute(PERSONAL_CONTAINER_AUTO_LABEL);
++    }
+     this.sync?.notifyLocalChange();
+     this.ui?.scheduleUpdate();
+   }
+diff --git a/browser/components/privatebrowsing/content/aboutPrivateBrowsing.html b/browser/components/privatebrowsing/content/aboutPrivateBrowsing.html
+index c5ba88b544ea..fca2051e49a8 100644
+--- a/browser/components/privatebrowsing/content/aboutPrivateBrowsing.html
++++ b/browser/components/privatebrowsing/content/aboutPrivateBrowsing.html
+@@ -28,6 +28,7 @@
+     <link rel="localization" href="toolkit/branding/brandings.ftl" />
+     <link rel="localization" href="toolkit/global/mozPromo.ftl" />
+     <link rel="localization" href="browser/aboutPrivateBrowsing.ftl" />
++    <link rel="localization" href="browser/personal.ftl" />
+     <script src="chrome://browser/content/aboutPrivateBrowsing.js"></script>
+     <script
+       type="module"
+diff --git a/browser/components/privatebrowsing/content/aboutPrivateBrowsing.js b/browser/components/privatebrowsing/content/aboutPrivateBrowsing.js
+index 911604565f10..c25965fdd273 100644
+--- a/browser/components/privatebrowsing/content/aboutPrivateBrowsing.js
++++ b/browser/components/privatebrowsing/content/aboutPrivateBrowsing.js
+@@ -390,7 +390,9 @@ document.addEventListener("DOMContentLoaded", function () {
+     RPMAddMessageListener(SHOW_DEVTOOLS_MESSAGE, showDevToolsMessage);
+     return;
+   }
+-  if (!RPMIsWindowPrivate()) {
++  const isPrivateTab =
++    typeof RPMIsPrivateTab === "function" && RPMIsPrivateTab();
++  if (!RPMIsWindowPrivate() && !isPrivateTab) {
+     document.documentElement.classList.remove("private");
+     document.documentElement.classList.add("normal");
+     document
+@@ -450,6 +452,23 @@ document.addEventListener("DOMContentLoaded", function () {
+     );
+   }
+ 
++  if (isPrivateTab) {
++    const subheader = document.querySelector(".nova-subheader");
++    if (subheader) {
++      document.l10n.setAttributes(
++        subheader,
++        "personal-about-private-browsing-subheader"
++      );
++    }
++    const infoBody = document.getElementById("info-body");
++    if (infoBody) {
++      document.l10n.setAttributes(
++        infoBody,
++        "personal-about-private-browsing-body"
++      );
++    }
++  }
++
+   // Redesign experiment: swap the static mask for the animated intro, played
+   // once per profile (seen-once flag persisted via RPMSetPref) and skipped
+   // under reduced motion.
+diff --git a/browser/components/sessionstore/TabGroupState.sys.mjs b/browser/components/sessionstore/TabGroupState.sys.mjs
+index f2cf44fc4118..07946831cfe8 100644
+--- a/browser/components/sessionstore/TabGroupState.sys.mjs
++++ b/browser/components/sessionstore/TabGroupState.sys.mjs
+@@ -132,6 +132,13 @@ class _TabGroupState {
+     if (containerId) {
+       data.personalContainerId = containerId;
+     }
++    let groupIcon = tabGroup.getAttribute("personal-group-icon");
++    if (groupIcon) {
++      data.personalGroupIcon = groupIcon;
++    }
++    if (tabGroup.hasAttribute("personal-container-auto-label")) {
++      data.personalContainerAutoLabel = true;
++    }
+     return data;
+   }
+ 
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index cf431868cd1e..9c7d4375cd46 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -2525,7 +2525,7 @@ export class Tabbrowser {
+   ) {
+     // Convert some non-content title (actually a url) to human readable title
+     if (!isContentTitle && this.documentGlobal.isBlankPageURL(aTitle)) {
+-      aTitle = this.tabContainer.emptyTabTitle;
++      aTitle = this.tabContainer.getEmptyTabTitle(aTab);
+     }
+ 
+     if (aTitle) {
+@@ -2604,7 +2604,15 @@ export class Tabbrowser {
+         }
+       }
+ 
+-      if (title && !this.documentGlobal.isBlankPageURL(title)) {
++      const isPrivateStartPage =
++        title === "about:privatebrowsing" &&
++        (aTab.hasAttribute("personal-private") ||
++          Number(aTab.getAttribute("usercontextid") || 0) === 65535);
++      if (
++        title &&
++        !isPrivateStartPage &&
++        !this.documentGlobal.isBlankPageURL(title)
++      ) {
+         isURL = true;
+         if (title.length <= 500 || !Tabbrowser.#dataURLRegEx.test(title)) {
+           // Try to unescape not-ASCII URIs using the current character set.
+@@ -2620,7 +2628,7 @@ export class Tabbrowser {
+         }
+       } else {
+         // No suitable URI? Fall back to our untitled string.
+-        title = this.tabContainer.emptyTabTitle;
++        title = this.tabContainer.getEmptyTabTitle(aTab);
+       }
+     }
+ 
+@@ -4324,6 +4332,12 @@ export class Tabbrowser {
+     if (stateData.personalContainerId) {
+       group.setAttribute("personal-container-id", stateData.personalContainerId);
+     }
++    if (stateData.personalGroupIcon) {
++      group.setAttribute("personal-group-icon", stateData.personalGroupIcon);
++    }
++    if (stateData.personalContainerAutoLabel) {
++      group.setAttribute("personal-container-auto-label", "true");
++    }
+     return group;
+   }
+ 
+@@ -4752,7 +4766,7 @@ export class Tabbrowser {
+ 
+     if (!noInitialLabel) {
+       if (this.documentGlobal.isBlankPageURL(uriString)) {
+-        t.setAttribute("label", this.tabContainer.emptyTabTitle);
++        t.setAttribute("label", this.tabContainer.getEmptyTabTitle(t));
+       } else {
+         // Set URL as label so that the tab isn't empty initially.
+         this.setInitialTabTitle(t, uriString, {
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index bcc4d4806df7..d766352af63b 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -39,6 +39,9 @@ var TabContextMenu = {
+           name: "priority-items",
+           items: [
+             "#context_openANewTab",
++            "#context_openNewPrivateTab",
++            "#context_openNewPrivateWindow",
++            "#context_openPrivateSeparator",
+             [
+               "#context_moveTabToNewGroup",
+               "#context_moveSplitViewToNewGroup",
+@@ -68,6 +71,7 @@ var TabContextMenu = {
+             ],
+             "#context_unloadTab",
+             ["#context_duplicateTab", "#context_duplicateTabs"],
++            "#context_togglePrivateTab",
+             "#context_tabStateSeparator",
+           ],
+         },
+@@ -192,6 +196,8 @@ var TabContextMenu = {
+           name: "priority-items",
+           items: [
+             "#context_openANewTab",
++            "#context_openNewPrivateTab",
++            "#context_openNewPrivateWindow",
+             ["#context_duplicateTab", "#context_duplicateTabs"],
+             "#context_openAndOrganizeSeparator",
+           ],
+@@ -209,6 +215,7 @@ var TabContextMenu = {
+             ["#context_playTab", "#context_playSelectedTabs"],
+             ["#context_reloadTab", "#context_reloadSelectedTabs"],
+             "#context_unloadTab",
++            "#context_togglePrivateTab",
+             "#context_tabStateSeparator",
+           ],
+         },
+@@ -290,7 +297,7 @@ var TabContextMenu = {
+         {
+           /* Items that have no place in this layout and should always be hidden */
+           name: "unused",
+-          items: ["#context_askChat"],
++          items: ["#context_askChat", "#context_openPrivateSeparator"],
+         },
+         {
+           /*
+diff --git a/browser/components/tabbrowser/content/tabs.mjs b/browser/components/tabbrowser/content/tabs.mjs
+index 510a9e279ec0..694ce5547f7f 100644
+--- a/browser/components/tabbrowser/content/tabs.mjs
++++ b/browser/components/tabbrowser/content/tabs.mjs
+@@ -931,16 +931,26 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+ 
+   // Utilities
+ 
+-  get emptyTabTitle() {
++  getEmptyTabTitle(tab = this.selectedItem) {
+     // Normal tab title is used also in the permanent private browsing mode.
+-    const l10nId =
++    const privateWindow =
+       lazy.PrivateBrowsingUtils.isWindowPrivate(window) &&
+-      !Services.prefs.getBoolPref("browser.privatebrowsing.autostart")
++      !Services.prefs.getBoolPref("browser.privatebrowsing.autostart");
++    const privateTab = Boolean(
++      tab?.hasAttribute?.("personal-private") ||
++        Number(tab?.getAttribute?.("usercontextid") || 0) === 65535
++    );
++    const l10nId =
++      privateWindow || privateTab
+         ? "tabbrowser-empty-private-tab-title"
+         : "tabbrowser-empty-tab-title";
+     return gBrowser.tabLocalization.formatValueSync(l10nId);
+   }
+ 
++  get emptyTabTitle() {
++    return this.getEmptyTabTitle();
++  }
++
+   get tabbox() {
+     return /** @type {MozTabbox} */ (
+       document.getElementById("tabbrowser-tabbox")
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index c21b3aec3b91..9ec8d9f0000c 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -7,7 +7,6 @@ personal-groups-new-name = Group { $number }
+ personal-groups-move-title = Move tabs to…
+ personal-groups-move-empty = No other groups
+ personal-groups-move-cancel = Cancel
+-personal-groups-menu-rename = Rename
+ personal-groups-menu-move-left = Move group left
+ personal-groups-menu-move-right = Move group right
+ personal-groups-menu-move = Move tabs to…
+@@ -17,9 +16,10 @@ personal-groups-menu-pin-panel = Pin to panel
+ personal-groups-menu-close-tabs = Close group tabs
+ personal-groups-menu-delete = Delete group
+ personal-groups-menu-settings = Settings
+-personal-groups-dialog-rename-title = Rename group
+ personal-groups-dialog-name = Name
+ personal-groups-dialog-color = Color
++personal-groups-dialog-icon = Icon
++personal-groups-dialog-icon-clear = No icon
+ personal-groups-dialog-cancel = Cancel
+ personal-groups-dialog-save = Save
+ personal-groups-dialog-settings-title = Group settings
+@@ -82,6 +82,9 @@ personal-groups-scroll-right =
+ personal-groups-color-red =
+     .title = Red
+     .aria-label = Red
++personal-groups-color-violet =
++    .title = Violet
++    .aria-label = Violet
+ personal-groups-resize-handle =
+     .aria-label = Resize group panel. Double-click to reset to automatic width.
+ 
+@@ -109,6 +112,8 @@ personal-groups-dialog-container-bind-confirm = Bind container
+ personal-groups-dialog-container-unbind-title = Remove container from group?
+ personal-groups-dialog-container-unbind-message = Tabs in this group will be reopened without a container. The group will stay local.
+ personal-groups-dialog-container-unbind-confirm = Remove container
++personal-groups-dialog-manage-containers = Manage containers…
++personal-groups-container-disabled = Containers are disabled in Settings
+ personal-groups-cloud-toggle-on-tooltip =
+     .title = Group sync is on. Click to turn it off
+     .aria-label = Group sync is on. Click to turn it off
+@@ -251,14 +256,30 @@ personal-sync-error-not-ready = Sync is still starting.
+ personal-toolbar-button-new-private-tab =
+     .label = New private tab
+     .tooltiptext = Open a new private tab
+-personal-appmenuitem-new-private-tab = New private tab
+-personal-menu-file-new-private-tab = New private tab
+-personal-tab-context-new-private-tab = New private tab
+-personal-tab-context-new-private-window = New private window
+-personal-tab-context-toggle-private = { $isPrivate ->
+-    [true] Exit private tab
+-   *[false] Make tab private
+-}
+-personal-toolbar-context-new-private-tab = New private tab
+-personal-toolbar-context-new-private-window = New private window
+-personal-context-open-link-private-tab = Open Link in New Private Tab
++personal-appmenuitem-new-private-tab =
++    .label = New private tab
++personal-menu-file-new-private-tab =
++    .label = New private tab
++personal-tab-context-new-private-tab =
++    .label = New private tab
++personal-tab-context-new-private-window =
++    .label = New private window
++personal-tab-context-toggle-private =
++    .label = { $isPrivate ->
++        [true] Exit private tab
++       *[false] Make tab private
++    }
++personal-toolbar-context-new-private-tab =
++    .label = New private tab
++personal-toolbar-context-new-private-window =
++    .label = New private window
++personal-context-open-link-private-tab =
++    .label = Open Link in New Private Tab
++personal-private-tab-info-panel-title = You’re in a Private Tab
++personal-about-private-browsing-subheader = We’ll erase every search and sign-in when you close all your Private Tabs and Windows. { -brand-short-name }’s built-in protections are on here too, like blocking trackers.
++personal-about-private-browsing-body = Closing all your Private Tabs and Windows deletes your cookies, history, and site data.
++
++## Personal browser: container management
++
++personal-appmenuitem-containers =
++    .label = Manage containers
+diff --git a/browser/themes/shared/toolbarbutton-icons.css b/browser/themes/shared/toolbarbutton-icons.css
+index 001698e2dcd4..18d308a1e192 100644
+--- a/browser/themes/shared/toolbarbutton-icons.css
++++ b/browser/themes/shared/toolbarbutton-icons.css
+@@ -121,7 +121,8 @@ toolbar .toolbarbutton-1 {
+   list-style-image: url("chrome://browser/skin/new-tab.svg");
+ }
+ 
+-#privatebrowsing-button {
++#privatebrowsing-button,
++#personal-new-private-tab-button {
+   list-style-image: url("chrome://browser/skin/privateBrowsing.svg");
+ }
+ 
+diff --git a/toolkit/actors/RemotePageChild.sys.mjs b/toolkit/actors/RemotePageChild.sys.mjs
+index f67a81fd8754..81888b1a0007 100644
+--- a/toolkit/actors/RemotePageChild.sys.mjs
++++ b/toolkit/actors/RemotePageChild.sys.mjs
+@@ -36,6 +36,7 @@ export class RemotePageChild extends JSWindowActorChild {
+       "RPMSetPref",
+       "RPMGetFormatURLPref",
+       "RPMIsWindowPrivate",
++      "RPMIsPrivateTab",
+     ];
+ 
+     this.exportFunctions(exportableFunctions);
+@@ -216,4 +217,15 @@ export class RemotePageChild extends JSWindowActorChild {
+   RPMIsWindowPrivate() {
+     return lazy.PrivateBrowsingUtils.isContentWindowPrivate(this.contentWindow);
+   }
++
++  RPMIsPrivateTab() {
++    try {
++      const originAttributes =
++        this.browsingContext?.originAttributes ||
++        this.document?.nodePrincipal?.originAttributes;
++      return Number(originAttributes?.userContextId || 0) === 65535;
++    } catch (error) {
++      return false;
++    }
++  }
+ }
+diff --git a/toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs b/toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs
+index a24a85870967..9e5045f1655c 100644
+--- a/toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs
++++ b/toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs
+@@ -4,6 +4,9 @@
+ 
+ const SAVE_DELAY_MS = 1500;
+ const CONTEXTUAL_IDENTITY_ENABLED_PREF = "privacy.userContext.enabled";
++// Reserved by the personal browser for private tabs; public containers and
++// container-tab cleanup must never count or clear these tabs.
++const RESERVED_PRIVATE_TAB_USER_CONTEXT_ID = 65535;
+ 
+ // Canonical container colors and icons live in the fxcontainers component.
+ // Adding/renaming one there must be mirrored in (kept in sync by
+@@ -796,11 +799,17 @@ _ContextualIdentityService.prototype = {
+       let tabbrowser = win.gBrowser;
+       for (let i = tabbrowser.tabs.length - 1; i >= 0; --i) {
+         let tab = tabbrowser.tabs[i];
+-        if (
+-          tab.hasAttribute("usercontextid") &&
+-          (!userContextId ||
+-            parseInt(tab.getAttribute("usercontextid"), 10) == userContextId)
+-        ) {
++        if (!tab.hasAttribute("usercontextid")) {
++          continue;
++        }
++        const tabUserContextId = parseInt(
++          tab.getAttribute("usercontextid"),
++          10
++        );
++        if (tabUserContextId === RESERVED_PRIVATE_TAB_USER_CONTEXT_ID) {
++          continue;
++        }
++        if (!userContextId || tabUserContextId == userContextId) {
+           callback(tab, tabbrowser);
+         }
+       }
+@@ -827,6 +836,8 @@ _ContextualIdentityService.prototype = {
+       // Skip any userContextIds that should not be cleared.
+       if (
+         cookie.originAttributes.userContextId >= minUserContextId &&
++        cookie.originAttributes.userContextId !==
++          RESERVED_PRIVATE_TAB_USER_CONTEXT_ID &&
+         !keepDataContextIds.includes(cookie.originAttributes.userContextId)
+       ) {
+         cookiesUserContextIds.add(cookie.originAttributes.userContextId);
+diff --git a/toolkit/modules/RemotePageAccessManager.sys.mjs b/toolkit/modules/RemotePageAccessManager.sys.mjs
+index ceb8c7a6864c..e7f2ac53b51a 100644
+--- a/toolkit/modules/RemotePageAccessManager.sys.mjs
++++ b/toolkit/modules/RemotePageAccessManager.sys.mjs
+@@ -185,6 +185,7 @@ export let RemotePageAccessManager = {
+       RPMRemoveMessageListener: ["*"],
+       RPMGetFormatURLPref: ["app.support.baseURL"],
+       RPMIsWindowPrivate: ["*"],
++      RPMIsPrivateTab: ["*"],
+       RPMGetBoolPref: [
+         "browser.nova.enabled",
+         "browser.privateWindowRedesign.enabled",

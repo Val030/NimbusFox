@@ -1,0 +1,3665 @@
+From e10d5b982e383f6c6d7db420b0407fa7cc1dcb27 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 22 Dec 2026 00:20:43 +0300
+Subject: [PATCH 078/158] Add full end-to-end sync categories
+
+Sync bookmarks, passwords, history, addresses, payment cards, prefs and add-ons/themes (extensions install from AMO) through the existing Yandex.Disk E2E vault. Shard category records by id with per-category HKDF keys, LWW clocks and tombstones, keep encrypted category shadows in the profile, extend group/tab sync with panel pinning and suspended tab state (scroll/video), and add per-category toggles/status in Sync settings.
+---
+ browser/app/profile/firefox.js                |   8 +
+ .../personal/content/personal-sync-addons.mjs | 308 +++++++
+ .../content/personal-sync-autofill.mjs        | 144 ++++
+ .../content/personal-sync-bookmarks.mjs       | 514 ++++++++++++
+ .../personal/content/personal-sync-engine.mjs |  38 +-
+ .../personal/content/personal-sync-groups.mjs | 148 +++-
+ .../content/personal-sync-history.mjs         | 228 ++++++
+ .../content/personal-sync-passwords.mjs       | 190 +++++
+ .../personal/content/personal-sync-prefs.mjs  | 256 ++++++
+ .../content/personal-sync-records.mjs         | 473 +++++++++++
+ .../content/personal-sync-settings.css        |  16 +
+ .../content/personal-sync-settings.mjs        |  47 ++
+ .../personal/content/personal-sync-store.mjs  |  27 +
+ .../personal/content/personal-sync-yandex.mjs |  11 +-
+ .../personal/content/personal-sync.mjs        | 769 +++++++++++++++++-
+ browser/components/personal/jar.mn            |   7 +
+ browser/locales/en-US/browser/personal.ftl    |  11 +-
+ 17 files changed, 3176 insertions(+), 19 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-sync-addons.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-autofill.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-bookmarks.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-history.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-passwords.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-prefs.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-records.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 201ee150e811..8790a71ba097 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1288,6 +1288,14 @@ pref(
+ pref("browser.personal.sync.yandex.apiBase", "https://cloud-api.yandex.net/v1/disk");
+ pref("browser.personal.sync.pushDelayMs", 1200);
+ pref("browser.personal.sync.autoSyncIntervalSeconds", 60);
++pref("browser.personal.sync.categories.bookmarks", true);
++pref("browser.personal.sync.categories.history", true);
++pref("browser.personal.sync.categories.passwords", true);
++pref("browser.personal.sync.categories.addresses", true);
++pref("browser.personal.sync.categories.creditcards", true);
++pref("browser.personal.sync.categories.prefs", true);
++pref("browser.personal.sync.categories.addons", true);
++pref("browser.personal.sync.addons.amoApiBase", "https://addons.mozilla.org/api/v5");
+ 
+ pref("browser.tabs.groups.smart.enabled", true);
+ 
+diff --git a/browser/components/personal/content/personal-sync-addons.mjs b/browser/components/personal/content/personal-sync-addons.mjs
+new file mode 100644
+index 000000000000..b20d02c4a597
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-addons.mjs
+@@ -0,0 +1,308 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++const DEFAULT_AMO_API_BASE = "https://addons.mozilla.org/api/v5";
++const AMO_API_PREF = "browser.personal.sync.addons.amoApiBase";
++
++function getAddonManager() {
++  return ChromeUtils.importESModule(
++    "resource://gre/modules/AddonManager.sys.mjs"
++  ).AddonManager;
++}
++
++function isSyncableAddon(addon, AddonManager) {
++  if (!addon || !["extension", "theme"].includes(addon.type)) {
++    return false;
++  }
++  if (addon.isSystem || addon.isBuiltin || addon.hidden) {
++    return false;
++  }
++  if (addon.temporarilyInstalled) {
++    return false;
++  }
++  if (!addon.isSyncable) {
++    return false;
++  }
++  // Only add-ons signed through AMO (or bundled signed additions) are synced.
++  if (!(Number(addon.signedState) > 0)) {
++    return false;
++  }
++  if (
++    addon.pendingOperations & AddonManager.PENDING_UNINSTALL
++  ) {
++    return false;
++  }
++  return true;
++}
++
++function isExtensionEnabled(addon, AddonManager) {
++  const pending = addon.pendingOperations || 0;
++  if (pending & AddonManager.PENDING_ENABLE) {
++    return true;
++  }
++  if (pending & AddonManager.PENDING_DISABLE) {
++    return false;
++  }
++  return !addon.userDisabled;
++}
++
++function normalizeAddonFields(value) {
++  const addonID = String(value.addonID || "");
++  const type = value.type === "theme" ? "theme" : "extension";
++  if (!addonID) {
++    return null;
++  }
++  if (type === "theme") {
++    return { addonID, type, enabled: false };
++  }
++  return { addonID, type, enabled: Boolean(value.enabled) };
++}
++
++async function fetchAMOInstallInfo(addonID, type) {
++  const base = (
++    Services.prefs.getStringPref(AMO_API_PREF, DEFAULT_AMO_API_BASE) ||
++    DEFAULT_AMO_API_BASE
++  ).replace(/\/+$/, "");
++  const url = `${base}/addons/addon/${encodeURIComponent(addonID)}/`;
++  const controller = new AbortController();
++  const timeout = setTimeout(() => controller.abort(), 20000);
++  let response;
++  try {
++    response = await fetch(url, {
++      credentials: "omit",
++      headers: { Accept: "application/json" },
++      signal: controller.signal,
++    });
++  } catch (error) {
++    return null;
++  } finally {
++    clearTimeout(timeout);
++  }
++  if (!response.ok) {
++    return null;
++  }
++  let payload;
++  try {
++    payload = await response.json();
++  } catch (error) {
++    return null;
++  }
++  const fileURL = payload?.current_version?.file?.url;
++  if (typeof fileURL !== "string" || !/^https?:/i.test(fileURL)) {
++    return null;
++  }
++  if (
++    !fileURL.startsWith("https://") &&
++    !base.startsWith("http://127.0.0.1")
++  ) {
++    return null;
++  }
++  const localizedName = payload?.name;
++  return {
++    url: fileURL,
++    type,
++    name:
++      typeof localizedName === "string"
++        ? localizedName
++        : localizedName?.["en-US"] || addonID,
++  };
++}
++
++async function installAddonFromAMO(addonID, type) {
++  const AddonManager = getAddonManager();
++  const info = await fetchAMOInstallInfo(addonID, type);
++  if (!info) {
++    return null;
++  }
++  let install;
++  try {
++    install = await AddonManager.getInstallForURL(info.url, {
++      id: addonID,
++      type: info.type,
++      name: info.name,
++      telemetryInfo: { source: "sync" },
++    });
++  } catch (error) {
++    return null;
++  }
++  if (!install) {
++    return null;
++  }
++  try {
++    const result = await new Promise((resolve, reject) => {
++      const timer = setTimeout(
++        () => reject(new Error("addon-install-timeout")),
++        60000
++      );
++      const finish = (fn, value) => {
++        clearTimeout(timer);
++        install.removeListener(listener);
++        fn(value);
++      };
++      const listener = {
++        onInstallEnded(installResult, addon) {
++          finish(resolve, { install: installResult, addon });
++        },
++        onInstallFailed(installResult) {
++          finish(reject, new Error(`addon-install-failed:${installResult?.error}`));
++        },
++        onDownloadFailed(installResult) {
++          finish(reject, new Error(`addon-download-failed:${installResult?.error}`));
++        },
++      };
++      install.addListener(listener);
++      install.install();
++    });
++    return result.addon || (await AddonManager.getAddonByID(addonID));
++  } catch (error) {
++    return null;
++  }
++}
++
++async function uninstallAddon(AddonManager, addon) {
++  await new Promise(resolve => {
++    let finished = false;
++    const finish = () => {
++      if (finished) {
++        return;
++      }
++      finished = true;
++      clearTimeout(timer);
++      AddonManager.removeAddonListener(listener);
++      resolve();
++    };
++    const listener = {
++      onUninstalled(uninstalled) {
++        if (uninstalled?.id === addon.id) {
++          finish();
++        }
++      },
++      onUninstalling(uninstalling, needsRestart) {
++        if (uninstalling?.id === addon.id && needsRestart) {
++          finish();
++        }
++      },
++    };
++    const timer = setTimeout(finish, 8000);
++    AddonManager.addAddonListener(listener);
++    try {
++      const result = addon.uninstall();
++      if (result?.then) {
++        result.then(finish).catch(finish);
++      }
++    } catch (error) {
++      finish();
++    }
++  });
++}
++
++async function activateDesiredTheme(AddonManager) {
++  let themeID = "";
++  try {
++    themeID = Services.prefs.getStringPref("extensions.activeThemeID", "");
++  } catch (error) {
++    themeID = "";
++  }
++  if (!themeID) {
++    return;
++  }
++  try {
++    const theme = await AddonManager.getAddonByID(themeID);
++    if (theme?.type === "theme" && !theme.isActive && !theme.appDisabled) {
++      await theme.enable();
++    }
++  } catch (error) {
++    // The theme may not be installed yet; a later sync retries.
++  }
++}
++
++export function createAddonsAdapter() {
++  return {
++    category: "addons",
++
++    async collect() {
++      const AddonManager = getAddonManager();
++      const addons = await AddonManager.getAllAddons();
++      const entries = [];
++      for (const addon of addons) {
++        if (!isSyncableAddon(addon, AddonManager)) {
++          continue;
++        }
++        const fields = normalizeAddonFields({
++          addonID: addon.id,
++          type: addon.type,
++          enabled:
++            addon.type === "extension"
++              ? isExtensionEnabled(addon, AddonManager)
++              : false,
++        });
++        if (!fields) {
++          continue;
++        }
++        const installedAt = addon.installDate?.getTime?.() || 0;
++        entries.push({
++          id: fields.addonID,
++          fields,
++          updatedAt: installedAt,
++        });
++      }
++      return entries;
++    },
++
++    async apply(mergedRecords) {
++      const AddonManager = getAddonManager();
++      const addons = await AddonManager.getAllAddons();
++      const localMap = new Map(addons.map(addon => [addon.id, addon]));
++      const missingIds = [];
++
++      for (const [id, record] of Object.entries(mergedRecords || {})) {
++        if (record.deleted) {
++          const addon = localMap.get(id);
++          if (
++            addon &&
++            !addon.isSystem &&
++            !addon.isBuiltin &&
++            addon.isSyncable
++          ) {
++            await uninstallAddon(AddonManager, addon);
++            localMap.delete(id);
++          }
++          continue;
++        }
++        const fields = normalizeAddonFields({ ...record, addonID: id });
++        if (!fields) {
++          continue;
++        }
++        let addon = localMap.get(fields.addonID) || null;
++        if (!addon) {
++          addon = await installAddonFromAMO(fields.addonID, fields.type);
++          if (addon) {
++            localMap.set(fields.addonID, addon);
++          }
++        }
++        if (!addon) {
++          missingIds.push(fields.addonID);
++          continue;
++        }
++        if (fields.type === "extension") {
++          const currentEnabled = isExtensionEnabled(addon, AddonManager);
++          if (fields.enabled !== currentEnabled && !addon.appDisabled) {
++            try {
++              if (fields.enabled) {
++                await addon.enable();
++              } else {
++                await addon.disable();
++              }
++            } catch (error) {
++              // Keep the current state if the add-on rejects the change.
++            }
++          }
++        }
++      }
++
++      await activateDesiredTheme(AddonManager);
++      return { missingIds };
++    },
++  };
++}
+diff --git a/browser/components/personal/content/personal-sync-autofill.mjs b/browser/components/personal/content/personal-sync-autofill.mjs
+new file mode 100644
+index 000000000000..31ea448d11b4
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-autofill.mjs
+@@ -0,0 +1,144 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import {
++  recordFields,
++  sameFields,
++} from "chrome://browser/content/personal/personal-sync-records.mjs";
++
++const { formAutofillStorage } = ChromeUtils.importESModule(
++  "resource://autofill/FormAutofillStorage.sys.mjs"
++);
++
++const META_FIELDS = new Set([
++  "guid",
++  "version",
++  "timeCreated",
++  "timeLastModified",
++  "timeLastUsed",
++  "timesUsed",
++  "deleted",
++  "_sync",
++]);
++
++function normalizeAutofillFields(raw) {
++  const result = {};
++  for (const [key, value] of Object.entries(raw || {})) {
++    if (META_FIELDS.has(key) || value === undefined || value === null) {
++      continue;
++    }
++    result[key] = value;
++  }
++  return result;
++}
++
++export function createAutofillAdapter(category) {
++  if (category !== "addresses" && category !== "creditcards") {
++    throw new Error(`invalid-autofill-category:${category}`);
++  }
++  const collectionName =
++    category === "addresses" ? "addresses" : "creditCards";
++
++  const getStorage = async () => {
++    await formAutofillStorage.initialize();
++    return formAutofillStorage[collectionName];
++  };
++
++  return {
++    category,
++
++    async collect() {
++      const storage = await getStorage();
++      const records = await storage.getAll({ rawData: true });
++      const entries = [];
++      for (const raw of records) {
++        if (!raw?.guid || raw.deleted) {
++          continue;
++        }
++        const fields = normalizeAutofillFields(raw);
++        entries.push({
++          id: String(raw.guid),
++          fields,
++          updatedAt:
++            Number(raw.timeLastModified) || Number(raw.timeCreated) || 0,
++        });
++      }
++      return entries;
++    },
++
++    async apply(mergedRecords, localEntries) {
++      const storage = await getStorage();
++      const localMap = new Map();
++      for (const entry of localEntries || []) {
++        localMap.set(entry.id, normalizeAutofillFields(entry.fields || {}));
++      }
++
++      for (const [id, record] of Object.entries(mergedRecords || {})) {
++        if (record.deleted) {
++          if (!localMap.has(id)) {
++            continue;
++          }
++          try {
++            await storage.remove(id, { sourceSync: true });
++            localMap.delete(id);
++          } catch (error) {
++            // Record may already have been removed.
++          }
++          continue;
++        }
++        const fields = normalizeAutofillFields(recordFields(record));
++        const local = localMap.get(id) || null;
++        if (local && sameFields(fields, local)) {
++          continue;
++        }
++        const entry = {
++          ...fields,
++          guid: id,
++          version: storage.version,
++          timeCreated:
++            Number(fields.timeCreated) ||
++            Number(record.updatedAt) ||
++            Date.now(),
++          timeLastModified: Number(record.updatedAt) || Date.now(),
++        };
++        try {
++          storage.migrateRemoteRecord(entry);
++          entry.timeLastModified = Number(record.updatedAt) || Date.now();
++        } catch (error) {
++          // Migration is best-effort for malformed legacy records.
++        }
++        if (local) {
++          try {
++            await storage.update(id, fields);
++            localMap.set(id, fields);
++          } catch (error) {
++            // Keep the existing local record and retry on the next sync.
++          }
++          continue;
++        }
++        let handled = false;
++        try {
++          const dupeGuid = await storage.findDuplicateGUID(entry);
++          if (dupeGuid && dupeGuid !== id) {
++            storage.changeGUID(dupeGuid, id);
++            await storage.update(id, fields);
++            localMap.set(id, fields);
++            handled = true;
++          }
++        } catch (error) {
++          handled = false;
++        }
++        if (handled) {
++          continue;
++        }
++        try {
++          await storage.add(entry, { sourceSync: true });
++          localMap.set(id, fields);
++        } catch (error) {
++          // Invalid or duplicate record; keep going with other entries.
++        }
++      }
++    },
++  };
++}
+diff --git a/browser/components/personal/content/personal-sync-bookmarks.mjs b/browser/components/personal/content/personal-sync-bookmarks.mjs
+new file mode 100644
+index 000000000000..04c528ed9c73
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-bookmarks.mjs
+@@ -0,0 +1,514 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { recordFields } from "chrome://browser/content/personal/personal-sync-records.mjs";
++
++const { PlacesUtils } = ChromeUtils.importESModule(
++  "resource://gre/modules/PlacesUtils.sys.mjs"
++);
++
++const ROOT_GUIDS = new Set([
++  PlacesUtils.bookmarks.menuGuid,
++  PlacesUtils.bookmarks.toolbarGuid,
++  PlacesUtils.bookmarks.unfiledGuid,
++  PlacesUtils.bookmarks.mobileGuid,
++]);
++
++const DEFAULT_BOOKMARK_URLS = new Set([
++  "https://support.mozilla.org/products/firefox",
++  "https://support.mozilla.org/kb/customize-firefox-controls-buttons-and-toolbars?utm_source=firefox-browser&utm_medium=default-bookmarks&utm_campaign=customize",
++  "https://www.mozilla.org/contribute/",
++  "https://www.mozilla.org/about/",
++]);
++
++function isFactoryDefaultFolderNode(node) {
++  if (node?.typeCode !== PlacesUtils.bookmarks.TYPE_FOLDER) {
++    return false;
++  }
++  const children = (node.children || []).filter(
++    child => child?.guid && child.guid !== PlacesUtils.bookmarks.tagsGuid
++  );
++  if (children.length !== DEFAULT_BOOKMARK_URLS.size) {
++    return false;
++  }
++  return children.every(
++    child =>
++      child.typeCode === PlacesUtils.bookmarks.TYPE_BOOKMARK &&
++      DEFAULT_BOOKMARK_URLS.has(child.uri)
++  );
++}
++
++function hasRemoteFactoryDefaultFolder(remoteRecords) {
++  const records = remoteRecords || {};
++  for (const [id, record] of Object.entries(records)) {
++    if (
++      record?.deleted ||
++      record.kind !== "folder" ||
++      ROOT_GUIDS.has(id) ||
++      !Array.isArray(record.children) ||
++      record.children.length !== DEFAULT_BOOKMARK_URLS.size
++    ) {
++      continue;
++    }
++    if (
++      record.children.every(childId => {
++        const child = records[childId];
++        return (
++          child &&
++          !child.deleted &&
++          child.kind === "bookmark" &&
++          DEFAULT_BOOKMARK_URLS.has(child.url)
++        );
++      })
++    ) {
++      return true;
++    }
++  }
++  return false;
++}
++
++function kindForType(typeCode) {
++  if (typeCode === PlacesUtils.bookmarks.TYPE_BOOKMARK) {
++    return "bookmark";
++  }
++  if (typeCode === PlacesUtils.bookmarks.TYPE_FOLDER) {
++    return "folder";
++  }
++  if (typeCode === PlacesUtils.bookmarks.TYPE_SEPARATOR) {
++    return "separator";
++  }
++  return "";
++}
++
++function typeForKind(kind) {
++  if (kind === "bookmark") {
++    return PlacesUtils.bookmarks.TYPE_BOOKMARK;
++  }
++  if (kind === "folder") {
++    return PlacesUtils.bookmarks.TYPE_FOLDER;
++  }
++  if (kind === "separator") {
++    return PlacesUtils.bookmarks.TYPE_SEPARATOR;
++  }
++  return 0;
++}
++
++function tagsFromNode(node) {
++  return String(node.tags || "")
++    .split(",")
++    .map(tag => tag.trim())
++    .filter(Boolean)
++    .sort();
++}
++
++function normalizeBookmarkFields(value) {
++  const kind = ["bookmark", "folder", "separator"].includes(value.kind)
++    ? value.kind
++    : "bookmark";
++  const fields = {
++    kind,
++    parentGuid: String(value.parentGuid || ""),
++    title: kind === "separator" ? "" : String(value.title || ""),
++    url: kind === "bookmark" ? String(value.url || "") : "",
++    children: Array.isArray(value.children)
++      ? value.children.map(guid => String(guid)).filter(Boolean)
++      : [],
++    dateAdded: Math.max(0, Math.floor(Number(value.dateAdded) || 0)),
++    tags:
++      kind === "bookmark" && Array.isArray(value.tags)
++        ? [...new Set(value.tags.map(tag => String(tag)))].sort()
++        : [],
++  };
++  return fields;
++}
++
++export function createBookmarksAdapter() {
++  let skippedDefaultFolders = [];
++  return {
++    category: "bookmarks",
++
++    async collect({ initialJoin = false, remoteRecords = null } = {}) {
++      const rootGuid = PlacesUtils.bookmarks.rootGuid;
++      const tagsGuid = PlacesUtils.bookmarks.tagsGuid;
++      const tree = await PlacesUtils.promiseBookmarksTree(rootGuid);
++      const entries = [];
++      skippedDefaultFolders = [];
++      if (!tree) {
++        return entries;
++      }
++      const skipLocalDefaults =
++        initialJoin && hasRemoteFactoryDefaultFolder(remoteRecords);
++
++      const visit = (node, parentGuid) => {
++        if (!node?.guid || node.guid === tagsGuid) {
++          return;
++        }
++        if (skipLocalDefaults && isFactoryDefaultFolderNode(node)) {
++          skippedDefaultFolders.push(node.guid);
++          return;
++        }
++        const kind = kindForType(node.typeCode);
++        if (!kind) {
++          return;
++        }
++        const childNodes = (node.children || []).filter(
++          child => child?.guid && child.guid !== tagsGuid
++        );
++        const fields = normalizeBookmarkFields({
++          kind,
++          parentGuid: ROOT_GUIDS.has(node.guid) ? "" : parentGuid || "",
++          title: ROOT_GUIDS.has(node.guid) ? "" : node.title || "",
++          url: node.uri || "",
++          children:
++            kind === "folder" ? childNodes.map(child => child.guid) : [],
++          dateAdded:
++            ROOT_GUIDS.has(node.guid) || !node.dateAdded
++              ? 0
++              : Math.floor(Number(node.dateAdded) / 1000),
++          tags: kind === "bookmark" ? tagsFromNode(node) : [],
++        });
++        entries.push({
++          id: node.guid,
++          fields,
++          updatedAt: fields.dateAdded || 0,
++        });
++        if (kind === "folder") {
++          for (const child of childNodes) {
++            visit(child, node.guid);
++          }
++        }
++      };
++
++      for (const child of tree.children || []) {
++        visit(child, rootGuid);
++      }
++      return entries;
++    },
++
++    async apply(mergedRecords, localEntries) {
++      const SOURCE_SYNC = PlacesUtils.bookmarks.SOURCES.SYNC;
++      const live = new Map();
++      const deletedIds = [];
++      for (const [id, record] of Object.entries(mergedRecords || {})) {
++        if (ROOT_GUIDS.has(id)) {
++          if (!record.deleted) {
++            live.set(id, normalizeBookmarkFields(recordFields(record)));
++          }
++          continue;
++        }
++        if (record.deleted) {
++          deletedIds.push(id);
++        } else {
++          live.set(id, normalizeBookmarkFields(recordFields(record)));
++        }
++      }
++
++      const localMap = new Map();
++      for (const entry of localEntries || []) {
++        localMap.set(entry.id, normalizeBookmarkFields(entry.fields || {}));
++      }
++
++      const removeGuid = async guid => {
++        try {
++          await PlacesUtils.bookmarks.remove(guid, { source: SOURCE_SYNC });
++        } catch (error) {
++          // The item may already have been removed by a parent folder removal.
++        }
++      };
++
++      for (const guid of skippedDefaultFolders) {
++        await removeGuid(guid);
++      }
++      skippedDefaultFolders = [];
++
++      // Remove tombstones first, tracking folder descendants that go away with
++      // their parent so live remote records can be recreated below.
++      const collectDescendants = (guid, result) => {
++        for (const [id, fields] of localMap) {
++          if (fields.parentGuid === guid) {
++            result.add(id);
++            collectDescendants(id, result);
++          }
++        }
++      };
++      for (const id of deletedIds) {
++        if (!localMap.has(id)) {
++          continue;
++        }
++        const fields = localMap.get(id);
++        const removed = new Set([id]);
++        if (fields.kind === "folder") {
++          collectDescendants(id, removed);
++        }
++        for (const removedId of removed) {
++          localMap.delete(removedId);
++        }
++        await removeGuid(id);
++      }
++
++      const fallbackParent = PlacesUtils.bookmarks.unfiledGuid;
++      const parentKnown = guid =>
++        ROOT_GUIDS.has(guid) || live.has(guid) || localMap.has(guid);
++      const parentActual = guid =>
++        ROOT_GUIDS.has(guid) || localMap.has(guid);
++
++      const resolveParent = fields => {
++        const parent = fields.parentGuid;
++        if (parentKnown(parent)) {
++          return parent;
++        }
++        return fallbackParent;
++      };
++
++      const insertRecord = async (id, fields, { parentGuid = null } = {}) => {
++        const type = typeForKind(fields.kind);
++        if (!type || ROOT_GUIDS.has(id)) {
++          return false;
++        }
++        if (fields.kind === "bookmark" && !fields.url) {
++          return false;
++        }
++        const parent = parentGuid || resolveParent(fields);
++        if (!parentActual(parent)) {
++          return false;
++        }
++        const dateAdded = fields.dateAdded
++          ? new Date(fields.dateAdded)
++          : new Date();
++        const info = {
++          guid: id,
++          parentGuid: parent,
++          index: PlacesUtils.bookmarks.DEFAULT_INDEX,
++          type,
++          title: fields.kind === "separator" ? "" : fields.title,
++          dateAdded,
++          lastModified: dateAdded,
++          source: SOURCE_SYNC,
++        };
++        if (fields.kind === "bookmark") {
++          info.url = fields.url;
++        }
++        try {
++          await PlacesUtils.bookmarks.insert(info);
++          localMap.set(id, { ...fields, parentGuid: parent });
++          return true;
++        } catch (error) {
++          return false;
++        }
++      };
++
++      // Create missing folders first (so children can be placed), then other
++      // items. Repeat until stable to handle arbitrary nesting.
++      const folders = [...live.entries()].filter(
++        ([id, fields]) => fields.kind === "folder" && !ROOT_GUIDS.has(id)
++      );
++      const nonFolders = [...live.entries()].filter(
++        ([id, fields]) => fields.kind !== "folder" && !ROOT_GUIDS.has(id)
++      );
++      let remainingFolders = folders.filter(([id]) => !localMap.has(id));
++      let guard = remainingFolders.length + 2;
++      while (remainingFolders.length && guard-- > 0) {
++        const deferred = [];
++        const failed = [];
++        let progressed = false;
++        for (const [id, fields] of remainingFolders) {
++          const parent = resolveParent(fields);
++          if (!parentActual(parent)) {
++            deferred.push([id, fields]);
++            continue;
++          }
++          const inserted = await insertRecord(id, fields, {
++            parentGuid: parent,
++          });
++          if (inserted) {
++            progressed = true;
++          } else {
++            failed.push([id, fields]);
++          }
++        }
++        if (failed.length) {
++          // Invalid record: mark it handled so its children can still fall
++          // back to the unfiled root rather than spinning.
++          for (const [id, fields] of failed) {
++            localMap.set(id, fields);
++          }
++          progressed = true;
++        }
++        if (!deferred.length) {
++          break;
++        }
++        if (!progressed) {
++          // Orphaned subtrees: fall back to the unfiled root if possible.
++          for (const [id, fields] of deferred) {
++            const ok = await insertRecord(id, fields, {
++              parentGuid: fallbackParent,
++            });
++            if (!ok) {
++              localMap.set(id, { ...fields, parentGuid: fallbackParent });
++            }
++          }
++          break;
++        }
++        remainingFolders = deferred;
++      }
++
++      for (const [id, fields] of nonFolders) {
++        if (localMap.has(id)) {
++          continue;
++        }
++        let parent = resolveParent(fields);
++        if (!parentActual(parent)) {
++          parent = fallbackParent;
++        }
++        if (!parentActual(parent)) {
++          continue;
++        }
++        const inserted = await insertRecord(id, fields, {
++          parentGuid: parent,
++        });
++        if (!inserted) {
++          localMap.set(id, { ...fields, parentGuid: parent });
++        }
++      }
++
++      // Update existing items (title, url, parent moves).
++      const folderChildrenChanged = new Set();
++      for (const [id, fields] of live) {
++        if (ROOT_GUIDS.has(id)) {
++          continue;
++        }
++        const local = localMap.get(id);
++        if (!local) {
++          continue;
++        }
++        const localKind = local.kind;
++        if (localKind !== fields.kind) {
++          // Type changed for the same GUID: recreate the item.
++          await removeGuid(id);
++          localMap.delete(id);
++          if (await insertRecord(id, fields)) {
++            folderChildrenChanged.add(fields.parentGuid);
++            folderChildrenChanged.add(local.parentGuid);
++          }
++          continue;
++        }
++        let desiredParent = resolveParent(fields);
++        if (!parentActual(desiredParent)) {
++          desiredParent = fallbackParent;
++        }
++        const parentChanged = local.parentGuid !== desiredParent;
++        const titleChanged =
++          fields.kind !== "separator" && local.title !== fields.title;
++        const urlChanged =
++          fields.kind === "bookmark" && local.url !== fields.url;
++        if (!parentChanged && !titleChanged && !urlChanged) {
++          continue;
++        }
++        const update = { guid: id, source: SOURCE_SYNC };
++        if (titleChanged) {
++          update.title = fields.title;
++        }
++        if (urlChanged && fields.url) {
++          update.url = fields.url;
++        }
++        if (parentChanged) {
++          update.parentGuid = desiredParent;
++          update.index = PlacesUtils.bookmarks.DEFAULT_INDEX;
++        }
++        try {
++          await PlacesUtils.bookmarks.update(update);
++          localMap.set(id, { ...fields, parentGuid: desiredParent });
++          if (parentChanged) {
++            folderChildrenChanged.add(desiredParent);
++            folderChildrenChanged.add(local.parentGuid);
++          }
++        } catch (error) {
++          // Keep the existing local item if Places rejects the update.
++        }
++      }
++
++      // Effective child order: the folder's LWW children list filtered to live
++      // items whose parent really is this folder, followed by any concurrent
++      // additions that were not in the winning list.
++      for (const [folderId, folderFields] of live) {
++        if (folderFields.kind !== "folder") {
++          continue;
++        }
++        const childrenOfFolder = [];
++        for (const [id, fields] of live) {
++          if (id === folderId || ROOT_GUIDS.has(id)) {
++            continue;
++          }
++          const desiredParent = resolveParent(fields);
++          if (desiredParent === folderId) {
++            childrenOfFolder.push({ id, fields });
++          }
++        }
++        if (!childrenOfFolder.length) {
++          continue;
++        }
++        const byId = new Map(childrenOfFolder.map(item => [item.id, item]));
++        const ordered = [];
++        const seen = new Set();
++        for (const childId of folderFields.children) {
++          if (byId.has(childId) && !seen.has(childId)) {
++            ordered.push(childId);
++            seen.add(childId);
++          }
++        }
++        const extras = childrenOfFolder
++          .filter(item => !seen.has(item.id))
++          .sort(
++            (a, b) =>
++              a.fields.dateAdded - b.fields.dateAdded ||
++              a.id.localeCompare(b.id)
++          );
++        for (const item of extras) {
++          ordered.push(item.id);
++        }
++        if (!ordered.length) {
++          continue;
++        }
++        try {
++          await PlacesUtils.bookmarks.reorder(folderId, ordered, {
++            source: SOURCE_SYNC,
++          });
++        } catch (error) {
++          // Keep the existing local order if reordering fails.
++        }
++      }
++
++      // Apply tags from the union across live bookmarks sharing a URL.
++      const tagsByURL = new Map();
++      for (const fields of live.values()) {
++        if (fields.kind !== "bookmark" || !fields.url) {
++          continue;
++        }
++        if (!tagsByURL.has(fields.url)) {
++          tagsByURL.set(fields.url, new Set());
++        }
++        for (const tag of fields.tags || []) {
++          tagsByURL.get(fields.url).add(tag);
++        }
++      }
++      for (const [url, desiredSet] of tagsByURL) {
++        const desired = [...desiredSet].sort();
++        try {
++          const uri = Services.io.newURI(url);
++          const current = PlacesUtils.tagging.getTagsForURI(uri);
++          const toAdd = desired.filter(tag => !current.includes(tag));
++          const toRemove = current.filter(tag => !desiredSet.has(tag));
++          if (toAdd.length) {
++            PlacesUtils.tagging.tagURI(uri, toAdd, SOURCE_SYNC);
++          }
++          if (toRemove.length) {
++            PlacesUtils.tagging.untagURI(uri, toRemove, SOURCE_SYNC);
++          }
++        } catch (error) {
++          // Tagging is best-effort for non-taggable URLs.
++        }
++      }
++    },
++  };
++}
+diff --git a/browser/components/personal/content/personal-sync-engine.mjs b/browser/components/personal/content/personal-sync-engine.mjs
+index 7792a1c75a94..3d7f63b29b85 100644
+--- a/browser/components/personal/content/personal-sync-engine.mjs
++++ b/browser/components/personal/content/personal-sync-engine.mjs
+@@ -67,6 +67,25 @@ function normalizeGroupFields(fields, { deleted = false, updatedAt, deviceId })
+   };
+ }
+ 
++function normalizeScrollY(value) {
++  const number = Number(value);
++  if (!Number.isFinite(number) || number <= 0) {
++    return 0;
++  }
++  return Math.floor(number);
++}
++
++function normalizeVideoTime(value) {
++  if (value === null || value === undefined || value === "") {
++    return null;
++  }
++  const number = Number(value);
++  if (!Number.isFinite(number) || number <= 0) {
++    return null;
++  }
++  return number;
++}
++
+ function normalizeTabEntry(entry) {
+   if (!entry || typeof entry !== "object") {
+     return null;
+@@ -82,6 +101,10 @@ function normalizeTabEntry(entry) {
+     pinned: Boolean(entry.pinned),
+     order: Number.isFinite(order) ? Math.max(0, Math.floor(order)) : 0,
+     splitKey: String(entry.splitKey || ""),
++    suspended: Boolean(entry.suspended),
++    suspendedTitle: String(entry.suspendedTitle || ""),
++    scrollY: normalizeScrollY(entry.scrollY),
++    videoTime: normalizeVideoTime(entry.videoTime),
+     deleted: false,
+     updatedAt,
+     deviceId,
+@@ -128,6 +151,10 @@ function cloneTab(entry) {
+     pinned: Boolean(entry.pinned),
+     order: Math.max(0, Math.floor(Number(entry.order) || 0)),
+     splitKey: String(entry.splitKey || ""),
++    suspended: Boolean(entry.suspended),
++    suspendedTitle: String(entry.suspendedTitle || ""),
++    scrollY: normalizeScrollY(entry.scrollY),
++    videoTime: normalizeVideoTime(entry.videoTime),
+     deleted: false,
+     updatedAt: numberOrZero(entry.updatedAt),
+     deviceId: String(entry.deviceId || ""),
+@@ -285,6 +312,10 @@ function tabFieldsFromSnapshot(tab) {
+     pinned: Boolean(tab.pinned),
+     order: Math.max(0, Math.floor(Number(tab.order) || 0)),
+     splitKey: String(tab.splitKey || ""),
++    suspended: Boolean(tab.suspended),
++    suspendedTitle: String(tab.suspendedTitle || ""),
++    scrollY: normalizeScrollY(tab.scrollY),
++    videoTime: normalizeVideoTime(tab.videoTime),
+   };
+ }
+ 
+@@ -307,7 +338,12 @@ function tabFieldsEqual(entry, fields) {
+     entry.url === fields.url &&
+     entry.pinned === fields.pinned &&
+     entry.order === fields.order &&
+-    String(entry.splitKey || "") === String(fields.splitKey || "")
++    String(entry.splitKey || "") === String(fields.splitKey || "") &&
++    Boolean(entry.suspended) === Boolean(fields.suspended) &&
++    String(entry.suspendedTitle || "") === String(fields.suspendedTitle || "") &&
++    normalizeScrollY(entry.scrollY) === normalizeScrollY(fields.scrollY) &&
++    normalizeVideoTime(entry.videoTime) ===
++      normalizeVideoTime(fields.videoTime)
+   );
+ }
+ 
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 7e011c9f7596..3c8dd72791e0 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -5,8 +5,44 @@
+ import { tabsInOrder } from "chrome://browser/content/personal/personal-sync-engine.mjs";
+ import {
+   ATTR_TAB_SUSPENDED,
++  getSuspendedTabTitle,
+   getSuspendedTabURL,
++  setSuspendedTabData,
+ } from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
++
++const { SessionStore } = ChromeUtils.importESModule(
++  "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs"
++);
++
++const SUSPENDED_SCROLL_KEY = "personal-suspended-scroll-y";
++const SUSPENDED_VIDEO_TIME_KEY = "personal-suspended-video-time";
++
++function setCustomSuspendedValue(tab, key, value) {
++  try {
++    if (value) {
++      SessionStore.setCustomTabValue?.(tab, key, String(value));
++    } else {
++      SessionStore.deleteCustomTabValue?.(tab, key);
++    }
++  } catch (error) {
++    // Persisting restoration state is best-effort.
++  }
++}
++
++function applySuspendedCustomValues(tab, entry) {
++  const scrollY = Number(entry.scrollY);
++  setCustomSuspendedValue(
++    tab,
++    SUSPENDED_SCROLL_KEY,
++    Number.isFinite(scrollY) && scrollY > 0 ? Math.round(scrollY) : ""
++  );
++  const videoTime = Number(entry.videoTime);
++  setCustomSuspendedValue(
++    tab,
++    SUSPENDED_VIDEO_TIME_KEY,
++    Number.isFinite(videoTime) && videoTime > 0 ? videoTime : ""
++  );
++}
+ import {
+   ATTR_GROUP_CONTAINER,
+   ATTR_GROUP_ICON,
+@@ -240,11 +276,38 @@ export function collectLocalSnapshot(manager) {
+       if (!url) {
+         continue;
+       }
++      const suspended = tab.hasAttribute(ATTR_TAB_SUSPENDED);
++      let suspendedTitle = "";
++      let scrollY = 0;
++      let videoTime = null;
++      if (suspended) {
++        suspendedTitle = getSuspendedTabTitle(tab) || tab.label || url;
++        try {
++          const rawScroll = Number.parseFloat(
++            SessionStore.getCustomTabValue?.(tab, SUSPENDED_SCROLL_KEY) || "0"
++          );
++          if (Number.isFinite(rawScroll) && rawScroll > 0) {
++            scrollY = Math.round(rawScroll);
++          }
++          const rawVideo = Number.parseFloat(
++            SessionStore.getCustomTabValue?.(tab, SUSPENDED_VIDEO_TIME_KEY) || ""
++          );
++          if (Number.isFinite(rawVideo) && rawVideo > 0) {
++            videoTime = rawVideo;
++          }
++        } catch (error) {
++          // Custom values are best-effort.
++        }
++      }
+       tabs.push({
+         syncId,
+         url,
+         pinned: tab.hasAttribute(ATTR_PINNED),
+         splitKey: splitKeys.get(tab) || "",
++        suspended,
++        suspendedTitle,
++        scrollY,
++        videoTime,
+         order: order++,
+       });
+     }
+@@ -254,8 +317,9 @@ export function collectLocalSnapshot(manager) {
+       color: String(group.color || "blue"),
+       icon: normalizeGroupIcon(group.getAttribute(ATTR_GROUP_ICON) || ""),
+       defaultLabel,
+-      // Panel pinning is a local UI preference and is intentionally not synced.
+-      pinnedToPanel: true,
++      pinnedToPanel: manager.isPinnedToPanel
++        ? manager.isPinnedToPanel(group)
++        : group.getAttribute(ATTR_PINNED_TO_PANEL) !== "false",
+       // Order is the position among synced groups, independent of local-only
+       // and container groups that stay on this device.
+       order: groups.length,
+@@ -293,6 +357,10 @@ function createCloudGroup(manager, cloudId, groupRecord) {
+   }
+   group.setAttribute(ATTR_CLOUD, "true");
+   group.setAttribute(ATTR_CLOUD_ID, cloudId);
++  group.setAttribute(
++    ATTR_PINNED_TO_PANEL,
++    groupRecord.pinnedToPanel === false ? "false" : "true"
++  );
+   if (cloudId === "main") {
+     group.setAttribute(ATTR_MAIN_GROUP, "true");
+   }
+@@ -320,6 +388,10 @@ function updateCloudGroup(manager, group, record, cloudId) {
+   if (cloudId === "main" && !group.hasAttribute(ATTR_MAIN_GROUP)) {
+     group.setAttribute(ATTR_MAIN_GROUP, "true");
+   }
++  const pinnedValue = groupRecord.pinnedToPanel === false ? "false" : "true";
++  if (group.getAttribute(ATTR_PINNED_TO_PANEL) !== pinnedValue) {
++    group.setAttribute(ATTR_PINNED_TO_PANEL, pinnedValue);
++  }
+   const wantDefaultLabel = Boolean(groupRecord.defaultLabel);
+   if (wantDefaultLabel) {
+     if (!group.hasAttribute(ATTR_DEFAULT_LABEL)) {
+@@ -406,7 +478,7 @@ function getGroupSplitWrappers(group) {
+   );
+ }
+ 
+-function reconcileGroupTabs(manager, group, record) {
++async function reconcileGroupTabs(manager, group, record) {
+   const desired = tabsInOrder(record);
+   const desiredIds = new Set(desired.map(entry => entry.syncId));
+   const localById = new Map();
+@@ -439,11 +511,14 @@ function reconcileGroupTabs(manager, group, record) {
+     }
+     if (!tab) {
+       let created = null;
++      const wantSuspended = Boolean(entry.suspended) && Boolean(url);
+       try {
+-        created = gBrowser.addTrustedTab(url || "about:blank", {
+-          inBackground: true,
+-          tabGroup: group,
+-        });
++        const options = { inBackground: true, tabGroup: group };
++        if (wantSuspended) {
++          options.createLazyBrowser = true;
++          options.lazyTabTitle = entry.suspendedTitle || url;
++        }
++        created = gBrowser.addTrustedTab(url || "about:blank", options);
+       } catch (error) {
+         try {
+           created = gBrowser.addTrustedTab("about:blank", {
+@@ -469,6 +544,14 @@ function reconcileGroupTabs(manager, group, record) {
+         removeTabQuietly(created);
+         continue;
+       }
++      if (
++        wantSuspended &&
++        created.hasAttribute("pending") &&
++        !created.hasAttribute(ATTR_TAB_SUSPENDED)
++      ) {
++        setSuspendedTabData(created, url, entry.suspendedTitle || url);
++        applySuspendedCustomValues(created, entry);
++      }
+       tab = created;
+       localById.set(syncId, tab);
+     }
+@@ -485,8 +568,50 @@ function reconcileGroupTabs(manager, group, record) {
+     } else if (tab.hasAttribute(ATTR_PINNED)) {
+       tab.removeAttribute(ATTR_PINNED);
+     }
++
++    const suspension =
++      gBrowser.ownerGlobal?.PersonalTabSuspension || null;
++    const isSuspended = tab.hasAttribute(ATTR_TAB_SUSPENDED);
++    const suspendedTitle = entry.suspendedTitle || url || "";
++    if (entry.suspended && url) {
++      if (!isSuspended) {
++        let suspendedNow = false;
++        if (suspension?.suspendTab) {
++          try {
++            suspendedNow = await suspension.suspendTab(tab, {
++              manual: true,
++            });
++          } catch (error) {
++            suspendedNow = false;
++          }
++        }
++        if (suspendedNow) {
++          setSuspendedTabData(tab, url, suspendedTitle);
++          applySuspendedCustomValues(tab, entry);
++        }
++      } else {
++        if (
++          getSuspendedTabURL(tab) !== url ||
++          getSuspendedTabTitle(tab) !== suspendedTitle
++        ) {
++          setSuspendedTabData(tab, url, suspendedTitle);
++        }
++        applySuspendedCustomValues(tab, entry);
++      }
++    } else if (!entry.suspended && isSuspended) {
++      if (suspension?.restoreTab) {
++        try {
++          await suspension.restoreTab(tab);
++        } catch (error) {
++          // Keep the placeholder if restoring is not possible right now.
++        }
++      }
++    }
++
+     const currentUrl = getTabSyncedUrl(tab);
+-    if (url && url !== currentUrl) {
++    const keepSuspended =
++      entry.suspended && tab.hasAttribute(ATTR_TAB_SUSPENDED);
++    if (url && url !== currentUrl && !keepSuspended) {
+       try {
+         tab.linkedBrowser.loadURI(Services.io.newURI(url), {
+           triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+@@ -503,10 +628,6 @@ function reconcileGroupTabs(manager, group, record) {
+       continue;
+     }
+     if (tab?.isConnected && tab.group === group && record.tabs[syncId]?.deleted) {
+-      // A suspended tab may temporarily have an about:blank browser.
+-      if (tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
+-        continue;
+-      }
+       removeTabQuietly(tab);
+     }
+   }
+@@ -792,7 +913,7 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+         continue;
+       }
+       updateCloudGroup(manager, group, record, cloudId);
+-      reconcileGroupTabs(manager, group, record);
++      await reconcileGroupTabs(manager, group, record);
+     }
+     const orderedGroups = entries
+       .filter(
+@@ -818,6 +939,7 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+     if (finished) {
+       manager.normalizePinnedTabOrder?.();
+       manager.ensureValidActiveGroupAfterSync();
++      manager.ui?.scheduleUpdate?.();
+     }
+   }
+ }
+diff --git a/browser/components/personal/content/personal-sync-history.mjs b/browser/components/personal/content/personal-sync-history.mjs
+new file mode 100644
+index 000000000000..4546cbda120a
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-history.mjs
+@@ -0,0 +1,228 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { recordFields } from "chrome://browser/content/personal/personal-sync-records.mjs";
++
++const { PlacesUtils } = ChromeUtils.importESModule(
++  "resource://gre/modules/PlacesUtils.sys.mjs"
++);
++const { PlacesSyncUtils } = ChromeUtils.importESModule(
++  "resource://gre/modules/PlacesSyncUtils.sys.mjs"
++);
++
++const MAX_VISITS_PER_URL = 20;
++
++function ignoredTransitions() {
++  return [
++    0,
++    PlacesUtils.history.TRANSITION_FRAMED_LINK,
++    PlacesUtils.history.TRANSITION_DOWNLOAD,
++  ];
++}
++
++function validTransitions() {
++  return new Set(Object.values(PlacesUtils.history.TRANSITIONS || {}));
++}
++
++function normalizeVisit(raw) {
++  const date = Math.max(0, Math.floor(Number(raw?.date) || 0));
++  const type = Math.floor(Number(raw?.type) || 0);
++  if (!date || !type) {
++    return null;
++  }
++  return { date, type };
++}
++
++function normalizeVisits(visits) {
++  const seen = new Set();
++  const result = [];
++  for (const raw of Array.isArray(visits) ? visits : []) {
++    const visit = normalizeVisit(raw);
++    if (!visit) {
++      continue;
++    }
++    const key = `${visit.date},${visit.type}`;
++    if (seen.has(key)) {
++      continue;
++    }
++    seen.add(key);
++    result.push(visit);
++  }
++  result.sort((a, b) => b.date - a.date || b.type - a.type);
++  return result.slice(0, MAX_VISITS_PER_URL);
++}
++
++function normalizeHistoryFields(value) {
++  return {
++    url: String(value.url || ""),
++    title: String(value.title || ""),
++    visits: normalizeVisits(value.visits),
++  };
++}
++
++async function fetchLocalHistoryEntries() {
++  const db = await PlacesUtils.promiseDBConnection();
++  const ignored = ignoredTransitions().join(",");
++  const rows = await db.executeCached(
++    `SELECT p.url AS url, IFNULL(p.title, '') AS title,
++            v.visit_date AS date, v.visit_type AS type
++     FROM moz_places p
++     JOIN moz_historyvisits v ON v.place_id = p.id
++     WHERE p.url IS NOT NULL AND p.url <> ''
++       AND v.visit_type NOT IN (${ignored})
++     ORDER BY p.url, v.visit_date DESC`,
++    {}
++  );
++  const byURL = new Map();
++  for (const row of rows) {
++    const url = String(row.getResultByName("url") || "");
++    if (!url) {
++      continue;
++    }
++    const date = Math.floor(Number(row.getResultByName("date")) / 1000);
++    const type = Number(row.getResultByName("type"));
++    if (!date || !type) {
++      continue;
++    }
++    let group = byURL.get(url);
++    if (!group) {
++      group = {
++        url,
++        title: String(row.getResultByName("title") || ""),
++        visits: [],
++      };
++      byURL.set(url, group);
++    }
++    if (group.visits.length < MAX_VISITS_PER_URL) {
++      group.visits.push({ date, type });
++    }
++  }
++  const entries = [];
++  for (const group of byURL.values()) {
++    const fields = normalizeHistoryFields(group);
++    const latest = fields.visits.length ? fields.visits[0].date : 0;
++    entries.push({
++      id: fields.url,
++      fields,
++      updatedAt: latest,
++    });
++  }
++  return entries;
++}
++
++export function createHistoryAdapter() {
++  return {
++    category: "history",
++
++    collect() {
++      return fetchLocalHistoryEntries();
++    },
++
++    mergeLiveFields(_category, winner, loser) {
++      const winnerFields = normalizeHistoryFields(recordFields(winner));
++      const loserFields = normalizeHistoryFields(recordFields(loser));
++      const visits = normalizeVisits([
++        ...winnerFields.visits,
++        ...loserFields.visits,
++      ]);
++      return {
++        url: winnerFields.url || loserFields.url,
++        title: winnerFields.title || loserFields.title,
++        visits,
++      };
++    },
++
++    async apply(mergedRecords, localEntries) {
++      const localMap = new Map();
++      for (const entry of localEntries || []) {
++        localMap.set(entry.id, normalizeHistoryFields(entry.fields || {}));
++      }
++      const valid = validTransitions();
++      const clampDate = ms => {
++        try {
++          return PlacesSyncUtils.history.clampVisitDate(new Date(ms));
++        } catch (error) {
++          return new Date(ms);
++        }
++      };
++
++      for (const [id, record] of Object.entries(mergedRecords || {})) {
++        const url = String(id || record.url || "");
++        if (!url) {
++          continue;
++        }
++        const local = localMap.get(url) || null;
++        if (record.deleted) {
++          if (local) {
++            try {
++              await PlacesUtils.history.remove(url);
++            } catch (error) {
++              // Removing history for non-removable URLs is best-effort.
++            }
++          }
++          continue;
++        }
++        const fields = normalizeHistoryFields({ ...recordFields(record), url });
++        if (!fields.url) {
++          continue;
++        }
++        if (!local) {
++          const visits = fields.visits
++            .filter(visit => valid.has(visit.type))
++            .map(visit => ({
++              date: clampDate(visit.date),
++              transition: visit.type,
++            }));
++          if (!visits.length) {
++            continue;
++          }
++          try {
++            await PlacesUtils.history.insertMany([
++              { url: fields.url, title: fields.title, visits },
++            ]);
++          } catch (error) {
++            // Ignore malformed or non-insertable history URLs.
++          }
++          continue;
++        }
++        const currentKeys = new Set(
++          local.visits.map(visit => `${visit.date},${visit.type}`)
++        );
++        const missingVisits = fields.visits
++          .filter(
++            visit =>
++              valid.has(visit.type) &&
++              !currentKeys.has(`${visit.date},${visit.type}`)
++          )
++          .map(visit => ({
++            date: clampDate(visit.date),
++            transition: visit.type,
++          }));
++        try {
++          if (missingVisits.length) {
++            await PlacesUtils.history.insertMany([
++              {
++                url: fields.url,
++                title: fields.title,
++                visits: missingVisits,
++              },
++            ]);
++          } else if (local.title !== fields.title) {
++            await PlacesUtils.withConnectionWrapper(
++              "PersonalSync: history title",
++              db =>
++                db.executeCached(
++                  `UPDATE moz_places SET title = :title
++                   WHERE url_hash = hash(:url) AND url = :url`,
++                  { url: fields.url, title: fields.title }
++                )
++            );
++          }
++        } catch (error) {
++          // Keep going with the remaining history records.
++        }
++      }
++    },
++  };
++}
+diff --git a/browser/components/personal/content/personal-sync-passwords.mjs b/browser/components/personal/content/personal-sync-passwords.mjs
+new file mode 100644
+index 000000000000..2005b8591608
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-passwords.mjs
+@@ -0,0 +1,190 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { recordFields } from "chrome://browser/content/personal/personal-sync-records.mjs";
++
++const INTERNAL_ORIGIN = "https://personal-sync.invalid";
++
++function loginRecordId(fields) {
++  return JSON.stringify([
++    fields.origin,
++    fields.formActionOrigin,
++    fields.httpRealm,
++    fields.username,
++  ]);
++}
++
++function normalizePasswordFields(value) {
++  const fields = {
++    origin: String(value.origin || ""),
++    formActionOrigin: String(value.formActionOrigin || ""),
++    httpRealm: String(value.httpRealm || ""),
++    username: String(value.username || ""),
++    password: String(value.password || ""),
++    usernameField: String(value.usernameField || ""),
++    passwordField: String(value.passwordField || ""),
++  };
++  // A login entry cannot have both a form action and an HTTP realm.
++  if (fields.formActionOrigin && fields.httpRealm) {
++    fields.formActionOrigin = "";
++  }
++  return fields;
++}
++
++function isSyncableLogin(login) {
++  const origin = String(login?.origin || "");
++  if (!/^https?:/i.test(origin)) {
++    return false;
++  }
++  if (origin === INTERNAL_ORIGIN) {
++    return false;
++  }
++  return true;
++}
++
++function fieldsFromLogin(login) {
++  return normalizePasswordFields({
++    origin: login.origin,
++    formActionOrigin: login.formActionOrigin || "",
++    httpRealm: login.httpRealm || "",
++    username: login.username,
++    password: login.password,
++    usernameField: login.usernameField,
++    passwordField: login.passwordField,
++  });
++}
++
++function createLoginInfo(fields, oldGuid = null) {
++  if (fields.formActionOrigin && fields.httpRealm) {
++    return null;
++  }
++  const login = Cc["@mozilla.org/login-manager/loginInfo;1"].createInstance(
++    Ci.nsILoginInfo
++  );
++  login.init(
++    fields.origin,
++    fields.formActionOrigin || null,
++    fields.httpRealm || null,
++    fields.username || "",
++    fields.password || "",
++    fields.usernameField || "",
++    fields.passwordField || ""
++  );
++  if (oldGuid) {
++    try {
++      const meta = login.QueryInterface(Ci.nsILoginMetaInfo);
++      meta.guid = oldGuid;
++    } catch (error) {
++      // A fresh GUID will be assigned if preserving the old one fails.
++    }
++  }
++  return login;
++}
++
++async function fetchLocalLogins() {
++  const logins = await Services.logins.getAllLogins();
++  const map = new Map();
++  const entries = [];
++  for (const login of logins) {
++    if (!isSyncableLogin(login)) {
++      continue;
++    }
++    const fields = fieldsFromLogin(login);
++    const id = loginRecordId(fields);
++    if (map.has(id)) {
++      continue;
++    }
++    map.set(id, { login, fields });
++    entries.push({
++      id,
++      fields,
++      updatedAt: Math.max(
++        Number(login.timePasswordChanged) || 0,
++        Number(login.timeCreated) || 0
++      ),
++    });
++  }
++  return { entries, map };
++}
++
++export function createPasswordsAdapter() {
++  return {
++    category: "passwords",
++
++    async collect() {
++      const { entries } = await fetchLocalLogins();
++      return entries;
++    },
++
++    async apply(mergedRecords) {
++      const { map: localMap } = await fetchLocalLogins();
++
++      for (const [id, record] of Object.entries(mergedRecords || {})) {
++        const local = localMap.get(id) || null;
++        if (record.deleted) {
++          if (local) {
++            try {
++              await Services.logins.removeLoginAsync(local.login);
++              localMap.delete(id);
++            } catch (error) {
++              // Login may already be gone.
++            }
++          }
++          continue;
++        }
++        const fields = normalizePasswordFields(recordFields(record));
++        if (!isSyncableLogin(fields)) {
++          continue;
++        }
++        if (!fields.origin) {
++          continue;
++        }
++        if (local) {
++          const current = JSON.stringify(local.fields);
++          const desired = JSON.stringify(fields);
++          if (current === desired) {
++            continue;
++          }
++          let guid = null;
++          try {
++            guid = local.login.QueryInterface(Ci.nsILoginMetaInfo).guid;
++          } catch (error) {
++            guid = null;
++          }
++          const replacement = createLoginInfo(fields, guid);
++          if (!replacement) {
++            continue;
++          }
++          try {
++            await Services.logins.modifyLoginAsync(local.login, replacement);
++            localMap.set(id, { login: replacement, fields });
++          } catch (error) {
++            // If modify fails (for example a duplicate identity conflict),
++            // try a remove + add cycle.
++            try {
++              await Services.logins.removeLoginAsync(local.login);
++              const created = await Services.logins.addLoginAsync(
++                createLoginInfo(fields)
++              );
++              localMap.set(id, { login: created, fields });
++            } catch (fallbackError) {
++              // Leave the existing login untouched and retry next sync.
++            }
++          }
++          continue;
++        }
++        const login = createLoginInfo(fields);
++        if (!login) {
++          continue;
++        }
++        try {
++          const created = await Services.logins.addLoginAsync(login);
++          localMap.set(id, { login: created || login, fields });
++        } catch (error) {
++          // Invalid or duplicate login: keep going with other entries.
++        }
++      }
++    },
++  };
++}
+diff --git a/browser/components/personal/content/personal-sync-prefs.mjs b/browser/components/personal/content/personal-sync-prefs.mjs
+new file mode 100644
+index 000000000000..cc55624cc69d
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-prefs.mjs
+@@ -0,0 +1,256 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { sameFields } from "chrome://browser/content/personal/personal-sync-records.mjs";
++
++const MOZILLA_SYNC_PREF_PREFIX = "services.sync.prefs.sync.";
++
++const EXTRA_PREFS = new Set([
++  "browser.uidensity",
++  "browser.tabs.loadUILinkInTab",
++  "browser.tabs.insertAfterCurrent",
++  "browser.tabs.insertAfterCurrentExceptPinned",
++  "browser.tabs.selectMRUOnClose",
++  "browser.tabs.tabMinWidth",
++  "browser.urlbar.trimURLs",
++  "browser.toolbars.bookmarks.visibility",
++  "general.smoothScroll",
++  "general.smoothScroll.msdPhysics.enabled",
++  "general.smoothScroll.msdPhysics.continuousMotionMaxDeltaMS",
++  "general.smoothScroll.msdPhysics.motionBeginSpringConstant",
++  "general.smoothScroll.msdPhysics.regularSpringConstant",
++  "general.smoothScroll.msdPhysics.slowdownSpringConstant",
++  "general.smoothScroll.msdPhysics.slowdownMinDeltaMS",
++  "general.smoothScroll.msdPhysics.slowdownMinDeltaRatio",
++  "sidebar.verticalTabs",
++  "sidebar.revamp",
++  "sidebar.visibility",
++  "sidebar.expandOnHover",
++  "sidebar.position_start",
++]);
++
++const EXCLUDED_PREFS = new Set([
++  "addons.ignoreUserEnabledChanges",
++  "extensions.pendingActiveThemeID",
++  "browser.personal.tabs.suspend.timeoutMinutes",
++  "browser.personal.tabs.suspend.protectPinned",
++]);
++
++const UNSYNCABLE_URL_RE = /^(moz-extension|blob|data|file):/i;
++
++function getPrefType(name) {
++  try {
++    return Services.prefs.getPrefType(name);
++  } catch (error) {
++    return Ci.nsIPrefBranch.PREF_INVALID;
++  }
++}
++
++function readPrefValue(name) {
++  const type = getPrefType(name);
++  try {
++    if (type === Ci.nsIPrefBranch.PREF_STRING) {
++      return Services.prefs.getStringPref(name);
++    }
++    if (type === Ci.nsIPrefBranch.PREF_INT) {
++      return Services.prefs.getIntPref(name);
++    }
++    if (type === Ci.nsIPrefBranch.PREF_BOOL) {
++      return Services.prefs.getBoolPref(name);
++    }
++  } catch (error) {
++    return undefined;
++  }
++  return undefined;
++}
++
++function isUnsyncableURLPref(name) {
++  const type = getPrefType(name);
++  if (type !== Ci.nsIPrefBranch.PREF_STRING) {
++    return false;
++  }
++  try {
++    return UNSYNCABLE_URL_RE.test(Services.prefs.getStringPref(name, ""));
++  } catch (error) {
++    return false;
++  }
++}
++
++export function isSyncablePrefName(name) {
++  if (!name || typeof name !== "string") {
++    return false;
++  }
++  if (
++    name.startsWith("services.sync.") ||
++    name.startsWith("browser.personal.sync.") ||
++    name.startsWith(MOZILLA_SYNC_PREF_PREFIX) ||
++    EXCLUDED_PREFS.has(name)
++  ) {
++    return false;
++  }
++  if (name.startsWith("browser.personal.")) {
++    return true;
++  }
++  if (EXTRA_PREFS.has(name)) {
++    return true;
++  }
++  try {
++    return Services.prefs.getBoolPref(MOZILLA_SYNC_PREF_PREFIX + name, false);
++  } catch (error) {
++    return false;
++  }
++}
++
++function collectSyncablePrefNames() {
++  const names = new Set(EXTRA_PREFS);
++  try {
++    for (const name of Services.prefs
++      .getBranch("browser.personal.")
++      .getChildList("")) {
++      names.add(`browser.personal.${name}`);
++    }
++  } catch (error) {
++    // Ignore pref branch enumeration failures.
++  }
++  try {
++    for (const name of Services.prefs
++      .getBranch(MOZILLA_SYNC_PREF_PREFIX)
++      .getChildList("")) {
++      if (Services.prefs.getBoolPref(MOZILLA_SYNC_PREF_PREFIX + name, false)) {
++        names.add(name);
++      }
++    }
++  } catch (error) {
++    // Ignore pref branch enumeration failures.
++  }
++  return names;
++}
++
++function normalizePrefFields(value) {
++  const raw = value?.value;
++  if (
++    typeof raw === "boolean" ||
++    typeof raw === "string" ||
++    (typeof raw === "number" && Number.isFinite(raw))
++  ) {
++    return { value: typeof raw === "number" ? Math.trunc(raw) : raw };
++  }
++  return null;
++}
++
++async function applyPref(name, value) {
++  const desiredType =
++    typeof value === "boolean"
++      ? Ci.nsIPrefBranch.PREF_BOOL
++      : typeof value === "number"
++        ? Ci.nsIPrefBranch.PREF_INT
++        : Ci.nsIPrefBranch.PREF_STRING;
++  if (typeof value === "string" && UNSYNCABLE_URL_RE.test(value)) {
++    return;
++  }
++  if (name === "extensions.activeThemeID" && typeof value === "string") {
++    try {
++      Services.prefs.setStringPref(name, value);
++    } catch (error) {
++      // Ignore locked prefs.
++    }
++    try {
++      const { AddonManager } = ChromeUtils.importESModule(
++        "resource://gre/modules/AddonManager.sys.mjs"
++      );
++      const theme = await AddonManager.getAddonByID(value);
++      if (theme?.type === "theme") {
++        if (!theme.isActive && !theme.appDisabled) {
++          await theme.enable();
++        }
++      } else {
++        Services.prefs.setStringPref("extensions.pendingActiveThemeID", value);
++      }
++    } catch (error) {
++      // The addons sync category will activate the theme after installing it.
++    }
++    return;
++  }
++  const currentType = getPrefType(name);
++  try {
++    if (
++      currentType !== Ci.nsIPrefBranch.PREF_INVALID &&
++      currentType !== desiredType &&
++      Services.prefs.prefHasUserValue(name)
++    ) {
++      Services.prefs.clearUserPref(name);
++    }
++    if (typeof value === "boolean") {
++      Services.prefs.setBoolPref(name, value);
++    } else if (typeof value === "number") {
++      Services.prefs.setIntPref(name, Math.trunc(value));
++    } else {
++      Services.prefs.setStringPref(name, value);
++    }
++  } catch (error) {
++    // Pref may be locked by policy or have an incompatible default type.
++  }
++}
++
++export function createPrefsAdapter() {
++  return {
++    category: "prefs",
++
++    async collect() {
++      const entries = [];
++      for (const name of collectSyncablePrefNames()) {
++        if (!isSyncablePrefName(name)) {
++          continue;
++        }
++        if (!Services.prefs.prefHasUserValue(name)) {
++          continue;
++        }
++        if (isUnsyncableURLPref(name)) {
++          continue;
++        }
++        const value = readPrefValue(name);
++        if (value === undefined) {
++          continue;
++        }
++        entries.push({
++          id: name,
++          fields: { value },
++          updatedAt: 0,
++        });
++      }
++      return entries;
++    },
++
++    async apply(mergedRecords, localEntries) {
++      const localMap = new Map();
++      for (const entry of localEntries || []) {
++        localMap.set(entry.id, entry.fields || {});
++      }
++      for (const [name, record] of Object.entries(mergedRecords || {})) {
++        if (!isSyncablePrefName(name)) {
++          continue;
++        }
++        if (record.deleted) {
++          if (Services.prefs.prefHasUserValue(name)) {
++            try {
++              Services.prefs.clearUserPref(name);
++            } catch (error) {
++              // Ignore locked prefs.
++            }
++          }
++          continue;
++        }
++        const fields = normalizePrefFields(record);
++        if (!fields) {
++          continue;
++        }
++        const local = localMap.get(name);
++        if (local && sameFields(local, fields)) {
++          continue;
++        }
++        await applyPref(name, fields.value);
++      }
++    },
++  };
++}
+diff --git a/browser/components/personal/content/personal-sync-records.mjs b/browser/components/personal/content/personal-sync-records.mjs
+new file mode 100644
+index 000000000000..f0102a3ea491
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-records.mjs
+@@ -0,0 +1,473 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Pure data-model helpers for the full-sync data categories. Cloud files are
++// encrypted JSON documents sharded deterministically by record id; each record
++// carries a last-writer-wins clock with tombstones for deletions.
++
++export const CATEGORY_RECORD_VERSION = 1;
++
++export const CATEGORY_SHARD_COUNTS = Object.freeze({
++  bookmarks: 8,
++  history: 16,
++  passwords: 8,
++  addresses: 4,
++  creditcards: 4,
++  prefs: 8,
++  addons: 4,
++});
++
++export const SYNC_CATEGORIES = Object.freeze(Object.keys(CATEGORY_SHARD_COUNTS));
++
++export const SYNC_CATEGORY_LABELS = Object.freeze({
++  bookmarks: "personal-sync-category-bookmarks",
++  history: "personal-sync-category-history",
++  passwords: "personal-sync-category-passwords",
++  addresses: "personal-sync-category-addresses",
++  creditcards: "personal-sync-category-creditcards",
++  prefs: "personal-sync-category-prefs",
++  addons: "personal-sync-category-addons",
++});
++
++function numberOrZero(value) {
++  const number = Number(value);
++  return Number.isFinite(number) ? number : 0;
++}
++
++export function nextTimestamp(previousUpdatedAt, now = Date.now()) {
++  return Math.max(numberOrZero(now), numberOrZero(previousUpdatedAt) + 1);
++}
++
++function compareClocks(a, b) {
++  const aTime = numberOrZero(a?.updatedAt);
++  const bTime = numberOrZero(b?.updatedAt);
++  if (aTime !== bTime) {
++    return aTime > bTime ? 1 : -1;
++  }
++  const aDevice = String(a?.deviceId || "");
++  const bDevice = String(b?.deviceId || "");
++  if (aDevice === bDevice) {
++    return 0;
++  }
++  return aDevice > bDevice ? 1 : -1;
++}
++
++export function stableStringify(value) {
++  if (Array.isArray(value)) {
++    return `[${value.map(stableStringify).join(",")}]`;
++  }
++  if (value && typeof value === "object") {
++    const keys = Object.keys(value)
++      .filter(key => value[key] !== undefined)
++      .sort();
++    return `{${keys
++      .map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
++      .join(",")}}`;
++  }
++  return JSON.stringify(value);
++}
++
++function cloneJson(value) {
++  if (value === undefined) {
++    return undefined;
++  }
++  return JSON.parse(JSON.stringify(value));
++}
++
++export function recordFields(record) {
++  if (!record || typeof record !== "object" || record.deleted) {
++    return {};
++  }
++  const result = {};
++  for (const [key, value] of Object.entries(record)) {
++    if (key === "deleted" || key === "updatedAt" || key === "deviceId") {
++      continue;
++    }
++    if (value !== undefined) {
++      result[key] = value;
++    }
++  }
++  return result;
++}
++
++export function sameFields(a, b) {
++  return stableStringify(recordFields(a)) === stableStringify(recordFields(b));
++}
++
++export function normalizeRecord(value) {
++  if (!value || typeof value !== "object" || Array.isArray(value)) {
++    return null;
++  }
++  const deleted = Boolean(value.deleted);
++  const record = deleted
++    ? {
++        deleted: true,
++        updatedAt: numberOrZero(value.updatedAt),
++        deviceId: String(value.deviceId || ""),
++      }
++    : {
++        ...cloneJson(recordFields(value)),
++        deleted: false,
++        updatedAt: numberOrZero(value.updatedAt),
++        deviceId: String(value.deviceId || ""),
++      };
++  return record;
++}
++
++export function normalizeRecordMap(records) {
++  const result = {};
++  for (const [id, value] of Object.entries(records || {})) {
++    if (!id) {
++      continue;
++    }
++    const record = normalizeRecord(value);
++    if (record) {
++      result[id] = record;
++    }
++  }
++  return result;
++}
++
++export function shardForId(id, category) {
++  const shardCount = CATEGORY_SHARD_COUNTS[category];
++  if (!shardCount) {
++    throw new Error(`unknown-category:${category}`);
++  }
++  const text = String(id);
++  let hash = 0x811c9dc5;
++  for (let index = 0; index < text.length; index++) {
++    hash ^= text.charCodeAt(index);
++    hash = Math.imul(hash, 0x01000193) >>> 0;
++  }
++  return String(hash % shardCount);
++}
++
++export function categoryFileName(category, shard) {
++  return `${category}-${shard}.json`;
++}
++
++export function parseCategoryFileName(name) {
++  const match = /^([a-z]+)-([0-9]+)\.json$/.exec(String(name || ""));
++  if (!match) {
++    return null;
++  }
++  const category = match[1];
++  if (!CATEGORY_SHARD_COUNTS[category]) {
++    return null;
++  }
++  const shard = match[2];
++  if (Number(shard) >= CATEGORY_SHARD_COUNTS[category]) {
++    return null;
++  }
++  return { category, shard };
++}
++
++export function normalizeCategoryDocument(value, expectedCategory, expectedShard) {
++  const shardCount = CATEGORY_SHARD_COUNTS[expectedCategory];
++  if (
++    !value ||
++    value.version !== CATEGORY_RECORD_VERSION ||
++    value.category !== expectedCategory ||
++    value.shard !== expectedShard ||
++    !shardCount ||
++    !/^[0-9]+$/.test(String(expectedShard)) ||
++    Number(expectedShard) >= shardCount ||
++    !value.records ||
++    typeof value.records !== "object" ||
++    Array.isArray(value.records)
++  ) {
++    throw new Error("invalid-category-record");
++  }
++  const records = {};
++  for (const [id, raw] of Object.entries(value.records)) {
++    if (!id || typeof id !== "string") {
++      throw new Error("invalid-category-record");
++    }
++    const record = normalizeRecord(raw);
++    if (!record) {
++      throw new Error("invalid-category-record");
++    }
++    if (shardForId(id, expectedCategory) !== expectedShard) {
++      throw new Error("invalid-category-record");
++    }
++    records[id] = record;
++  }
++  return {
++    version: CATEGORY_RECORD_VERSION,
++    category: expectedCategory,
++    shard: expectedShard,
++    records,
++  };
++}
++
++export function createCategoryDocument(category, shard, records) {
++  return {
++    version: CATEGORY_RECORD_VERSION,
++    category,
++    shard,
++    records: normalizeRecordMap(records),
++  };
++}
++
++/**
++ * Fold a local adapter snapshot into a category shadow. Entity clocks are
++ * bumped only when synced fields changed. Missing live shadow entities become
++ * tombstones when `trackDeletions` is enabled.
++ *
++ * `remoteIds` is used on the initial join: ids already present remotely
++ * (including remote tombstones) win over pre-existing local defaults.
++ *
++ * @param {Record<string, object>} shadowRecords mutated in place
++ * @param {{id: string, fields: object, updatedAt?: number}[]} localEntries
++ * @param {object} options
++ * @returns {boolean} whether any record changed
++ */
++export function collectLocalIntoShadow(
++  shadowRecords,
++  localEntries,
++  {
++    deviceId,
++    now = () => Date.now(),
++    remoteIds = null,
++    trackDeletions = true,
++    preserveIds = null,
++    changedIds = null,
++  } = {}
++) {
++  let changed = false;
++  const markChanged = id => {
++    if (changedIds) {
++      changedIds.push(id);
++    }
++  };
++  const visited = new Set();
++  const entries = Array.isArray(localEntries) ? localEntries : [];
++
++  for (const entry of entries) {
++    const id = String(entry?.id || "");
++    if (!id || visited.has(id)) {
++      continue;
++    }
++    visited.add(id);
++    const fields = cloneJson(entry.fields || {});
++    const existing = shadowRecords[id];
++    if (!existing) {
++      if (remoteIds && remoteIds.has(id)) {
++        continue;
++      }
++      const seed = Number(entry.updatedAt) > 0 ? Number(entry.updatedAt) : now();
++      shadowRecords[id] = {
++        ...fields,
++        deleted: false,
++        updatedAt: nextTimestamp(0, seed),
++        deviceId: String(deviceId || ""),
++      };
++      changed = true;
++      markChanged(id);
++      continue;
++    }
++    if (existing.deleted || !sameFields(existing, fields)) {
++      shadowRecords[id] = {
++        ...fields,
++        deleted: false,
++        updatedAt: nextTimestamp(existing.updatedAt, now()),
++        deviceId: String(deviceId || ""),
++      };
++      changed = true;
++      markChanged(id);
++    }
++  }
++
++  if (trackDeletions) {
++    for (const [id, existing] of Object.entries(shadowRecords)) {
++      if (
++        visited.has(id) ||
++        existing.deleted ||
++        preserveIds?.has?.(id)
++      ) {
++        continue;
++      }
++      shadowRecords[id] = {
++        deleted: true,
++        updatedAt: nextTimestamp(existing.updatedAt, now()),
++        deviceId: String(deviceId || ""),
++      };
++      changed = true;
++      markChanged(id);
++    }
++  }
++
++  return changed;
++}
++
++/**
++ * Mark a single entity as deleted in the local shadow (used by adapters that
++ * detect removals through their own notifications instead of snapshot diffs).
++ */
++export function markLocalRecordDeleted(
++  shadowRecords,
++  id,
++  { deviceId, now = () => Date.now() } = {}
++) {
++  const existing = shadowRecords[id];
++  if (!existing) {
++    shadowRecords[id] = {
++      deleted: true,
++      updatedAt: nextTimestamp(0, now()),
++      deviceId: String(deviceId || ""),
++    };
++    return true;
++  }
++  if (existing.deleted) {
++    return false;
++  }
++  shadowRecords[id] = {
++    deleted: true,
++    updatedAt: nextTimestamp(existing.updatedAt, now()),
++    deviceId: String(deviceId || ""),
++  };
++  return true;
++}
++
++function defaultMergeLiveFields(_category, winner) {
++  return recordFields(winner);
++}
++
++export function mergeSingleRecord(
++  category,
++  local,
++  remote,
++  { mergeLiveFields = defaultMergeLiveFields } = {}
++) {
++  if (!local) {
++    return normalizeRecord(remote);
++  }
++  if (!remote) {
++    return normalizeRecord(local);
++  }
++  const localRecord = normalizeRecord(local);
++  const remoteRecord = normalizeRecord(remote);
++  const winner =
++    compareClocks(localRecord, remoteRecord) >= 0 ? localRecord : remoteRecord;
++  const loser = winner === localRecord ? remoteRecord : localRecord;
++  if (winner.deleted || loser.deleted) {
++    return cloneJson(winner);
++  }
++  const fields = mergeLiveFields(category, winner, loser);
++  return {
++    ...cloneJson(fields),
++    deleted: false,
++    updatedAt: winner.updatedAt,
++    deviceId: winner.deviceId,
++  };
++}
++
++/**
++ * Merge a full category shadow with remote records using per-entity LWW.
++ */
++export function mergeCategoryRecords(
++  category,
++  shadowRecords,
++  remoteRecords,
++  { mergeLiveFields = defaultMergeLiveFields } = {}
++) {
++  const merged = {};
++  const remoteMap = remoteRecords instanceof Map ? remoteRecords : null;
++  const remoteKeys = remoteMap
++    ? remoteMap.keys()
++    : Object.keys(remoteRecords || {});
++  const keys = new Set([...Object.keys(shadowRecords || {}), ...remoteKeys]);
++  for (const id of [...keys].sort()) {
++    const local = shadowRecords?.[id] || null;
++    const remote = remoteMap
++      ? remoteMap.get(id) || null
++      : remoteRecords?.[id] || null;
++    const winner = mergeSingleRecord(category, local, remote, {
++      mergeLiveFields,
++    });
++    if (winner) {
++      merged[id] = winner;
++    }
++  }
++  return merged;
++}
++
++export function splitRecordsByShard(category, records) {
++  const shards = new Map();
++  for (const [id, record] of Object.entries(records || {})) {
++    const shard = shardForId(id, category);
++    if (!shards.has(shard)) {
++      shards.set(shard, {});
++    }
++    shards.get(shard)[id] = record;
++  }
++  return shards;
++}
++
++export function recordsForShard(category, records, shard) {
++  const result = {};
++  for (const [id, record] of Object.entries(records || {})) {
++    if (shardForId(id, category) === shard) {
++      result[id] = record;
++    }
++  }
++  return result;
++}
++
++export function sameRecordMap(expected, actual) {
++  const expectedMap = normalizeRecordMap(expected);
++  const actualMap = normalizeRecordMap(actual);
++  const keys = new Set([
++    ...Object.keys(expectedMap),
++    ...Object.keys(actualMap),
++  ]);
++  for (const id of keys) {
++    if (!expectedMap[id] || !actualMap[id]) {
++      return false;
++    }
++    if (
++      stableStringify(expectedMap[id]) !== stableStringify(actualMap[id])
++    ) {
++      return false;
++    }
++  }
++  return true;
++}
++
++/**
++ * Returns true when applying `mergedRecords` would visibly change local data.
++ *
++ * @param {Record<string, object>} mergedRecords
++ * @param {{id: string, fields: object}[]} localEntries
++ */
++export function categoryNeedsApply(mergedRecords, localEntries) {
++  const localMap = new Map(
++    (localEntries || []).map(entry => [String(entry.id), entry])
++  );
++  for (const [id, record] of Object.entries(mergedRecords || {})) {
++    const local = localMap.get(id);
++    if (record.deleted) {
++      if (local) {
++        return true;
++      }
++      continue;
++    }
++    if (!local || !sameFields(record, local.fields)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++export function sameCategoryDocument(a, b) {
++  if (!a || !b) {
++    return false;
++  }
++  return (
++    a.version === b.version &&
++    a.category === b.category &&
++    a.shard === b.shard &&
++    sameRecordMap(a.records, b.records)
++  );
++}
+diff --git a/browser/components/personal/content/personal-sync-settings.css b/browser/components/personal/content/personal-sync-settings.css
+index d7648d545db4..fc159129b422 100644
+--- a/browser/components/personal/content/personal-sync-settings.css
++++ b/browser/components/personal/content/personal-sync-settings.css
+@@ -251,3 +251,19 @@ button.sync-button:focus-visible {
+   margin: 2px 0;
+   background-color: var(--border-color, light-dark(#d7d7db, #52525e));
+ }
++
++.sync-category-list {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++
++.sync-category-row {
++  max-width: none;
++}
++
++.sync-category-error {
++  margin-inline-start: auto;
++  color: light-dark(#8a1118, #ffb7bc);
++  font-size: 0.86em;
++}
+diff --git a/browser/components/personal/content/personal-sync-settings.mjs b/browser/components/personal/content/personal-sync-settings.mjs
+index f8f2ca39728c..6f3c8fcff3a0 100644
+--- a/browser/components/personal/content/personal-sync-settings.mjs
++++ b/browser/components/personal/content/personal-sync-settings.mjs
+@@ -9,6 +9,10 @@
+ import { html, nothing } from "chrome://global/content/vendor/lit.all.mjs";
+ import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
+ import { getSyncPrefs } from "chrome://browser/content/personal/personal-sync-store.mjs";
++import {
++  SYNC_CATEGORIES,
++  SYNC_CATEGORY_LABELS,
++} from "chrome://browser/content/personal/personal-sync-records.mjs";
+ 
+ const { SYNC_CONTROLLER_CHANGED_TOPIC, getSyncController } =
+   ChromeUtils.importESModule(
+@@ -544,6 +548,15 @@ export class PersonalSyncSettings extends MozLitElement {
+     });
+   };
+ 
++  _onCategoryChange = event => {
++    const input = event.target;
++    const category = input.getAttribute("data-sync-category");
++    const enabled = Boolean(input.checked);
++    this._run(async () => {
++      await this._sync.setCategoryEnabled(category, enabled);
++    });
++  };
++
+   _onResetCloudRequest = () => {
+     this._resetMode = "cloud";
+     this._confirmSyncToggle = null;
+@@ -761,6 +774,40 @@ export class PersonalSyncSettings extends MozLitElement {
+                 : nothing}
+             `
+           : nothing}
++        ${status.hasVault
++          ? html`
++              <div class="sync-divider"></div>
++              <div class="sync-subheading" data-l10n-id="personal-sync-categories-title">
++                What is synced
++              </div>
++              <div class="sync-category-list">
++                ${SYNC_CATEGORIES.map(category => {
++                  const errorCode = status.categoryErrors?.[category] || "";
++                  return html`
++                    <label class="sync-checkbox-row sync-category-row">
++                      <input
++                        type="checkbox"
++                        data-sync-category=${category}
++                        .checked=${Boolean(
++                          this._prefs.categories?.[category] ?? true
++                        )}
++                        ?disabled=${this._busy}
++                        @change=${this._onCategoryChange}
++                      />
++                      <span data-l10n-id=${SYNC_CATEGORY_LABELS[category]}></span>
++                      ${errorCode
++                        ? html`<span
++                            class="sync-category-error"
++                            data-l10n-id="personal-sync-category-error"
++                            title=${errorCode}
++                          ></span>`
++                        : nothing}
++                    </label>
++                  `;
++                })}
++              </div>
++            `
++          : nothing}
+         ${status.lastError && !this._error ? this._banner(status.lastError, { compact: true }) : nothing}
+       </section>
+     `;
+diff --git a/browser/components/personal/content/personal-sync-store.mjs b/browser/components/personal/content/personal-sync-store.mjs
+index e6adad18849e..a09ac7ea2f5c 100644
+--- a/browser/components/personal/content/personal-sync-store.mjs
++++ b/browser/components/personal/content/personal-sync-store.mjs
+@@ -36,6 +36,32 @@ export const SYNC_PREFS = {
+   autoSyncIntervalSeconds: "browser.personal.sync.autoSyncIntervalSeconds",
+ };
+ 
++export const SYNC_CATEGORY_PREFS = Object.freeze({
++  bookmarks: "browser.personal.sync.categories.bookmarks",
++  history: "browser.personal.sync.categories.history",
++  passwords: "browser.personal.sync.categories.passwords",
++  addresses: "browser.personal.sync.categories.addresses",
++  creditcards: "browser.personal.sync.categories.creditcards",
++  prefs: "browser.personal.sync.categories.prefs",
++  addons: "browser.personal.sync.categories.addons",
++});
++
++export function getSyncCategoryEnabled(category) {
++  const name = SYNC_CATEGORY_PREFS[category];
++  if (!name) {
++    return false;
++  }
++  return prefBool(name, true);
++}
++
++export function getSyncCategoryPrefs() {
++  const categories = {};
++  for (const category of Object.keys(SYNC_CATEGORY_PREFS)) {
++    categories[category] = getSyncCategoryEnabled(category);
++  }
++  return categories;
++}
++
+ function prefString(name, fallback = "") {
+   try {
+     const value = Services.prefs.getStringPref(name, fallback);
+@@ -132,6 +158,7 @@ export function getSyncPrefs() {
+       0,
+       prefInt(SYNC_PREFS.autoSyncIntervalSeconds, 60)
+     ),
++    categories: getSyncCategoryPrefs(),
+   };
+ }
+ 
+diff --git a/browser/components/personal/content/personal-sync-yandex.mjs b/browser/components/personal/content/personal-sync-yandex.mjs
+index 2f9eec9f9836..b3c72fbaceaa 100644
+--- a/browser/components/personal/content/personal-sync-yandex.mjs
++++ b/browser/components/personal/content/personal-sync-yandex.mjs
+@@ -407,7 +407,8 @@ export class YandexDiskProvider {
+             limit,
+             offset,
+             sort: "name",
+-            fields: "_embedded.items.name,_embedded.items.type",
++            fields:
++              "_embedded.items.name,_embedded.items.type,_embedded.items.md5,_embedded.items.modified,_embedded.items.size",
+           },
+           allowNotFound: true,
+         }
+@@ -419,7 +420,13 @@ export class YandexDiskProvider {
+       const embedded = payload?._embedded?.items || [];
+       for (const item of embedded) {
+         if (item?.name) {
+-          items.push({ name: String(item.name), isDir: item.type === "dir" });
++          items.push({
++            name: String(item.name),
++            isDir: item.type === "dir",
++            md5: item.md5 || null,
++            modified: item.modified || 0,
++            size: Number(item.size) || 0,
++          });
+         }
+       }
+       if (embedded.length < limit) {
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 8b9676624586..1d93b1378e69 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -6,6 +6,7 @@ import {
+   createVault,
+   decryptJson,
+   deriveGroupsKey,
++  derivePurposeKey,
+   encryptJson,
+   rewrapVaultPassphrase,
+   unwrapVaultWithPassphrase,
+@@ -27,17 +28,49 @@ import {
+ } from "chrome://browser/content/personal/personal-sync-groups.mjs";
+ import {
+   PersonalSyncStore,
++  SYNC_CATEGORY_PREFS,
+   SYNC_PREFS,
+   getKdfIterations,
++  getSyncCategoryEnabled,
+   getSyncPrefs,
+   setSyncPrefBool,
+ } from "chrome://browser/content/personal/personal-sync-store.mjs";
++import {
++  SYNC_CATEGORIES,
++  categoryFileName,
++  categoryNeedsApply,
++  collectLocalIntoShadow as collectCategoryLocalIntoShadow,
++  createCategoryDocument,
++  mergeCategoryRecords,
++  normalizeCategoryDocument,
++  normalizeRecordMap,
++  parseCategoryFileName,
++  sameRecordMap,
++  shardForId,
++  splitRecordsByShard,
++} from "chrome://browser/content/personal/personal-sync-records.mjs";
++import { createBookmarksAdapter } from "chrome://browser/content/personal/personal-sync-bookmarks.mjs";
++import { createHistoryAdapter } from "chrome://browser/content/personal/personal-sync-history.mjs";
++import { createPasswordsAdapter } from "chrome://browser/content/personal/personal-sync-passwords.mjs";
++import { createAutofillAdapter } from "chrome://browser/content/personal/personal-sync-autofill.mjs";
++import {
++  createPrefsAdapter,
++  isSyncablePrefName,
++} from "chrome://browser/content/personal/personal-sync-prefs.mjs";
++import { createAddonsAdapter } from "chrome://browser/content/personal/personal-sync-addons.mjs";
+ import {
+   YandexDiskProvider,
+   exchangeYandexCode,
+ } from "chrome://browser/content/personal/personal-sync-yandex.mjs";
+ import { YandexOAuthFlow } from "chrome://browser/content/personal/personal-sync-yandex-auth.mjs";
+ 
++const { PlacesUtils } = ChromeUtils.importESModule(
++  "resource://gre/modules/PlacesUtils.sys.mjs"
++);
++const { AddonManager } = ChromeUtils.importESModule(
++  "resource://gre/modules/AddonManager.sys.mjs"
++);
++
+ const {
+   acquireSyncOwnership,
+   registerSyncController,
+@@ -49,9 +82,14 @@ const {
+ 
+ const VAULT_FILE = "vault.json";
+ const GROUPS_DIR = "groups";
++const DATA_DIR = "data";
+ const GROUP_FILE_SUFFIX = ".json";
+ const GROUP_AAD_PREFIX = "personal-sync/groups/v1/";
++const CATEGORY_AAD_PREFIX = "personal-sync/";
++const CATEGORIES_SHADOW_FILE = "personal-sync-categories.enc.json";
++const CATEGORIES_SHADOW_AAD = "personal-sync/shadow/v1";
+ const VALID_CLOUD_IDS = /^[A-Za-z0-9_-]+$/;
++const INTERNAL_LOGIN_ORIGIN = "https://personal-sync.invalid";
+ 
+ function makeError(code, cause = null) {
+   const error = new Error(code);
+@@ -118,6 +156,17 @@ export class PersonalSync {
+     this._ownerWindow = window;
+     this._listeners = new Set();
+     this._windowHandlers = null;
++    this._adapters = null;
++    this._categoriesShadow = null;
++    this._categoriesKey = null;
++    this._categoriesLoaded = false;
++    this._categoryKeys = new Map();
++    this._categoryErrors = {};
++    this._categoryPushTimer = 0;
++    this._pendingCategories = new Set();
++    this._dataObservers = null;
++    this._addonListener = null;
++    this._syncAddonMissing = new Set();
+   }
+ 
+   get state() {
+@@ -166,6 +215,7 @@ export class PersonalSync {
+       this.store = new PersonalSyncStore();
+       await this.store.loadState();
+       this.#attachWindowListeners();
++      this.#attachDataObservers();
+       await this.#refreshProviderInfo();
+ 
+       const prefs = getSyncPrefs();
+@@ -179,6 +229,7 @@ export class PersonalSync {
+           if (key) {
+             this.masterKeyBytes = key;
+             this.groupsKey = await deriveGroupsKey(key);
++            await this.#loadCategoriesShadow();
+             this.markGroupsCloudByDefault();
+             this._forceSync = true;
+             this.#scheduleInitialSync(600);
+@@ -240,6 +291,200 @@ export class PersonalSync {
+     this._windowHandlers = null;
+   }
+ 
++  #attachDataObservers() {
++    if (this._dataObservers) {
++      return;
++    }
++    const prefObserver = {
++      observe: (_subject, topic, data) => {
++        if (this._applying || this._resetting || topic !== "nsPref:changed") {
++          return;
++        }
++        try {
++          if (isSyncablePrefName(data)) {
++            this.notifyCategoryChange("prefs");
++          }
++        } catch (error) {
++          // Ignore pref observer failures.
++        }
++      },
++    };
++    const passwordObserver = {
++      observe: (subject, topic, data) => {
++        if (this._applying || this._resetting) {
++          return;
++        }
++        if (
++          !["add", "modify", "remove", "removeAll"].includes(String(data))
++        ) {
++          return;
++        }
++        try {
++          const wrapped = subject?.wrappedJSObject || subject;
++          if (wrapped?.origin === INTERNAL_LOGIN_ORIGIN) {
++            return;
++          }
++        } catch (error) {
++          // Treat unknown subjects as user password changes.
++        }
++        this.notifyCategoryChange("passwords");
++      },
++    };
++    const autofillObserver = {
++      observe: (subject, _topic, data) => {
++        if (this._applying || this._resetting) {
++          return;
++        }
++        if (!["add", "update", "remove", "reconcile"].includes(String(data))) {
++          return;
++        }
++        try {
++          const wrapped = subject?.wrappedJSObject || subject;
++          if (wrapped?.sourceSync) {
++            return;
++          }
++          if (wrapped?.collectionName === "addresses") {
++            this.notifyCategoryChange("addresses");
++          } else if (wrapped?.collectionName === "creditCards") {
++            this.notifyCategoryChange("creditcards");
++          }
++        } catch (error) {
++          // Ignore malformed autofill notifications.
++        }
++      },
++    };
++    const placesObserver = events => {
++      if (this._applying || this._resetting) {
++        return;
++      }
++      let category = "";
++      for (const event of events || []) {
++        if (event?.source === Ci.nsINavBookmarksService.SOURCE_SYNC) {
++          continue;
++        }
++        const name = String(event?.type || "");
++        if (name.startsWith("bookmark-")) {
++          category = category || "bookmarks";
++        } else if (
++          name === "page-visited" ||
++          name === "page-removed" ||
++          name === "history-cleared"
++        ) {
++          category = category || "history";
++        }
++      }
++      if (category) {
++        this.notifyCategoryChange(category);
++      }
++    };
++    const addonListener = {
++      onInstalled: () => this.notifyCategoryChange("addons"),
++      onUninstalled: () => this.notifyCategoryChange("addons"),
++      onEnabled: () => this.notifyCategoryChange("addons"),
++      onDisabled: () => this.notifyCategoryChange("addons"),
++      onOperationCancelled: () => this.notifyCategoryChange("addons"),
++    };
++
++    Services.prefs.addObserver("", prefObserver);
++    Services.obs.addObserver(passwordObserver, "passwordmgr-storage-changed");
++    Services.obs.addObserver(autofillObserver, "formautofill-storage-changed");
++    PlacesUtils.observers.addListener(
++      [
++        "bookmark-added",
++        "bookmark-removed",
++        "bookmark-moved",
++        "bookmark-guid-changed",
++        "bookmark-keyword-changed",
++        "bookmark-tags-changed",
++        "bookmark-time-changed",
++        "bookmark-title-changed",
++        "bookmark-url-changed",
++        "page-visited",
++        "page-removed",
++        "history-cleared",
++      ],
++      placesObserver
++    );
++    AddonManager.addAddonListener(addonListener);
++    this._dataObservers = {
++      prefObserver,
++      passwordObserver,
++      autofillObserver,
++      placesObserver,
++      addonListener,
++    };
++  }
++
++  #detachDataObservers() {
++    const observers = this._dataObservers;
++    if (!observers) {
++      return;
++    }
++    this._dataObservers = null;
++    try {
++      Services.prefs.removeObserver("", observers.prefObserver);
++    } catch (error) {
++      // Ignore observer cleanup failures.
++    }
++    try {
++      Services.obs.removeObserver(
++        observers.passwordObserver,
++        "passwordmgr-storage-changed"
++      );
++    } catch (error) {
++      // Ignore observer cleanup failures.
++    }
++    try {
++      Services.obs.removeObserver(
++        observers.autofillObserver,
++        "formautofill-storage-changed"
++      );
++    } catch (error) {
++      // Ignore observer cleanup failures.
++    }
++    try {
++      PlacesUtils.observers.removeListener(
++        [
++          "bookmark-added",
++          "bookmark-removed",
++          "bookmark-moved",
++          "bookmark-guid-changed",
++          "bookmark-keyword-changed",
++          "bookmark-tags-changed",
++          "bookmark-time-changed",
++          "bookmark-title-changed",
++          "bookmark-url-changed",
++          "page-visited",
++          "page-removed",
++          "history-cleared",
++        ],
++        observers.placesObserver
++      );
++    } catch (error) {
++      // Ignore observer cleanup failures.
++    }
++    try {
++      AddonManager.removeAddonListener(observers.addonListener);
++    } catch (error) {
++      // Ignore observer cleanup failures.
++    }
++  }
++
++  #getAdapters() {
++    if (!this._adapters) {
++      this._adapters = [
++        createBookmarksAdapter(),
++        createHistoryAdapter(),
++        createPasswordsAdapter(),
++        createAutofillAdapter("addresses"),
++        createAutofillAdapter("creditcards"),
++        createPrefsAdapter(),
++        createAddonsAdapter(),
++      ];
++    }
++    return this._adapters;
++  }
++
+   destroy() {
+     if (this._destroyed) {
+       return;
+@@ -251,6 +496,7 @@ export class PersonalSync {
+     this._yandexFlow?.destroy();
+     this._yandexFlow = null;
+     this.#detachWindowListeners();
++    this.#detachDataObservers();
+     this._listeners.clear();
+     unregisterSyncController(this);
+     this.#releaseOwnership();
+@@ -261,6 +507,10 @@ export class PersonalSync {
+       window.clearTimeout(this._pushTimer);
+       this._pushTimer = 0;
+     }
++    if (this._categoryPushTimer) {
++      window.clearTimeout(this._categoryPushTimer);
++      this._categoryPushTimer = 0;
++    }
+     if (this._initialTimer) {
+       window.clearTimeout(this._initialTimer);
+       this._initialTimer = 0;
+@@ -365,9 +615,213 @@ export class PersonalSync {
+       cloudGroups: Array.from(this.manager.groups || []).filter(group =>
+         group.hasAttribute("personal-cloud")
+       ).length,
++      categories: prefs.categories,
++      categoryErrors: { ...this._categoryErrors },
+     };
+   }
+ 
++  #emptyCategoriesShadow() {
++    return { version: 1, categories: {}, remoteFiles: {} };
++  }
++
++  get #categoriesShadowPath() {
++    return PathUtils.join(PathUtils.profileDir, CATEGORIES_SHADOW_FILE);
++  }
++
++  async #removeCategoriesShadowFile() {
++    try {
++      await IOUtils.remove(this.#categoriesShadowPath, { ignoreAbsent: true });
++    } catch (error) {
++      // Ignore cleanup failure.
++    }
++  }
++
++  async #loadCategoriesShadow() {
++    if (!this.masterKeyBytes) {
++      return;
++    }
++    try {
++      this._categoriesKey = await derivePurposeKey(
++        this.masterKeyBytes,
++        "shadow"
++      );
++    } catch (error) {
++      console.error("PersonalSync: cannot derive categories shadow key", error);
++      return;
++    }
++    let raw = null;
++    try {
++      if (await IOUtils.exists(this.#categoriesShadowPath)) {
++        raw = await IOUtils.readUTF8(this.#categoriesShadowPath);
++      }
++    } catch (error) {
++      console.error("PersonalSync: cannot read categories shadow", error);
++    }
++    let shadow = this.#emptyCategoriesShadow();
++    if (raw) {
++      try {
++        const decrypted = await decryptJson(
++          raw,
++          this._categoriesKey,
++          CATEGORIES_SHADOW_AAD
++        );
++        if (
++          decrypted?.version === 1 &&
++          decrypted.categories &&
++          typeof decrypted.categories === "object" &&
++          !Array.isArray(decrypted.categories)
++        ) {
++          const categories = {};
++          for (const [category, state] of Object.entries(
++            decrypted.categories
++          )) {
++            if (!SYNC_CATEGORIES.includes(category) || !state) {
++              continue;
++            }
++            categories[category] = {
++              initialized: Boolean(state.initialized),
++              records: normalizeRecordMap(state.records),
++              dirtyShards: Array.isArray(state.dirtyShards)
++                ? [...new Set(state.dirtyShards.map(String))]
++                : [],
++              missing: Array.isArray(state.missing)
++                ? [...new Set(state.missing.map(String))]
++                : [],
++            };
++          }
++          shadow = {
++            version: 1,
++            categories,
++            remoteFiles:
++              decrypted.remoteFiles &&
++              typeof decrypted.remoteFiles === "object" &&
++              !Array.isArray(decrypted.remoteFiles)
++                ? decrypted.remoteFiles
++                : {},
++          };
++        }
++      } catch (error) {
++        console.error("PersonalSync: cannot decrypt categories shadow", error);
++      }
++    }
++    this._categoriesShadow = shadow;
++    this._categoriesLoaded = true;
++    this._categoryKeys.clear();
++  }
++
++  async #saveCategoriesShadow() {
++    if (!this._categoriesShadow || !this._categoriesKey) {
++      return;
++    }
++    try {
++      const encrypted = await encryptJson(
++        this._categoriesShadow,
++        this._categoriesKey,
++        CATEGORIES_SHADOW_AAD
++      );
++      await IOUtils.writeUTF8(this.#categoriesShadowPath, encrypted, {
++        tmpPath: `${this.#categoriesShadowPath}.tmp`,
++      });
++    } catch (error) {
++      console.error("PersonalSync: cannot write categories shadow", error);
++    }
++  }
++
++  async #getCategoryKey(category) {
++    if (!this._categoryKeys.has(category)) {
++      const key = await derivePurposeKey(this.masterKeyBytes, category);
++      this._categoryKeys.set(category, key);
++    }
++    return this._categoryKeys.get(category);
++  }
++
++  async #ensureCategoriesLoaded() {
++    if (!this.masterKeyBytes) {
++      return false;
++    }
++    if (!this._categoriesLoaded) {
++      await this.#loadCategoriesShadow();
++    }
++    return Boolean(this._categoriesShadow);
++  }
++
++  #ensureCategoryState(category) {
++    if (!this._categoriesShadow.categories[category]) {
++      this._categoriesShadow.categories[category] = {
++        initialized: false,
++        records: {},
++        dirtyShards: [],
++        missing: [],
++      };
++    }
++    const state = this._categoriesShadow.categories[category];
++    if (!state.records || typeof state.records !== "object") {
++      state.records = {};
++    }
++    if (!Array.isArray(state.dirtyShards)) {
++      state.dirtyShards = [];
++    }
++    if (!Array.isArray(state.missing)) {
++      state.missing = [];
++    }
++    return state;
++  }
++
++  notifyCategoryChange(category) {
++    if (
++      !this.active ||
++      this._destroyed ||
++      this._applying ||
++      this._resetting ||
++      Services.startup.shuttingDown
++    ) {
++      return;
++    }
++    const prefs = getSyncPrefs();
++    if (!prefs.enabled || !this.state?.vault || !this.masterKeyBytes) {
++      return;
++    }
++    if (category && !getSyncCategoryEnabled(category)) {
++      return;
++    }
++    this._dirty = true;
++    if (category) {
++      this._pendingCategories.add(category);
++    }
++    if (this._categoryPushTimer) {
++      return;
++    }
++    const delay = Math.max(400, (prefs.pushDelayMs || 1200) * 2);
++    this._categoryPushTimer = window.setTimeout(() => {
++      this._categoryPushTimer = 0;
++      this._pendingCategories.clear();
++      this.requestSync({ onlyIfLocalChanges: true });
++    }, delay);
++  }
++
++  async setCategoryEnabled(category, enabled) {
++    if (!SYNC_CATEGORY_PREFS[category]) {
++      throw makeError("unknown-category");
++    }
++    const value = Boolean(enabled);
++    setSyncPrefBool(SYNC_CATEGORY_PREFS[category], value);
++    if (value) {
++      delete this._categoryErrors[category];
++    }
++    this.#emit();
++    if (
++      value &&
++      this.active &&
++      this.state?.vault &&
++      getSyncPrefs().enabled &&
++      this.masterKeyBytes
++    ) {
++      this._forceSync = true;
++      this.#scheduleInitialSync(0);
++    }
++    return this.getStatus();
++  }
++
+   async refreshStatus() {
+     if (!this.active) {
+       return this.getStatus();
+@@ -674,6 +1128,7 @@ export class PersonalSync {
+           if (key) {
+             this.masterKeyBytes = key;
+             this.groupsKey = await deriveGroupsKey(key);
++            await this.#loadCategoriesShadow();
+           }
+         } catch (error) {
+           console.error("PersonalSync: cannot read remembered key", error);
+@@ -756,6 +1211,16 @@ export class PersonalSync {
+     this._lastError = null;
+     this.masterKeyBytes = created.masterKeyBytes;
+     this.groupsKey = await deriveGroupsKey(created.masterKeyBytes);
++    await this.#removeCategoriesShadowFile();
++    this._categoriesKey = await derivePurposeKey(
++      created.masterKeyBytes,
++      "shadow"
++    );
++    this._categoriesShadow = this.#emptyCategoriesShadow();
++    this._categoriesLoaded = true;
++    this._categoryKeys.clear();
++    this._categoryErrors = {};
++    this._syncAddonMissing.clear();
+     setSyncPrefBool(SYNC_PREFS.enabled, true);
+     if (getSyncPrefs().rememberKey) {
+       try {
+@@ -782,6 +1247,7 @@ export class PersonalSync {
+   async #activateUnlockedKey(bytes) {
+     this.masterKeyBytes = bytes;
+     this.groupsKey = await deriveGroupsKey(bytes);
++    await this.#loadCategoriesShadow();
+     setSyncPrefBool(SYNC_PREFS.enabled, true);
+     if (getSyncPrefs().rememberKey) {
+       try {
+@@ -960,6 +1426,14 @@ export class PersonalSync {
+     setSyncPrefBool(SYNC_PREFS.enabled, false);
+     this.masterKeyBytes = null;
+     this.groupsKey = null;
++    this._categoriesShadow = null;
++    this._categoriesKey = null;
++    this._categoriesLoaded = false;
++    this._categoryKeys.clear();
++    this._categoryErrors = {};
++    this._pendingCategories.clear();
++    this._syncAddonMissing.clear();
++    await this.#removeCategoriesShadowFile();
+     this._forceSync = false;
+     this._dirty = false;
+     this._lastError = null;
+@@ -1266,6 +1740,224 @@ export class PersonalSync {
+     return this._syncPromise;
+   }
+ 
++  async #collectCategoryLocal(
++    adapter,
++    catState,
++    { remoteIds = null, dirtySet = null, collectContext = {} } = {}
++  ) {
++    const category = adapter.category;
++    const entries = await adapter.collect(collectContext);
++    const changedIds = [];
++    collectCategoryLocalIntoShadow(catState.records, entries, {
++      deviceId: this.state.deviceId,
++      remoteIds,
++      preserveIds:
++        category === "addons" ? new Set(catState.missing || []) : null,
++      changedIds,
++    });
++    if (dirtySet) {
++      for (const id of changedIds) {
++        dirtySet.add(shardForId(id, category));
++      }
++    }
++    return changedIds.length > 0;
++  }
++
++  async #syncCategory(adapter, provider, dataEntries, dirtySet) {
++    const category = adapter.category;
++    const catState = this.#ensureCategoryState(category);
++    try {
++      const categoryKey = await this.#getCategoryKey(category);
++      const remoteEntries = new Map();
++      for (const entry of dataEntries) {
++        if (!entry || entry.isDir || typeof entry.name !== "string") {
++          continue;
++        }
++        const parsed = parseCategoryFileName(entry.name);
++        if (parsed?.category === category) {
++          remoteEntries.set(parsed.shard, entry);
++        }
++      }
++
++      const shadow = this._categoriesShadow;
++      const cache = (shadow.remoteFiles ||= {});
++      for (const key of Object.keys(cache)) {
++        const parsed = parseCategoryFileName(key);
++        if (
++          parsed?.category === category &&
++          !remoteEntries.has(parsed.shard)
++        ) {
++          delete cache[key];
++        }
++      }
++
++      const needDownload = [];
++      for (const [shard, entry] of remoteEntries) {
++        const key = categoryFileName(category, shard);
++        const cached = cache[key];
++        const md5 = entry.md5 || null;
++        if (catState.initialized && cached && md5 && cached.md5 === md5) {
++          continue;
++        }
++        needDownload.push({ shard, entry, key });
++      }
++
++      const downloadedShards = new Map();
++      for (const item of needDownload) {
++        let text;
++        try {
++          text = await provider.getText(`${DATA_DIR}/${item.key}`);
++        } catch (error) {
++          throw normalizeError(error, "remote-read-failed");
++        }
++        if (text === null) {
++          continue;
++        }
++        let decrypted;
++        try {
++          decrypted = await decryptJson(
++            text,
++            categoryKey,
++            `${CATEGORY_AAD_PREFIX}${category}/v1/${item.shard}`
++          );
++        } catch (error) {
++          throw makeError("decrypt-failed", error);
++        }
++        let doc;
++        try {
++          doc = normalizeCategoryDocument(decrypted, category, item.shard);
++        } catch (error) {
++          throw makeError("invalid-remote-record", error);
++        }
++        downloadedShards.set(item.shard, doc.records);
++        cache[item.key] = {
++          md5: item.entry.md5 || null,
++          modified: item.entry.modified || 0,
++          size: item.entry.size || 0,
++        };
++      }
++
++      const remoteMerged = {};
++      for (const records of downloadedShards.values()) {
++        Object.assign(remoteMerged, records);
++      }
++
++      let localEntries;
++      try {
++        localEntries = await adapter.collect(
++          catState.initialized
++            ? {}
++            : { initialJoin: true, remoteRecords: remoteMerged }
++        );
++      } catch (error) {
++        throw normalizeError(error, "category-collect-failed");
++      }
++
++      const changedIds = [];
++      if (!catState.initialized) {
++        const remoteIds = new Set(Object.keys(remoteMerged));
++        collectCategoryLocalIntoShadow(catState.records, localEntries, {
++          deviceId: this.state.deviceId,
++          remoteIds,
++          changedIds,
++        });
++        for (const id of changedIds) {
++          dirtySet.add(shardForId(id, category));
++        }
++        catState.initialized = true;
++      } else {
++        collectCategoryLocalIntoShadow(catState.records, localEntries, {
++          deviceId: this.state.deviceId,
++          preserveIds:
++            category === "addons" ? new Set(catState.missing || []) : null,
++          changedIds,
++        });
++        for (const id of changedIds) {
++          dirtySet.add(shardForId(id, category));
++        }
++      }
++
++      const merged = mergeCategoryRecords(
++        category,
++        catState.records,
++        remoteMerged,
++        {
++          mergeLiveFields: adapter.mergeLiveFields
++            ? adapter.mergeLiveFields.bind(adapter)
++            : undefined,
++        }
++      );
++
++      let applyResult = null;
++      if (categoryNeedsApply(merged, localEntries)) {
++        this._applying = true;
++        try {
++          applyResult = await adapter.apply(merged, localEntries);
++        } catch (error) {
++          throw normalizeError(error, "category-apply-failed");
++        } finally {
++          this._applying = false;
++        }
++      }
++      if (category === "addons") {
++        catState.missing = applyResult
++          ? [...new Set(applyResult.missingIds || [])]
++          : [...new Set(catState.missing || [])];
++      }
++      catState.records = merged;
++
++      const mergedByShard = splitRecordsByShard(category, merged);
++      const allShards = new Set([
++        ...mergedByShard.keys(),
++        ...remoteEntries.keys(),
++        ...dirtySet,
++        ...downloadedShards.keys(),
++      ]);
++      for (const shard of allShards) {
++        const records = mergedByShard.get(shard) || {};
++        const key = categoryFileName(category, shard);
++        const remoteEntry = remoteEntries.get(shard) || null;
++        let mustUpload = false;
++        if (dirtySet.has(shard)) {
++          mustUpload = true;
++        } else if (downloadedShards.has(shard)) {
++          if (!sameRecordMap(records, downloadedShards.get(shard) || {})) {
++            mustUpload = true;
++          }
++        } else if (!remoteEntry && Object.keys(records).length) {
++          mustUpload = true;
++        }
++        if (!mustUpload) {
++          continue;
++        }
++        if (!Object.keys(records).length && !remoteEntry) {
++          dirtySet.delete(shard);
++          continue;
++        }
++        let encrypted;
++        try {
++          encrypted = await encryptJson(
++            createCategoryDocument(category, shard, records),
++            categoryKey,
++            `${CATEGORY_AAD_PREFIX}${category}/v1/${shard}`
++          );
++        } catch (error) {
++          throw makeError("encrypt-failed", error);
++        }
++        try {
++          await provider.putText(`${DATA_DIR}/${key}`, encrypted);
++        } catch (error) {
++          throw normalizeError(error, "remote-write-failed");
++        }
++        dirtySet.delete(shard);
++        cache[key] = { md5: null, modified: 0, size: 0 };
++      }
++      delete this._categoryErrors[category];
++    } finally {
++      catState.dirtyShards = [...dirtySet];
++    }
++  }
++
+   async #doSync({ onlyIfLocalChanges = false } = {}) {
+     if (this._destroyed || !this.active) {
+       return { ok: false, code: "inactive" };
+@@ -1311,7 +2003,46 @@ export class PersonalSync {
+       }
+       return { ok: false, code: "locked" };
+     }
+-    if (onlyIfLocalChanges && !localChanged && !this._forceSync) {
++
++    let categoryLocalChanged = false;
++    let hasUninitializedCategories = false;
++    const categoryDirtySets = new Map();
++    if (await this.#ensureCategoriesLoaded()) {
++      for (const adapter of this.#getAdapters()) {
++        const category = adapter.category;
++        if (!getSyncCategoryEnabled(category)) {
++          continue;
++        }
++        const catState = this.#ensureCategoryState(category);
++        if (!catState.initialized) {
++          hasUninitializedCategories = true;
++          continue;
++        }
++        const dirtySet = new Set(catState.dirtyShards || []);
++        categoryDirtySets.set(category, dirtySet);
++        try {
++          const changed = await this.#collectCategoryLocal(
++            adapter,
++            catState,
++            { dirtySet }
++          );
++          categoryLocalChanged = categoryLocalChanged || changed;
++        } catch (error) {
++          const normalized = normalizeError(error, "category-collect-failed");
++          this._categoryErrors[category] = normalized.code;
++        }
++        catState.dirtyShards = [...dirtySet];
++      }
++      await this.#saveCategoriesShadow();
++    }
++
++    if (
++      onlyIfLocalChanges &&
++      !localChanged &&
++      !categoryLocalChanged &&
++      !this._forceSync &&
++      !hasUninitializedCategories
++    ) {
+       return { ok: true, skipped: true };
+     }
+     this._forceSync = false;
+@@ -1455,12 +2186,43 @@ export class PersonalSync {
+         }
+       }
+ 
++      if (this._categoriesShadow) {
++        let dataEntries;
++        try {
++          dataEntries = await provider.list(DATA_DIR);
++        } catch (error) {
++          throw normalizeError(error, "remote-list-failed");
++        }
++        for (const adapter of this.#getAdapters()) {
++          const category = adapter.category;
++          if (!getSyncCategoryEnabled(category)) {
++            continue;
++          }
++          const catState = this.#ensureCategoryState(category);
++          const dirtySet =
++            categoryDirtySets.get(category) ||
++            new Set(catState.dirtyShards || []);
++          try {
++            await this.#syncCategory(adapter, provider, dataEntries, dirtySet);
++          } catch (error) {
++            const normalized = normalizeError(error, "category-sync-failed");
++            this._categoryErrors[category] = normalized.code;
++            catState.dirtyShards = [...dirtySet];
++          }
++        }
++        await this.#saveCategoriesShadow();
++      }
++
+       this.state.lastSyncAt = Date.now();
+       this.state.lastError = null;
+       this._lastError = null;
+       await this.store.saveState();
+       this.#emit();
+-      return { ok: true, localChanged };
++      return {
++        ok: true,
++        localChanged,
++        categoryErrors: { ...this._categoryErrors },
++      };
+     } catch (error) {
+       const normalized = normalizeError(error);
+       this._lastError = {
+@@ -1477,6 +2239,9 @@ export class PersonalSync {
+           // Ignore state save failure while reporting the sync error.
+         }
+       }
++      if (this._categoriesShadow) {
++        await this.#saveCategoriesShadow();
++      }
+       this.#emit();
+       return { ok: false, code: normalized.code, error: this._lastError };
+     } finally {
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 9136ebcc255c..580423435a07 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -27,6 +27,13 @@ browser.jar:
+   content/browser/personal/personal-sync-yandex-auth.mjs (content/personal-sync-yandex-auth.mjs)
+   content/browser/personal/personal-sync-engine.mjs      (content/personal-sync-engine.mjs)
+   content/browser/personal/personal-sync-groups.mjs      (content/personal-sync-groups.mjs)
++  content/browser/personal/personal-sync-records.mjs     (content/personal-sync-records.mjs)
++  content/browser/personal/personal-sync-bookmarks.mjs   (content/personal-sync-bookmarks.mjs)
++  content/browser/personal/personal-sync-history.mjs     (content/personal-sync-history.mjs)
++  content/browser/personal/personal-sync-passwords.mjs   (content/personal-sync-passwords.mjs)
++  content/browser/personal/personal-sync-autofill.mjs    (content/personal-sync-autofill.mjs)
++  content/browser/personal/personal-sync-prefs.mjs       (content/personal-sync-prefs.mjs)
++  content/browser/personal/personal-sync-addons.mjs      (content/personal-sync-addons.mjs)
+   content/browser/personal/personal-sync.mjs             (content/personal-sync.mjs)
+   content/browser/personal/personal-sync-owner.mjs       (content/personal-sync-owner.mjs)
+   content/browser/personal/personal-sync-settings.mjs    (content/personal-sync-settings.mjs)
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 6e0997aa0ced..b40576480f08 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -399,12 +399,21 @@ personal-sync-paused-vault-hint = Sync is paused. Turn it on above to unlock or
+ personal-sync-last-sync = Last sync: { $time }
+ personal-sync-never-synced = Last sync: never
+ personal-sync-cloud-groups = Groups in cloud: { $count }
++personal-sync-categories-title = What is synced
++personal-sync-category-bookmarks = Bookmarks
++personal-sync-category-history = History
++personal-sync-category-passwords = Passwords
++personal-sync-category-addresses = Addresses
++personal-sync-category-creditcards = Payment cards
++personal-sync-category-prefs = Settings
++personal-sync-category-addons = Extensions and themes
++personal-sync-category-error = Sync error
+ personal-sync-provider-title = Yandex.Disk
+ personal-sync-provider-yandex = Yandex.Disk
+ personal-sync-provider-connected = connected
+ personal-sync-provider-disconnected = not connected
+ personal-sync-provider-test = Check connection
+-personal-sync-yandex-description = Tab groups, tabs and pinned tabs are synced end-to-end encrypted through your Yandex.Disk app folder.
++personal-sync-yandex-description = Bookmarks, passwords, history, addresses, cards, settings, extensions, themes, tab groups and tabs are synced end-to-end encrypted through your Yandex.Disk app folder.
+ personal-sync-yandex-login = Sign in to Yandex.Disk
+ personal-sync-yandex-auth-waiting = Finish signing in in the opened window. It will close automatically.
+ personal-sync-yandex-auth-fallback = If Yandex shows a confirmation code, it will be captured automatically. You can also enter it below.

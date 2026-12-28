@@ -1,0 +1,485 @@
+From 0e138ac35d7c3e5646a9996e99ea847f285af359 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 16:09:16 +0300
+Subject: [PATCH 105/158] Use folder-block midpoint for tab drag and unify
+ tab-close width hold
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 303 ++++++++++++++++++
+ .../personal/content/personal-tab-groups.mjs  |   2 +-
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |   1 +
+ .../tabbrowser/content/drag-and-drop.mjs      |  63 ++--
+ .../components/tabbrowser/content/tabs.mjs    |   5 +-
+ 5 files changed, 333 insertions(+), 41 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index af8792a3c9e2..f8a3b898f55c 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -3089,6 +3089,48 @@ export class PersonalGroupsUI {
+     if (!freeze?.group?.isConnected) {
+       return false;
+     }
++    if (freeze.reason === "tab-close") {
++      if (freeze.group !== this.manager.activeGroup) {
++        return false;
++      }
++      const frozen = new Set(freeze.items.map(item => item.element));
++      for (const item of freeze.items) {
++        const element = item.element;
++        if (!element?.isConnected || element.closing) {
++          continue;
++        }
++        if (element.hidden || element.hasAttribute?.(ATTR_STACK_HIDDEN)) {
++          return false;
++        }
++      }
++      for (const child of freeze.group.children) {
++        if (child.classList?.contains("personal-stack-header")) {
++          continue;
++        }
++        const isTab = child.localName === "tab";
++        const isSplit = child.localName === "tab-split-view-wrapper";
++        if (!isTab && !isSplit) {
++          continue;
++        }
++        if (
++          child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
++          child.hidden ||
++          child.closing
++        ) {
++          continue;
++        }
++        if (
++          isTab &&
++          (child.pinned || child.hasAttribute("personal-pinned"))
++        ) {
++          continue;
++        }
++        if (!frozen.has(child)) {
++          return false;
++        }
++      }
++      return true;
++    }
+     const freezeStack = this.manager.findStackById?.(
+       freeze.group,
+       freeze.stackId
+@@ -3129,6 +3171,189 @@ export class PersonalGroupsUI {
+     return true;
+   }
+ 
++  #getVisibleTabFreezeItems(group, vertical) {
++    const items = [];
++    for (const child of group?.children || []) {
++      if (child.classList?.contains("personal-stack-header")) {
++        continue;
++      }
++      const isTab = child.localName === "tab";
++      const isSplit = child.localName === "tab-split-view-wrapper";
++      if (!isTab && !isSplit) {
++        continue;
++      }
++      if (
++        child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
++        child.hidden ||
++        child.closing
++      ) {
++        continue;
++      }
++      if (
++        isTab &&
++        (child.pinned || child.hasAttribute("personal-pinned"))
++      ) {
++        continue;
++      }
++      const rect = child.getBoundingClientRect();
++      const size = vertical ? rect.height : rect.width;
++      if (size > 0.5) {
++        items.push({ element: child, size, snapshot: null });
++      }
++    }
++    return items;
++  }
++
++  #getVisibleUnpinnedTabs(group) {
++    const tabs = [];
++    for (const child of group?.children || []) {
++      if (child.localName !== "tab") {
++        continue;
++      }
++      if (
++        child.closing ||
++        child.hidden ||
++        child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
++        child.pinned ||
++        child.hasAttribute("personal-pinned")
++      ) {
++        continue;
++      }
++      tabs.push(child);
++    }
++    return tabs;
++  }
++
++  #isRightmostVisibleTab(group, closingTab) {
++    let seen = false;
++    for (const child of group?.children || []) {
++      if (child === closingTab) {
++        seen = true;
++        continue;
++      }
++      if (!seen || child.localName !== "tab") {
++        continue;
++      }
++      if (
++        child.closing ||
++        child.hidden ||
++        child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
++        child.pinned ||
++        child.hasAttribute("personal-pinned")
++      ) {
++        continue;
++      }
++      return false;
++    }
++    return seen;
++  }
++
++  #hasExpandableTabs(group, vertical) {
++    for (const child of group?.children || []) {
++      if (child.localName !== "tab") {
++        continue;
++      }
++      if (
++        child.closing ||
++        child.hidden ||
++        child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
++        child.pinned ||
++        child.hasAttribute("personal-pinned")
++      ) {
++        continue;
++      }
++      const rect = child.getBoundingClientRect();
++      const size = vertical ? rect.height : rect.width;
++      if (size <= 0.5) {
++        continue;
++      }
++      const style = getComputedStyle(child);
++      const rawMax = vertical ? style.maxHeight : style.maxWidth;
++      const max =
++        rawMax?.endsWith("px") ? parseFloat(rawMax) : NaN;
++      if (!Number.isFinite(max) || max <= 0.5 || size < max - 0.5) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  #isPointerInHoldZone() {
++    const tracker = this._stackHoldTracker || window.MousePosTracker;
++    const x = tracker?._x;
++    const y = tracker?._y;
++    if (Number.isFinite(x) && Number.isFinite(y) && (x !== 0 || y !== 0)) {
++      return this.#isPointInStackHoldRegion(x, y);
++    }
++    if (this._tabStripHover) {
++      return true;
++    }
++    try {
++      return Boolean(gBrowser.tabContainer?.matches?.(":hover"));
++    } catch (error) {
++      return false;
++    }
++  }
++
++  #installTabCloseWidthFreeze(group, vertical, items) {
++    const next = {
++      reason: "tab-close",
++      group,
++      stackId: null,
++      header: null,
++      vertical,
++      mode: "all",
++      expanding: false,
++      items: [],
++      memberWidths: null,
++      releaseRequested: false,
++      releaseNoAnimate: false,
++      windowWidth: window.outerWidth,
++      windowHeight: window.outerHeight,
++      scrollLeft:
++        gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
++    };
++    for (const item of items) {
++      this.#freezeWidthItem(next, item);
++      next.items.push(item);
++    }
++    this._stackWidthFreeze = next;
++    this.#startStackWidthFreezeHold();
++    return next;
++  }
++
++  #removeFreezeItemForElement(freeze, element) {
++    if (!freeze?.items?.length || !element) {
++      return;
++    }
++    const index = freeze.items.findIndex(item => item.element === element);
++    if (index === -1) {
++      return;
++    }
++    const [item] = freeze.items.splice(index, 1);
++    if (item.element?.isConnected && !item.element.closing) {
++      this.#restoreInlineStyleSmooth(item.element, item.snapshot);
++    }
++  }
++
++  #scheduleHoldReleaseAfterTabClose(freeze, { animate = true } = {}) {
++    if (!freeze) {
++      return;
++    }
++    freeze.releaseRequested = true;
++    freeze.releaseNoAnimate = !animate;
++    queueMicrotask(() => {
++      if (this._stackWidthFreeze !== freeze) {
++        return;
++      }
++      if (this._stackAnimations?.size) {
++        this.#maybeReleaseDeferredStackWidthFreeze();
++        return;
++      }
++      this.#releaseStackWidthFreeze({ animate });
++    });
++  }
++
+   #getStackFreezeItems(group, stackId, header, mode, vertical) {
+     const items = [];
+     for (const child of group.children) {
+@@ -3314,6 +3539,7 @@ export class PersonalGroupsUI {
+       vertical
+     );
+     const next = {
++      reason: "stack",
+       group,
+       stackId: stack.id,
+       header,
+@@ -3669,6 +3895,83 @@ export class PersonalGroupsUI {
+     this._stackDropAnimations.clear();
+   }
+ 
++  prepareTabCloseWidthHold(tab) {
++    const group = tab?.group || this.manager.activeGroup;
++    if (!group?.isConnected || window.closed) {
++      return;
++    }
++    if (group !== this.manager.activeGroup) {
++      return;
++    }
++    this.#attachFreezeScrollGuard();
++    this.#finishTabSettleAnimations();
++    const vertical = this.#isVerticalMode();
++    const hiddenTab =
++      tab?.hidden || tab?.hasAttribute?.(ATTR_STACK_HIDDEN);
++    const pinnedTab =
++      tab?.pinned || tab?.hasAttribute?.("personal-pinned");
++    const existing = this._stackWidthFreeze;
++    const existingForGroup =
++      existing &&
++      existing.group === group &&
++      !existing.releaseRequested &&
++      this.#freezeIsConsistent(existing)
++        ? existing
++        : null;
++    if (hiddenTab || pinnedTab) {
++      if (existingForGroup) {
++        this.#removeFreezeItemForElement(existingForGroup, tab);
++        this.#startStackWidthFreezeHold();
++        if (this.#isPointerInHoldZone()) {
++          this.#cancelStackWidthFreezeLeave();
++        }
++      }
++      return;
++    }
++    const remainingCount = this.#getVisibleUnpinnedTabs(group).length;
++    const inZone = this.#isPointerInHoldZone();
++    const endTab = this.#isRightmostVisibleTab(group, tab);
++    const overflowing = Boolean(gBrowser.tabContainer.overflowing);
++    const expandable = existingForGroup
++      ? true
++      : this.#hasExpandableTabs(group, vertical);
++    const exitAfterRemoval =
++      remainingCount <= 1 || (endTab && !overflowing) || !expandable;
++    if (!inZone || remainingCount === 0) {
++      if (existingForGroup) {
++        this.#scheduleHoldReleaseAfterTabClose(existingForGroup, {
++          animate: true,
++        });
++      }
++      return;
++    }
++    if (existingForGroup) {
++      this.#removeFreezeItemForElement(existingForGroup, tab);
++      if (exitAfterRemoval) {
++        this.#scheduleHoldReleaseAfterTabClose(existingForGroup, {
++          animate: true,
++        });
++      } else {
++        existingForGroup.releaseRequested = false;
++        existingForGroup.releaseNoAnimate = false;
++        this.#startStackWidthFreezeHold();
++        this.#cancelStackWidthFreezeLeave();
++      }
++      return;
++    }
++    if (existing) {
++      this.#releaseStackWidthFreeze({ immediate: true, force: true });
++    }
++    const items = this.#getVisibleTabFreezeItems(group, vertical);
++    if (!items.length) {
++      return;
++    }
++    const freeze = this.#installTabCloseWidthFreeze(group, vertical, items);
++    if (exitAfterRemoval || items.length < 2) {
++      this.#scheduleHoldReleaseAfterTabClose(freeze, { animate: true });
++    }
++  }
++
+   flushLayoutForTabChange() {
+     this.#finishTabSettleAnimations();
+     if (this._stackWidthFreeze) {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 85bf9332efb6..d6d11087f852 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -3157,7 +3157,7 @@ class PersonalTabGroupsManager {
+   }
+ 
+   #handleTabClose(tab) {
+-    this.ui?.flushLayoutForTabChange?.();
++    this.ui?.prepareTabCloseWidthHold?.(tab);
+     if (!this.initialized) {
+       this.ui?.scheduleUpdate();
+       return;
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index f27b1c76fa77..d1ac5a7451e6 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -6786,6 +6786,7 @@ export class Tabbrowser {
+ 
+     let lockTabSizing =
+       !this.tabContainer.verticalMode &&
++      !this.documentGlobal.PersonalTabGroups &&
+       !aTab.pinned &&
+       isVisibleTab &&
+       this.tabContainer.openAnimationFinished(aTab) &&
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index 00dd09b24840..fc3e36d7d775 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -2870,59 +2870,44 @@ export class TabDragAndDrop {
+             : rect.right - scrollDelta;
+           const start = layout.rtl ? -baseEnd : baseStart;
+           const end = layout.rtl ? -baseStart : baseEnd;
+-          let shift = 0;
+-          if (
+-            target > layout.fromIndex &&
+-            index >= layout.fromIndex &&
+-            index < target
+-          ) {
+-            shift = -layout.movingWidth;
+-          } else if (
+-            target < layout.fromIndex &&
+-            index >= target &&
+-            index < layout.fromIndex
+-          ) {
+-            shift = layout.movingWidth;
+-          }
+-          return [start + shift, end + shift];
++          return [start, end];
+         };
+-        let bestIndex = -1;
+-        let bestOverlap = 0;
+-        for (let index = 0; index < layout.blocks.length; index++) {
++        const blockPassed = index => {
++          const block = layout.blocks[index];
+           const [blockStart, blockEnd] = blockRange(index);
+           const blockSize = blockEnd - blockStart;
+           if (blockSize <= 0.5) {
+-            continue;
++            return false;
++          }
++          if (block.kind === "stack") {
++            const center = blockStart + blockSize / 2;
++            return forward
++              ? movingEndLogical >= center
++              : movingStartLogical > center;
++          }
++          if (blockEnd <= movingStartLogical) {
++            return true;
++          }
++          if (blockStart >= movingEndLogical) {
++            return false;
+           }
+           const overlap =
+             Math.min(movingEndLogical, blockEnd) -
+             Math.max(movingStartLogical, blockStart);
+           if (overlap <= 0) {
+-            continue;
++            return false;
+           }
+           const fraction = Math.min(
+             1,
+             Math.max(overlap / movingSize, overlap / blockSize)
+           );
+-          if (fraction > bestOverlap) {
+-            bestOverlap = fraction;
+-            bestIndex = index;
+-          }
+-        }
+-        let proposed;
+-        if (bestIndex >= 0 && bestOverlap > threshold) {
+-          proposed = forward ? bestIndex + 1 : bestIndex;
+-        } else {
+-          // Pointer jumps or gaps between blocks: fall back to the visual
+-          // position of the dragged span relative to the block centers.
+-          const movingCenter = (movingStartLogical + movingEndLogical) / 2;
+-          proposed = layout.blocks.length;
+-          for (let index = 0; index < layout.blocks.length; index++) {
+-            const [blockStart, blockEnd] = blockRange(index);
+-            if (movingCenter < blockStart + (blockEnd - blockStart) / 2) {
+-              proposed = index;
+-              break;
+-            }
++          return forward ? fraction > threshold : fraction <= threshold;
++        };
++        let proposed = layout.blocks.length;
++        for (let index = 0; index < layout.blocks.length; index++) {
++          if (!blockPassed(index)) {
++            proposed = index;
++            break;
+           }
+         }
+         proposed = forward
+diff --git a/browser/components/tabbrowser/content/tabs.mjs b/browser/components/tabbrowser/content/tabs.mjs
+index eb740cd22ab9..c9aecb270e5b 100644
+--- a/browser/components/tabbrowser/content/tabs.mjs
++++ b/browser/components/tabbrowser/content/tabs.mjs
+@@ -1603,7 +1603,7 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+    * Try to keep the active tab's close button under the mouse cursor
+    */
+   _lockTabSizing(aClosingTab, aTabWidth) {
+-    if (this.verticalMode) {
++    if (this.verticalMode || window.PersonalTabGroups) {
+       return;
+     }
+ 
+@@ -1699,6 +1699,9 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+   }
+ 
+   _unlockTabSizing() {
++    if (window.PersonalTabGroups) {
++      return;
++    }
+     gBrowser.removeEventListener("mousemove", this);
+     window.removeEventListener("mouseout", this);
+ 

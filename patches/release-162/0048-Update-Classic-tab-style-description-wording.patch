@@ -1,0 +1,22 @@
+From 811cb4ebfe3558437211f346d5eae0312077e700 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 00:06:11 +0300
+Subject: [PATCH 048/158] Update Classic tab style description wording
+
+---
+ browser/locales/en-US/browser/personal.ftl | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index a45b5b780581..4525fd2f31b7 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -106,7 +106,7 @@ personal-nimbusfox-tabs-style-nova =
+     .description = Current Nova tabs: rounded corners and an accent border
+ personal-nimbusfox-tabs-style-classic =
+     .label = Classic
+-    .description = Like before Nova: soft corners, light active tab with a shadow
++    .description = Like before Nova: soft corners, highlighted active tab with a shadow
+ personal-nimbusfox-tabs-style-square =
+     .label = Square (retro)
+     .description = Sharp corners, flat rectangular tabs with dividers

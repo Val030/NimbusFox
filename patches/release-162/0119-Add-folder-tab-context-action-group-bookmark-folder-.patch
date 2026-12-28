@@ -1,0 +1,423 @@
+From 03a449400b1c1645d6ec618b1e311ffb4f7610fb Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 26 Dec 2026 17:48:45 +0300
+Subject: [PATCH 119/158] Add folder tab context action, group bookmark folder
+ defaults and always-show close buttons
+
+---
+ browser/app/profile/firefox.js                |  2 +
+ browser/base/content/browser-places.js        | 29 +++++++-
+ browser/base/content/main-popupset.inc.xhtml  |  3 +
+ .../content/personal-group-bookmarks.mjs      |  9 +++
+ .../personal/content/personal-groups-ui.mjs   | 35 ++++++++++
+ .../personal/content/personal-tab-groups.mjs  | 69 +++++++++++++++++++
+ .../components/places/PlacesUIUtils.sys.mjs   | 12 +++-
+ .../preferences/config/nimbus-fox.mjs         | 11 +++
+ .../components/tabbrowser/content/tabs.mjs    | 22 ++++++
+ browser/locales/en-US/browser/personal.ftl    |  5 ++
+ 10 files changed, 193 insertions(+), 4 deletions(-)
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 4bdda0fc5e7e..ebd648a5edc0 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1226,6 +1226,8 @@ pref("browser.personal.ui.fontSize", 14);
+ pref("browser.personal.tabs.style", "classic");
+ // Protect pinned tabs (native and personal-group pinned) from wheel/Ctrl+W.
+ pref("browser.personal.tabs.protectPinned", true);
++// Keep close buttons visible when tabs are narrow or the tab strip overflows.
++pref("browser.personal.tabs.alwaysShowCloseButtons", false);
+ 
+ // Personal browser: automatic/manual suspension of inactive tabs.
+ pref("browser.personal.tabs.suspend.enabled", false);
+diff --git a/browser/base/content/browser-places.js b/browser/base/content/browser-places.js
+index f806690ba0f9..d3fd13786631 100644
+--- a/browser/base/content/browser-places.js
++++ b/browser/base/content/browser-places.js
+@@ -422,6 +422,19 @@ XPCOMUtils.defineLazyPreferenceGetter(
+ );
+ 
+ var PlacesCommandHook = {
++  async _getDefaultBookmarkParentGuid(tab = gBrowser.selectedTab) {
++    try {
++      const personalGuid =
++        await window.PersonalTabGroups?.getDefaultBookmarkFolderGuid?.(tab);
++      if (personalGuid) {
++        return personalGuid;
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot resolve bookmark folder", error);
++    }
++    return PlacesUIUtils.defaultParentGuid;
++  },
++
+   /**
+    * Adds a bookmark to the page loaded in the current browser.
+    */
+@@ -436,7 +449,8 @@ var PlacesCommandHook = {
+     if (isNewBookmark) {
+       // This is async because we have to validate the guid
+       // coming from prefs.
+-      let parentGuid = await PlacesUIUtils.defaultParentGuid;
++      let parentGuid =
++        await PlacesCommandHook._getDefaultBookmarkParentGuid(tab);
+       info = { url, parentGuid };
+       // Bug 1148838 - Make this code work for full page plugins.
+       let charset = null;
+@@ -516,7 +530,8 @@ var PlacesCommandHook = {
+       return guid;
+     }
+ 
+-    let parentGuid = await PlacesUIUtils.defaultParentGuid;
++    let parentGuid =
++      await PlacesCommandHook._getDefaultBookmarkParentGuid(gBrowser.selectedTab);
+     let defaultInsertionPoint = new PlacesInsertionPoint({
+       parentGuid,
+     });
+@@ -547,7 +562,15 @@ var PlacesCommandHook = {
+       page =>
+         Object.assign(page, { uri: Services.io.createExposableURI(page.uri) })
+     );
+-    await PlacesUIUtils.showBookmarkPagesDialog(pages);
++    const parentGuid = await PlacesCommandHook._getDefaultBookmarkParentGuid(
++      tabs[0] || gBrowser.selectedTab
++    );
++    await PlacesUIUtils.showBookmarkPagesDialog(
++      pages,
++      [],
++      window,
++      new PlacesInsertionPoint({ parentGuid })
++    );
+   },
+ 
+   /**
+diff --git a/browser/base/content/main-popupset.inc.xhtml b/browser/base/content/main-popupset.inc.xhtml
+index 8783cf8101ff..850f4a884799 100644
+--- a/browser/base/content/main-popupset.inc.xhtml
++++ b/browser/base/content/main-popupset.inc.xhtml
+@@ -54,6 +54,9 @@
+     <menuitem id="context_personalStackCreate"
+       data-l10n-id="personal-stack-tab-context-create"
+       hidden="true"/>
++    <menuitem id="context_personalStackAddTab"
++      data-l10n-id="personal-stack-tab-context-add-tab"
++      hidden="true"/>
+     <menu id="context_personalStackMove"
+       data-l10n-id="personal-stack-tab-context-move"
+       hidden="true">
+diff --git a/browser/components/personal/content/personal-group-bookmarks.mjs b/browser/components/personal/content/personal-group-bookmarks.mjs
+index 3dd8cb946257..5e650b3f2017 100644
+--- a/browser/components/personal/content/personal-group-bookmarks.mjs
++++ b/browser/components/personal/content/personal-group-bookmarks.mjs
+@@ -210,6 +210,15 @@ export class PersonalGroupBookmarks {
+     return { guid: toolbarGuid, custom: false };
+   }
+ 
++  async getDefaultBookmarkFolderGuid(tab = null) {
++    const group = tab ? tab.group : this.manager.activeGroup;
++    if (!group?.isConnected) {
++      return "";
++    }
++    const effective = await this.#resolveEffectiveFolder(group);
++    return effective.guid || "";
++  }
++
+   #getView() {
+     if (this._view && this._view._isAlive) {
+       return this._view;
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 7651f65b3676..53a32567ae77 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -5916,6 +5916,7 @@ export class PersonalGroupsUI {
+     }
+     const newItem = document.getElementById("context_personalStackNew");
+     const createItem = document.getElementById("context_personalStackCreate");
++    const addTabItem = document.getElementById("context_personalStackAddTab");
+     const moveMenu = document.getElementById("context_personalStackMove");
+     const movePopup = document.getElementById(
+       "context_personalStackMovePopup"
+@@ -5948,6 +5949,28 @@ export class PersonalGroupsUI {
+       const stacks = group?.isConnected
+         ? this.manager.getStacks?.(group) || []
+         : [];
++      const triggerStackId = trigger?.getAttribute?.("personal-stack-id") || "";
++      const triggerStack = triggerStackId
++        ? stacks.find(stack => stack.id === triggerStackId)
++        : null;
++      const canAddTab = Boolean(
++        triggerStack &&
++          trigger?.group === group &&
++          group?.isConnected &&
++          isStackableTab(trigger)
++      );
++      if (addTabItem) {
++        addTabItem.hidden = !canAddTab;
++        if (canAddTab) {
++          const name =
++            triggerStack.label || this.manager.defaultStackLabel || "Folder";
++          document.l10n.setAttributes(
++            addTabItem,
++            "personal-stack-tab-context-add-tab",
++            { name }
++          );
++        }
++      }
+       if (moveMenu) {
+         moveMenu.hidden = !eligible.length || !stacks.length;
+       }
+@@ -6002,6 +6025,18 @@ export class PersonalGroupsUI {
+         : [trigger].filter(Boolean);
+       this.manager.removeTabsFromStack?.(tabs);
+     });
++    addTabItem?.addEventListener("command", () => {
++      const trigger =
++        popup._personalTriggerTab ||
++        window.TabContextMenu?.contextTab ||
++        gBrowser.selectedTab;
++      const group = trigger?.group;
++      const stackId = trigger?.getAttribute?.("personal-stack-id");
++      if (!group?.isConnected || !stackId) {
++        return;
++      }
++      this.manager.createTabInStack?.(group, stackId, { afterTab: trigger });
++    });
+   }
+ 
+   openStackMenu(group, stack, anchor = null) {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index fa8874a06ce1..5b8f3b27f560 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -122,6 +122,7 @@ class PersonalTabGroupsManager {
+     this.privateTabs = null;
+     this._reopenQueue = Promise.resolve();
+     this._pendingMoveOrders = new WeakMap();
++    this._suppressNewTabOutsideStack = false;
+   }
+ 
+   get groups() {
+@@ -234,6 +235,10 @@ class PersonalTabGroupsManager {
+     return readGroupBookmarksFolder(group);
+   }
+ 
++  async getDefaultBookmarkFolderGuid(tab = null) {
++    return (await this.bookmarks?.getDefaultBookmarkFolderGuid?.(tab)) || "";
++  }
++
+   setGroupBookmarksFolder(group, guid) {
+     if (!group?.isConnected) {
+       return false;
+@@ -1137,6 +1142,69 @@ class PersonalTabGroupsManager {
+     return true;
+   }
+ 
++  createTabInStack(group, stackId, { afterTab = null } = {}) {
++    const stack = lookupStackById(group, stackId);
++    if (!group?.isConnected || !stack) {
++      return null;
++    }
++    const after =
++      afterTab?.isConnected &&
++      afterTab.group === group &&
++      isStackableTab(afterTab) &&
++      getTabStackId(afterTab) === stack.id
++        ? afterTab
++        : null;
++    const options = {
++      tabGroup: group,
++      inBackground: false,
++      focusUrlBar: true,
++    };
++    if (after) {
++      options.tabIndex = after.index + 1;
++    }
++    let newTab = null;
++    this._suppressNewTabOutsideStack = true;
++    try {
++      newTab = gBrowser.addTrustedTab(
++        window.BROWSER_NEW_TAB_URL || "about:newtab",
++        options
++      );
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot create folder tab", error);
++      return null;
++    } finally {
++      this._suppressNewTabOutsideStack = false;
++    }
++    if (!newTab?.isConnected || newTab.group !== group) {
++      return null;
++    }
++    if (!after) {
++      this.addTabsToStack([newTab], group, stack.id);
++      return newTab;
++    }
++    setTabStackId(newTab, stack.id);
++    try {
++      if (
++        newTab.parentNode === group &&
++        after.parentNode === group &&
++        after.nextSibling !== newTab
++      ) {
++        const reference = after.nextSibling;
++        gBrowser.handleTabMove(newTab, () => {
++          group.insertBefore(newTab, reference);
++        });
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot place new folder tab", error);
++    }
++    if (stack.collapsed) {
++      this.updateStack(group, stack.id, { collapsed: false });
++    }
++    this.#ensureStackContiguous(group, stack.id);
++    this.#notifyStacksChanged(group);
++    return newTab;
++  }
++
+   #stackHeaderFor(group, stackId) {
+     if (!group?.isConnected || !stackId) {
+       return null;
+@@ -1591,6 +1659,7 @@ class PersonalTabGroupsManager {
+ 
+   #placeNewTabOutsideStack(newTab, previousSelectedTab, group) {
+     if (
++      this._suppressNewTabOutsideStack ||
+       !newTab?.isConnected ||
+       !group?.isConnected ||
+       newTab.group !== group ||
+diff --git a/browser/components/places/PlacesUIUtils.sys.mjs b/browser/components/places/PlacesUIUtils.sys.mjs
+index ac6e837a0245..e9840fc3774e 100644
+--- a/browser/components/places/PlacesUIUtils.sys.mjs
++++ b/browser/components/places/PlacesUIUtils.sys.mjs
+@@ -433,13 +433,23 @@ export var PlacesUIUtils = {
+    *   An array of rows to be hidden.
+    * @param {Window} [win]
+    *   The window to use as the parent to display the bookmark dialog.
++   * @param {PlacesInsertionPoint} [defaultInsertionPoint]
++   *   Optional default insertion point for the new bookmark or folder.
+    */
+-  async showBookmarkPagesDialog(URIList, hiddenRows = [], win = null) {
++  async showBookmarkPagesDialog(
++    URIList,
++    hiddenRows = [],
++    win = null,
++    defaultInsertionPoint = null
++  ) {
+     if (!URIList.length) {
+       return;
+     }
+ 
+     const bookmarkDialogInfo = { action: "add", hiddenRows };
++    if (defaultInsertionPoint) {
++      bookmarkDialogInfo.defaultInsertionPoint = defaultInsertionPoint;
++    }
+     if (URIList.length > 1) {
+       bookmarkDialogInfo.type = "folder";
+       bookmarkDialogInfo.URIList = URIList;
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 1239c8c90aa0..926a7628b617 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -83,6 +83,7 @@ const TAB_MIN_WIDTH_MAX = 225;
+ Preferences.addAll([
+   { id: "browser.personal.tabs.style", type: "string" },
+   { id: "browser.personal.tabs.protectPinned", type: "bool" },
++  { id: "browser.personal.tabs.alwaysShowCloseButtons", type: "bool" },
+   { id: PREF_TAB_SUSPEND_ENABLED, type: "bool" },
+   { id: PREF_TAB_SUSPEND_TIMEOUT_SECONDS, type: "int" },
+   { id: PREF_TAB_SUSPEND_ALLOW_ACTIVE, type: "bool" },
+@@ -145,6 +146,11 @@ Preferences.addSetting({
+   pref: "browser.personal.tabs.protectPinned",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabAlwaysShowCloseButtons",
++  pref: "browser.personal.tabs.alwaysShowCloseButtons",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabSuspendEnabled",
+   pref: PREF_TAB_SUSPEND_ENABLED,
+@@ -503,6 +509,11 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-tabs-protect-pinned",
+         control: "moz-checkbox",
+       },
++      {
++        id: "nimbusFoxTabAlwaysShowCloseButtons",
++        l10nId: "personal-nimbusfox-tabs-always-show-close-buttons",
++        control: "moz-checkbox",
++      },
+     ],
+   },
+   nimbusFoxTabSuspend: {
+diff --git a/browser/components/tabbrowser/content/tabs.mjs b/browser/components/tabbrowser/content/tabs.mjs
+index c9aecb270e5b..bb13155e8137 100644
+--- a/browser/components/tabbrowser/content/tabs.mjs
++++ b/browser/components/tabbrowser/content/tabs.mjs
+@@ -259,6 +259,17 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+       true
+     );
+ 
++    XPCOMUtils.defineLazyPreferenceGetter(
++      this,
++      "_alwaysShowCloseButtons",
++      "browser.personal.tabs.alwaysShowCloseButtons",
++      false,
++      () => {
++        this._closeButtonsUpdatePending = false;
++        this._updateCloseButtons();
++      }
++    );
++
+     if (gMultiProcessBrowser) {
+       this.tabbox.tabpanels.setAttribute("async", "true");
+     }
+@@ -1528,6 +1539,12 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+   }
+ 
+   _updateCloseButtons() {
++    if (this._alwaysShowCloseButtons) {
++      this._closeButtonsUpdatePending = false;
++      this.removeAttribute("closebuttons");
++      return;
++    }
++
+     if (this.overflowing) {
+       // Tabs are at their minimum widths.
+       this.setAttribute("closebuttons", "activetab");
+@@ -1545,6 +1562,11 @@ export class MozTabbrowserTabs extends MozElements.TabsBase {
+       window.requestAnimationFrame(() => {
+         this._closeButtonsUpdatePending = false;
+ 
++        if (this._alwaysShowCloseButtons) {
++          this.removeAttribute("closebuttons");
++          return;
++        }
++
+         // The scrollbox may have started overflowing since we checked
+         // overflow earlier, so check again.
+         if (this.overflowing) {
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 36c63534c416..0df754eca67e 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -152,6 +152,9 @@ personal-nimbusfox-tabs-select-last-active =
+ personal-nimbusfox-tabs-protect-pinned =
+     .label = Protect pinned tabs from closing
+     .description = Do not close pinned tabs (regular and in groups) with the mouse wheel or Ctrl+W. Unpin them to close.
++personal-nimbusfox-tabs-always-show-close-buttons =
++    .label = Always show close buttons on tabs
++    .description = Keep the × button visible on every tab when tabs are narrow or the tab strip overflows.
+ personal-nimbusfox-tab-suspend-group =
+     .label = Suspend tabs
+     .description = Unloads tabs from memory to save RAM. Changes apply immediately. The timer below is optional; manual suspension and memory-pressure unloading still respect the protection settings below.
+@@ -632,6 +635,8 @@ personal-stack-tab-context-new =
+     .label = Create folder
+ personal-stack-tab-context-create =
+     .label = Put in folder…
++personal-stack-tab-context-add-tab =
++    .label = New tab in folder “{ $name }”
+ personal-stack-tab-context-move =
+     .label = Move to folder
+ personal-stack-tab-context-remove =

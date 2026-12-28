@@ -1,0 +1,2075 @@
+From dbbe30ce8ac2f4c7d7e54660f1d16a1bedc7ed0b Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 09:02:45 +0300
+Subject: [PATCH 103/158] Use block-based folder drag, fix expand hold sizing,
+ scope tab context menu actions
+
+Drag expanded folder headers collapses only that folder and treats folders as atomic blocks of header and visible members. Ordinary tab drags no longer collapse folders or freeze/anchor widths; whole blocks shift coherently with hysteresis and autoscroll, and external tabs drop only before/after folder blocks. Keep width hold through folder expand animation and release after animation without re-widening non-folder tabs. Scope tab context-menu close/move actions to same-folder tabs inside folders and top-level blocks outside; route new-window and mini-window moves through personal placement.
+---
+ browser/base/content/main-popupset.js         |  89 ++-
+ .../personal/content/personal-groups-ui.mjs   | 685 +++++++-----------
+ .../personal/content/personal-tab-groups.mjs  | 564 ++++++++++++--
+ .../tabbrowser/content/drag-and-drop.mjs      | 372 +++++++---
+ .../tabbrowser/content/tab-context-menu.js    |  21 +
+ 5 files changed, 1111 insertions(+), 620 deletions(-)
+
+diff --git a/browser/base/content/main-popupset.js b/browser/base/content/main-popupset.js
+index 916627687b06..976739155885 100644
+--- a/browser/base/content/main-popupset.js
++++ b/browser/base/content/main-popupset.js
+@@ -195,33 +195,62 @@ document.addEventListener(
+             false
+           );
+           break;
+-        case "context_moveToStart":
++        case "context_moveToStart": {
++          const personalGroups = window.PersonalTabGroups;
++          if (personalGroups?.moveContextTabs) {
++            personalGroups.moveContextTabs(TabContextMenu.contextTab, "start", {
++              metricsContext: lazy.TabMetrics.userTriggeredContext(
++                lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
++              ),
++            });
++            break;
++          }
+           gBrowser.moveTabsToStart(TabContextMenu.contextTab, {
+             metricsContext: lazy.TabMetrics.userTriggeredContext(
+               lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
+             ),
+           });
+           break;
+-        case "context_moveToEnd":
++        }
++        case "context_moveToEnd": {
++          const personalGroups = window.PersonalTabGroups;
++          if (personalGroups?.moveContextTabs) {
++            personalGroups.moveContextTabs(TabContextMenu.contextTab, "end", {
++              metricsContext: lazy.TabMetrics.userTriggeredContext(
++                lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
++              ),
++            });
++            break;
++          }
+           gBrowser.moveTabsToEnd(TabContextMenu.contextTab, {
+             metricsContext: lazy.TabMetrics.userTriggeredContext(
+               lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
+             ),
+           });
+           break;
+-        case "context_openTabInWindow":
++        }
++        case "context_openTabInWindow": {
++          const personalGroups = window.PersonalTabGroups;
++          personalGroups?.prepareContextWindowMove?.(
++            TabContextMenu.contextTab
++          );
+           gBrowser.replaceTabsWithWindow(TabContextMenu.contextTab, {
+             metricsContext: gBrowser.TabMetrics.userTriggeredContext(
+               gBrowser.TabMetrics.METRIC_SOURCE.TAB_MENU
+             ),
+           });
+           break;
+-        case "context_openTabInMiniWindow":
+-          lazy.MiniWindowManager.popTabs(
+-            TabContextMenu.contextTabs,
+-            "tab_context_menu"
+-          );
++        }
++        case "context_openTabInMiniWindow": {
++          const personalGroups = window.PersonalTabGroups;
++          const tabs = personalGroups?.prepareContextWindowMove
++            ? personalGroups.prepareContextWindowMove(
++                TabContextMenu.contextTab
++              )
++            : TabContextMenu.contextTabs;
++          lazy.MiniWindowManager.popTabs(tabs, "tab_context_menu");
+           break;
++        }
+         case "context_selectAllTabs":
+           gBrowser.selectAllTabs();
+           break;
+@@ -235,27 +264,65 @@ document.addEventListener(
+             ),
+           });
+           break;
+-        case "context_closeTabsToTheStart":
++        case "context_closeTabsToTheStart": {
++          const personalGroups = window.PersonalTabGroups;
++          if (personalGroups?.closeContextTabs) {
++            personalGroups.closeContextTabs(
++              TabContextMenu.contextTab,
++              "start",
++              {
++                metricsContext: lazy.TabMetrics.userTriggeredContext(
++                  lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
++                ),
++              }
++            );
++            break;
++          }
+           gBrowser.removeTabsToTheStartFrom(TabContextMenu.contextTab, {
+             metricsContext: lazy.TabMetrics.userTriggeredContext(
+               lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
+             ),
+           });
+           break;
+-        case "context_closeTabsToTheEnd":
++        }
++        case "context_closeTabsToTheEnd": {
++          const personalGroups = window.PersonalTabGroups;
++          if (personalGroups?.closeContextTabs) {
++            personalGroups.closeContextTabs(TabContextMenu.contextTab, "end", {
++              metricsContext: lazy.TabMetrics.userTriggeredContext(
++                lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
++              ),
++            });
++            break;
++          }
+           gBrowser.removeTabsToTheEndFrom(TabContextMenu.contextTab, {
+             metricsContext: lazy.TabMetrics.userTriggeredContext(
+               lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
+             ),
+           });
+           break;
+-        case "context_closeOtherTabs":
++        }
++        case "context_closeOtherTabs": {
++          const personalGroups = window.PersonalTabGroups;
++          if (personalGroups?.closeContextTabs) {
++            personalGroups.closeContextTabs(
++              TabContextMenu.contextTab,
++              "other",
++              {
++                metricsContext: lazy.TabMetrics.userTriggeredContext(
++                  lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
++                ),
++              }
++            );
++            break;
++          }
+           gBrowser.removeAllTabsBut(TabContextMenu.contextTab, {
+             metricsContext: lazy.TabMetrics.userTriggeredContext(
+               lazy.TabMetrics.METRIC_SOURCE.TAB_MENU
+             ),
+           });
+           break;
++        }
+         case "context_unloadTab":
+           TabContextMenu.explicitUnloadTabs();
+           break;
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 3f8bc034b100..00fea2f27360 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -145,7 +145,6 @@ export class PersonalGroupsUI {
+     this._tempCollapseRecords = new Map();
+     this._stackWidthFreeze = null;
+     this._tabSettleAnimations = null;
+-    this._tempExpandRecords = new Set();
+     this._stackDropAnimations = new Set();
+     this._pendingTransitionRestores = new Map();
+     this._tabStripHover = false;
+@@ -3198,9 +3197,17 @@ export class PersonalGroupsUI {
+       freeze = null;
+     }
+     if (expanding) {
+-      // Chrome's tab closing mode exits on expand: release held widths and
+-      // let all tabs animate together in one in-flow pass.
+-      if (freeze) {
++      if (freeze && freeze.stackId === stack.id) {
++        // Keep the held widths while the folder expands so the neighbouring
++        // tabs do not jump wider first. Release the freeze cleanly once the
++        // expand animation finishes (or immediately if no animation starts).
++        freeze.header = header;
++        freeze.releaseRequested = true;
++        freeze.releaseNoAnimate = true;
++        freeze.expanding = true;
++        this.#stopStackWidthFreezeHold();
++      } else if (freeze) {
++        // Another folder's hold cannot be reused for this expand.
+         this.#releaseStackWidthFreeze({ immediate: true, force: true });
+       }
+       return;
+@@ -3544,19 +3551,7 @@ export class PersonalGroupsUI {
+     }
+     gBrowser.tabContainer._invalidateCachedTabs?.();
+     this.#restoreFrozenScroll(freeze);
+-    if (
+-      this._stackWidthFreeze?.releaseRequested &&
+-      !this._stackAnimations?.size
+-    ) {
+-      const pending = this._stackWidthFreeze;
+-      queueMicrotask(() => {
+-        if (this._stackWidthFreeze === pending) {
+-          this.#releaseStackWidthFreeze({
+-            animate: !pending.releaseNoAnimate,
+-          });
+-        }
+-      });
+-    }
++    this.#maybeReleaseDeferredStackWidthFreeze();
+   }
+ 
+   #finishAllStackAnimations() {
+@@ -3565,6 +3560,20 @@ export class PersonalGroupsUI {
+     }
+   }
+ 
++  #maybeReleaseDeferredStackWidthFreeze() {
++    const pending = this._stackWidthFreeze;
++    if (!pending?.releaseRequested || this._stackAnimations?.size) {
++      return;
++    }
++    queueMicrotask(() => {
++      if (this._stackWidthFreeze === pending && !this._stackAnimations?.size) {
++        this.#releaseStackWidthFreeze({
++          animate: !pending.releaseNoAnimate,
++        });
++      }
++    });
++  }
++
+   #trackStackDropAnimation(animation) {
+     if (!animation) {
+       return;
+@@ -3591,7 +3600,6 @@ export class PersonalGroupsUI {
+   }
+ 
+   flushLayoutForTabChange() {
+-    this.#finishAllTempStackExpands();
+     this.#finishTabSettleAnimations();
+     if (this._stackWidthFreeze) {
+       this.#releaseStackWidthFreeze({ immediate: true, force: true });
+@@ -3605,7 +3613,6 @@ export class PersonalGroupsUI {
+   }
+ 
+   #finishAllLayoutAnimations() {
+-    this.#finishAllTempStackExpands();
+     this.#finishTabSettleAnimations();
+     if (this._stackWidthFreeze) {
+       this.#releaseStackWidthFreeze({ immediate: true, force: true });
+@@ -3689,7 +3696,6 @@ export class PersonalGroupsUI {
+   }
+ 
+   #startTempStackCollapse(keys) {
+-    this.#finishAllTempStackExpands();
+     this.#flushAllInlineTransitions();
+     if (this.#prefersReducedMotion()) {
+       for (const key of keys || []) {
+@@ -3837,217 +3843,6 @@ export class PersonalGroupsUI {
+     return started;
+   }
+ 
+-  #captureTempExpandStarts(keys) {
+-    const starts = new Map();
+-    const vertical = this.#isVerticalMode();
+-    for (const key of keys || []) {
+-      const keyText = String(key);
+-      const sep = keyText.indexOf(":");
+-      if (sep < 0) {
+-        continue;
+-      }
+-      const group = this.#getTabGroupById(keyText.slice(0, sep));
+-      const stackId = keyText.slice(sep + 1);
+-      const stack =
+-        this.manager.getStacks?.(group)?.find?.(item => item.id === stackId) ||
+-        null;
+-      if (!stack || stack.collapsed) {
+-        continue;
+-      }
+-      for (const tab of this.#getTempStackMemberTabs(group, stackId)) {
+-        if (!tab.isConnected) {
+-          continue;
+-        }
+-        const isHidden =
+-          tab.hasAttribute(ATTR_STACK_HIDDEN) || tab.hidden;
+-        if (isHidden) {
+-          starts.set(tab, {
+-            vertical,
+-            size: 0,
+-            opacity: 0,
+-            padding: vertical
+-              ? {
+-                  paddingBlockStart: "0px",
+-                  paddingBlockEnd: "0px",
+-                  marginBlockStart: "0px",
+-                  marginBlockEnd: "0px",
+-                }
+-              : {
+-                  paddingInlineStart: "0px",
+-                  paddingInlineEnd: "0px",
+-                  marginInlineStart: "0px",
+-                  marginInlineEnd: "0px",
+-                },
+-          });
+-          continue;
+-        }
+-        const computed = getComputedStyle(tab);
+-        const rect = tab.getBoundingClientRect();
+-        starts.set(tab, {
+-          vertical,
+-          size: vertical ? rect.height : rect.width,
+-          opacity: parseFloat(computed.opacity) || 1,
+-          padding: vertical
+-            ? {
+-                paddingBlockStart: computed.paddingBlockStart,
+-                paddingBlockEnd: computed.paddingBlockEnd,
+-                marginBlockStart: computed.marginBlockStart,
+-                marginBlockEnd: computed.marginBlockEnd,
+-              }
+-            : {
+-                paddingInlineStart: computed.paddingInlineStart,
+-                paddingInlineEnd: computed.paddingInlineEnd,
+-                marginInlineStart: computed.marginInlineStart,
+-                marginInlineEnd: computed.marginInlineEnd,
+-              },
+-        });
+-      }
+-    }
+-    return starts;
+-  }
+-
+-  #finishTempExpandRecord(record) {
+-    if (!record || !this._tempExpandRecords?.has(record)) {
+-      return;
+-    }
+-    this._tempExpandRecords.delete(record);
+-    for (const item of record.items) {
+-      try {
+-        item.animation?.cancel();
+-      } catch (error) {
+-        // The animation may already be finished.
+-      }
+-      if (item.tab?.isConnected) {
+-        this.#restoreInlineStyleSmooth(item.tab, item.snapshot);
+-      }
+-    }
+-    gBrowser.tabContainer._invalidateCachedTabs?.();
+-  }
+-
+-  #finishAllTempStackExpands() {
+-    if (!this._tempExpandRecords?.size) {
+-      return;
+-    }
+-    for (const record of [...this._tempExpandRecords]) {
+-      this.#finishTempExpandRecord(record);
+-    }
+-  }
+-
+-  #animateTempStackExpand(starts) {
+-    if (!starts?.size || this.#prefersReducedMotion()) {
+-      return;
+-    }
+-    this.#finishAllTempStackExpands();
+-    this.#flushAllInlineTransitions();
+-    const duration = STACK_COLLAPSE_DURATION_MS;
+-    const easing = "cubic-bezier(0.2, 0, 0, 1)";
+-    // Measure every target size before changing any inline style: fixing one
+-    // tab's flex width first would inflate the measured widths of the rest.
+-    const targets = [];
+-    for (const [tab, start] of starts) {
+-      if (
+-        !tab?.isConnected ||
+-        tab.hasAttribute(ATTR_STACK_HIDDEN) ||
+-        tab.hidden ||
+-        tab.closing
+-      ) {
+-        continue;
+-      }
+-      const rect = tab.getBoundingClientRect();
+-      const targetSize = start.vertical ? rect.height : rect.width;
+-      if (targetSize <= 0.5) {
+-        continue;
+-      }
+-      const computed = getComputedStyle(tab);
+-      const fullPadding = start.vertical
+-        ? {
+-            paddingBlockStart: computed.paddingBlockStart,
+-            paddingBlockEnd: computed.paddingBlockEnd,
+-            marginBlockStart: computed.marginBlockStart,
+-            marginBlockEnd: computed.marginBlockEnd,
+-          }
+-        : {
+-            paddingInlineStart: computed.paddingInlineStart,
+-            paddingInlineEnd: computed.paddingInlineEnd,
+-            marginInlineStart: computed.marginInlineStart,
+-            marginInlineEnd: computed.marginInlineEnd,
+-          };
+-      targets.push({ tab, start, targetSize, fullPadding });
+-    }
+-    const record = { items: [] };
+-    const animations = [];
+-    for (const { tab, start, targetSize, fullPadding } of targets) {
+-      const snapshot = this.#captureInlineStyle(tab);
+-      const style = tab.style;
+-      style.transition = "none";
+-      style.flex = "0 0 auto";
+-      if (start.vertical) {
+-        style.height = `${targetSize}px`;
+-        style.minHeight = `${targetSize}px`;
+-        style.maxHeight = `${targetSize}px`;
+-      } else {
+-        style.width = `${targetSize}px`;
+-        style.minWidth = `${targetSize}px`;
+-        style.maxWidth = `${targetSize}px`;
+-      }
+-      const from = Object.assign(
+-        start.vertical
+-          ? {
+-              height: `${start.size}px`,
+-              minHeight: `${start.size}px`,
+-              maxHeight: `${start.size}px`,
+-            }
+-          : {
+-              width: `${start.size}px`,
+-              minWidth: `${start.size}px`,
+-              maxWidth: `${start.size}px`,
+-            },
+-        start.padding,
+-        { opacity: String(start.opacity ?? 0) }
+-      );
+-      const to = Object.assign(
+-        start.vertical
+-          ? {
+-              height: `${targetSize}px`,
+-              minHeight: `${targetSize}px`,
+-              maxHeight: `${targetSize}px`,
+-            }
+-          : {
+-              width: `${targetSize}px`,
+-              minWidth: `${targetSize}px`,
+-              maxWidth: `${targetSize}px`,
+-            },
+-        fullPadding,
+-        { opacity: "1" }
+-      );
+-      let animation = null;
+-      try {
+-        animation = tab.animate([from, to], {
+-          duration,
+-          easing,
+-          fill: "both",
+-        });
+-      } catch (error) {
+-        animation = null;
+-      }
+-      if (!animation) {
+-        this.#restoreInlineStyle(tab, snapshot);
+-        continue;
+-      }
+-      record.items.push({ tab, snapshot, animation });
+-      animations.push(animation);
+-    }
+-    if (!record.items.length) {
+-      return;
+-    }
+-    this._tempExpandRecords.add(record);
+-    Promise.all(
+-      animations.map(animation => animation.finished.catch(() => null))
+-    ).then(() => {
+-      this.#finishTempExpandRecord(record);
+-    });
+-  }
+-
+   #attachFreezeScrollGuard() {
+     if (this._freezeScrollTarget) {
+       return;
+@@ -4459,102 +4254,132 @@ export class PersonalGroupsUI {
+     for (const item of animationsToStart) {
+       this.#startStackAnimation(item);
+     }
++    this.#maybeReleaseDeferredStackWidthFreeze();
+   }
+ 
+   endTabDragCollapse() {
+     this.#endTabDragCollapse();
+   }
+ 
+-  #buildStackDragLayout(press) {
+-    const group = press.group;
+-    const vertical = press.vertical;
+-    const getRect = element => {
++  getTabStripBlocks(group, { excludeTabs = null } = {}) {
++    const blocks = [];
++    if (!group?.isConnected) {
++      return blocks;
++    }
++    const excluded = excludeTabs || null;
++    const consumed = new Set();
++    const rectOf = element => {
+       if (!element?.isConnected) {
+         return null;
+       }
++      if (
++        element.hasAttribute?.(ATTR_STACK_HIDDEN) ||
++        element.hidden ||
++        element.closing
++      ) {
++        return null;
++      }
+       const rect = element.getBoundingClientRect();
+-      return rect.width > 0.5 && rect.height > 0.5
+-        ? {
+-            left: rect.left,
+-            top: rect.top,
+-            width: rect.width,
+-            height: rect.height,
+-            right: rect.right,
+-            bottom: rect.bottom,
+-          }
+-        : null;
++      if (rect.width <= 0.5 || rect.height <= 0.5) {
++        return null;
++      }
++      return {
++        left: rect.left,
++        top: rect.top,
++        right: rect.right,
++        bottom: rect.bottom,
++        width: rect.width,
++        height: rect.height,
++      };
+     };
+-    const blocks = [];
+-    let dragged = null;
+-    let fromIndex = 0;
+-    for (const node of [...group.children]) {
+-      if (node === press.header) {
+-        const rect = getRect(node);
+-        if (rect) {
+-          const style = getComputedStyle(node);
+-          const size = vertical ? rect.height : rect.width;
+-          const marginStart =
+-            parseFloat(
+-              vertical ? style.marginBlockStart : style.marginInlineStart
+-            ) || 0;
+-          const marginEnd =
+-            parseFloat(vertical ? style.marginBlockEnd : style.marginInlineEnd) ||
+-            0;
+-          dragged = {
+-            element: node,
+-            rect,
+-            size,
+-            outerSize: size + marginStart + marginEnd,
+-            start: vertical ? rect.top : rect.left,
+-          };
+-          fromIndex = blocks.length;
+-        }
+-        continue;
++    const union = (a, b) => {
++      if (!a) {
++        return b;
+       }
++      if (!b) {
++        return a;
++      }
++      const left = Math.min(a.left, b.left);
++      const top = Math.min(a.top, b.top);
++      const right = Math.max(a.right, b.right);
++      const bottom = Math.max(a.bottom, b.bottom);
++      return {
++        left,
++        top,
++        right,
++        bottom,
++        width: right - left,
++        height: bottom - top,
++      };
++    };
++    for (const node of [...group.children]) {
+       if (node.classList?.contains("personal-stack-header")) {
+         const stackId = node.dataset.stackId || "";
+         if (!stackId) {
+           continue;
+         }
+-        const rect = getRect(node);
+-        if (!rect) {
++        const allMembers = [...group.children].filter(
++          child =>
++            child.localName === "tab" &&
++            child.parentNode === group &&
++            getTabStackId(child) === stackId &&
++            !child.closing &&
++            !excluded?.has(child)
++        );
++        for (const member of allMembers) {
++          consumed.add(member);
++        }
++        const headerRect = rectOf(node);
++        if (!headerRect) {
+           continue;
+         }
+-        const members = [...group.tabs].filter(
+-          tab => tab.parentNode === group && getTabStackId(tab) === stackId
+-        );
+-        const lastNode = members.length
+-          ? members[members.length - 1]
+-          : node;
++        let rect = headerRect;
++        const elements = [node];
++        for (const member of allMembers) {
++          if (
++            member.pinned ||
++            member.hasAttribute("personal-pinned") ||
++            excluded?.has(member)
++          ) {
++            continue;
++          }
++          const memberRect = rectOf(member);
++          if (!memberRect) {
++            continue;
++          }
++          rect = union(rect, memberRect);
++          elements.push(member);
++        }
+         blocks.push({
+-          kind: "header",
+-          element: node,
++          kind: "stack",
+           stackId,
++          header: node,
++          elements,
+           firstNode: node,
+-          lastNode,
++          lastNode: allMembers.at(-1) || node,
+           rect,
+         });
+         continue;
+       }
+-      if (node.matches?.(".tabbrowser-tab")) {
++      if (node.localName === "tab") {
++        if (consumed.has(node) || excluded?.has(node)) {
++          continue;
++        }
+         if (
+           node.pinned ||
+           node.hasAttribute("personal-pinned") ||
+-          node.hasAttribute(ATTR_STACK_HIDDEN) ||
+-          node.closing
++          node.closing ||
++          getTabStackId(node)
+         ) {
+           continue;
+         }
+-        if (getTabStackId(node)) {
+-          continue;
+-        }
+-        const rect = getRect(node);
++        const rect = rectOf(node);
+         if (!rect) {
+           continue;
+         }
+         blocks.push({
+           kind: "tab",
+-          element: node,
++          elements: [node],
+           firstNode: node,
+           lastNode: node,
+           rect,
+@@ -4562,21 +4387,53 @@ export class PersonalGroupsUI {
+         continue;
+       }
+       if (node.localName === "tab-split-view-wrapper") {
+-        const rect = getRect(node);
+-        if (rect) {
+-          blocks.push({
+-            kind: "split",
+-            element: node,
+-            firstNode: node,
+-            lastNode: node,
+-            rect,
+-          });
++        if (node.closing) {
++          continue;
++        }
++        const rect = rectOf(node);
++        if (!rect) {
++          continue;
+         }
++        blocks.push({
++          kind: "split",
++          elements: [node],
++          firstNode: node,
++          lastNode: node,
++          rect,
++        });
+       }
+     }
+-    if (!dragged) {
++    return blocks;
++  }
++
++  #buildStackDragLayout(press) {
++    const group = press.group;
++    const vertical = press.vertical;
++    const blocks = this.getTabStripBlocks(group);
++    const fromIndex = blocks.findIndex(
++      block => block.kind === "stack" && block.header === press.header
++    );
++    if (fromIndex < 0) {
+       return null;
+     }
++    const dragBlock = blocks[fromIndex];
++    blocks.splice(fromIndex, 1);
++    const rect = dragBlock.rect;
++    const style = getComputedStyle(press.header);
++    const size = vertical ? rect.height : rect.width;
++    const marginStart =
++      parseFloat(
++        vertical ? style.marginBlockStart : style.marginInlineStart
++      ) || 0;
++    const marginEnd =
++      parseFloat(vertical ? style.marginBlockEnd : style.marginInlineEnd) || 0;
++    const dragged = {
++      element: press.header,
++      rect,
++      size,
++      outerSize: size + marginStart + marginEnd,
++      start: vertical ? rect.top : rect.left,
++    };
+     for (const block of blocks) {
+       block.start = vertical ? block.rect.top : block.rect.left;
+       block.size = vertical ? block.rect.height : block.rect.width;
+@@ -4695,16 +4552,79 @@ export class PersonalGroupsUI {
+       press.dragging = true;
+       this.#finishAllLayoutAnimations();
+       press.collapsedKeys = new Set();
+-      for (const stack of this.manager.getStacks?.(press.group) || []) {
+-        const key = `${press.group.id}:${stack.id}`;
+-        this._dragCollapsedStacks.add(key);
+-        press.collapsedKeys.add(key);
+-      }
++      const dragKey = `${press.group.id}:${press.stackId}`;
++      this._dragCollapsedStacks.add(dragKey);
++      press.collapsedKeys.add(dragKey);
+       press.group.removeAttribute("personal-stack-dragging");
+-      // Measure the final compact layout with member tabs removed from flow,
+-      // then restore them and collapse them smoothly in-flow.
++      const vertical = press.vertical;
++      // Freeze widths of all non-dragged top-level tabs so expanding other
++      // folders stays stable and each folder block shifts as one whole unit.
++      const frozenStyles = [];
++      for (const child of press.group.children) {
++        if (child.localName === "tab") {
++          if (
++            child.pinned ||
++            child.hasAttribute("personal-pinned") ||
++            child.hasAttribute(ATTR_STACK_HIDDEN) ||
++            child.hidden ||
++            child.closing ||
++            getTabStackId(child) === press.stackId
++          ) {
++            continue;
++          }
++        } else if (child.localName !== "tab-split-view-wrapper") {
++          continue;
++        }
++        const rect = child.getBoundingClientRect();
++        const size = vertical ? rect.height : rect.width;
++        if (size <= 0.5) {
++          continue;
++        }
++        const style = child.style;
++        frozenStyles.push({
++          element: child,
++          width: rect.width,
++          height: rect.height,
++          props: {
++            width: style.width,
++            minWidth: style.minWidth,
++            maxWidth: style.maxWidth,
++            height: style.height,
++            minHeight: style.minHeight,
++            maxHeight: style.maxHeight,
++            flex: style.flex,
++            flexGrow: style.flexGrow,
++            flexShrink: style.flexShrink,
++            flexBasis: style.flexBasis,
++          },
++        });
++      }
++      for (const item of frozenStyles) {
++        const style = item.element.style;
++        style.flex = "0 0 auto";
++        style.flexGrow = "0";
++        style.flexShrink = "0";
++        style.flexBasis = "auto";
++        if (vertical) {
++          style.height = `${item.height}px`;
++          style.minHeight = `${item.height}px`;
++          style.maxHeight = `${item.height}px`;
++        } else {
++          style.width = `${item.width}px`;
++          style.minWidth = `${item.width}px`;
++          style.maxWidth = `${item.width}px`;
++        }
++      }
++      press.frozenStyles = frozenStyles;
++      // Measure the final layout with only the dragged folder's members
++      // removed from flow, then restore them and collapse just that folder
++      // smoothly in-flow. Other folders stay expanded as whole blocks.
+       const memberTabs = [...press.group.children].filter(
+-        child => child.localName === "tab" && getTabStackId(child)
++        child =>
++          child.localName === "tab" &&
++          getTabStackId(child) === press.stackId &&
++          !child.hasAttribute(ATTR_STACK_HIDDEN) &&
++          !child.hidden
+       );
+       const savedDisplays = memberTabs.map(tab => [tab, tab.style.display]);
+       for (const tab of memberTabs) {
+@@ -4901,8 +4821,10 @@ export class PersonalGroupsUI {
+         delta = shift * visualSign;
+       }
+       const transform = delta ? `${translateAxis}(${delta}px)` : "";
+-      if (block.element.style.transform !== transform) {
+-        block.element.style.transform = transform;
++      for (const element of block.elements || [block.element]) {
++        if (element?.style.transform !== transform) {
++          element.style.transform = transform;
++        }
+       }
+     }
+   }
+@@ -5148,11 +5070,25 @@ export class PersonalGroupsUI {
+     press.group?.removeAttribute("personal-stack-dragging");
+     if (press.layout?.blocks) {
+       for (const block of press.layout.blocks) {
+-        if (block.element) {
+-          block.element.style.transform = "";
++        for (const element of block.elements || [block.element]) {
++          if (element) {
++            element.style.transform = "";
++          }
+         }
+       }
+     }
++    if (press.frozenStyles) {
++      for (const item of press.frozenStyles) {
++        const style = item.element?.style;
++        if (!style) {
++          continue;
++        }
++        for (const [property, value] of Object.entries(item.props)) {
++          style[property] = value;
++        }
++      }
++      press.frozenStyles = null;
++    }
+     if (this._stackDropIndicator) {
+       this._stackDropIndicator.hidden = true;
+     }
+@@ -5390,114 +5326,7 @@ export class PersonalGroupsUI {
+       group: sourceGroup,
+       stackId: sourceStackId,
+     };
+-    const groupsToCollapse = sourceGroup?.isConnected
+-      ? [sourceGroup]
+-      : [this.manager.activeGroup].filter(group => group?.isConnected);
+-    const collapsed = new Set();
+-    for (const group of groupsToCollapse) {
+-      for (const stack of this.manager.getStacks?.(group) || []) {
+-        if (group === sourceGroup && stack.id === sourceStackId) {
+-          continue;
+-        }
+-        collapsed.add(`${group.id}:${stack.id}`);
+-      }
+-    }
+-    const hasCollapse = collapsed.size > 0;
+-    if (!this._tabDragCollapsedStacks.size && !hasCollapse) {
+-      if (sourceStackId && sourceGroup?.isConnected) {
+-        this.#showMemberDragUnderline(sourceGroup, sourceStackId);
+-      }
+-      return;
+-    }
+-    let dragAnchor = null;
+-    if (!sourceStackId && sourceGroup?.isConnected) {
+-      const anchorRect = tab.getBoundingClientRect();
+-      if (anchorRect.width > 0.5 && anchorRect.height > 0.5) {
+-        const frozen = [];
+-        for (const child of sourceGroup.children) {
+-          if (
+-            !child.matches?.(".tabbrowser-tab") ||
+-            child.pinned ||
+-            child.hasAttribute("personal-pinned") ||
+-            child.hasAttribute(ATTR_STACK_HIDDEN) ||
+-            child.hidden ||
+-            child.closing
+-          ) {
+-            continue;
+-          }
+-          const childStackId = getTabStackId(child);
+-          if (
+-            childStackId &&
+-            collapsed.has(`${sourceGroup.id}:${childStackId}`)
+-          ) {
+-            continue;
+-          }
+-          const rect = child.getBoundingClientRect();
+-          if (rect.width <= 0.5) {
+-            continue;
+-          }
+-          const style = child.style;
+-          frozen.push({
+-            element: child,
+-            width: rect.width,
+-            height: rect.height,
+-            props: {
+-              width: style.width,
+-              minWidth: style.minWidth,
+-              maxWidth: style.maxWidth,
+-              height: style.height,
+-              minHeight: style.minHeight,
+-              maxHeight: style.maxHeight,
+-              flex: style.flex,
+-              flexGrow: style.flexGrow,
+-              flexShrink: style.flexShrink,
+-              flexBasis: style.flexBasis,
+-            },
+-          });
+-        }
+-        dragAnchor = {
+-          left: anchorRect.left,
+-          top: anchorRect.top,
+-          width: anchorRect.width,
+-          height: anchorRect.height,
+-          frozen,
+-          deltaX: 0,
+-          deltaY: 0,
+-        };
+-      }
+-    }
+-    this._tabDragCollapsedStacks = collapsed;
+-    this.#startTempStackCollapse(collapsed);
+-    this.#renderStackHeaders();
+-    if (dragAnchor) {
+-      const vertical = this.#isVerticalMode();
+-      for (const item of dragAnchor.frozen) {
+-        const element = item.element;
+-        if (
+-          !element?.isConnected ||
+-          element.hasAttribute(ATTR_STACK_HIDDEN) ||
+-          element.hidden
+-        ) {
+-          continue;
+-        }
+-        const style = element.style;
+-        style.flex = "0 0 auto";
+-        if (vertical) {
+-          style.height = `${item.height}px`;
+-          style.minHeight = `${item.height}px`;
+-          style.maxHeight = `${item.height}px`;
+-        } else {
+-          style.width = `${item.width}px`;
+-          style.minWidth = `${item.width}px`;
+-          style.maxWidth = `${item.width}px`;
+-        }
+-      }
+-      const currentRect = tab.getBoundingClientRect();
+-      dragAnchor.deltaX = dragAnchor.left - currentRect.left;
+-      dragAnchor.deltaY = dragAnchor.top - currentRect.top;
+-      tab._personalDragAnchor = dragAnchor;
+-    }
+-    this.scheduleUpdate();
++    this._tabDragCollapsedStacks.clear();
+     if (sourceStackId && sourceGroup?.isConnected) {
+       this.#showMemberDragUnderline(sourceGroup, sourceStackId);
+     }
+@@ -5533,21 +5362,9 @@ export class PersonalGroupsUI {
+     if (type === "dragend" || (!type && !this._memberDragUnderline?.settling)) {
+       this._tabDragSource = null;
+     }
+-    if (!this._tabDragCollapsedStacks?.size) {
+-      return;
+-    }
+-    const keys = new Set(this._tabDragCollapsedStacks);
+-    const starts = this.#captureTempExpandStarts(keys);
+-    for (const key of keys) {
+-      this.#finishTempStackCollapse(key, {
+-        applyHidden: false,
+-        restoreStyles: true,
+-      });
+-    }
++    // Tab drags never collapse folders; only the source folder keeps its
++    // static member underline during a member reorder.
+     this._tabDragCollapsedStacks.clear();
+-    this.#renderStackHeaders();
+-    this.#animateTempStackExpand(starts);
+-    this.scheduleUpdate();
+   }
+ 
+   #attachToolbarStackCreateItem() {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 842012cd6165..85bf9332efb6 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -2,6 +2,7 @@ import { PersonalGroupsUI } from "chrome://browser/content/personal/personal-gro
+ import { PersonalSync } from "chrome://browser/content/personal/personal-sync.mjs";
+ import { PersonalPrivateTabs } from "chrome://browser/content/personal/personal-private-tabs.mjs";
+ import {
++  ATTR_STACK_HIDDEN,
+   ATTR_STACK_ID,
+   STACK_COLORS,
+   STACK_SNAPSHOT_KEY,
+@@ -47,6 +48,9 @@ const { PersonalLocalExtensions } = ChromeUtils.importESModule(
+ const { SessionStore } = ChromeUtils.importESModule(
+   "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs"
+ );
++const { Tabbrowser } = ChromeUtils.importESModule(
++  "moz-src:///browser/components/tabbrowser/Tabbrowser.sys.mjs"
++);
+ const lazy = {};
+ ChromeUtils.defineESModuleGetters(lazy, {
+   TabStateFlusher:
+@@ -3533,6 +3537,499 @@ class PersonalTabGroupsManager {
+     queueMicrotask(run);
+   }
+ 
++  #getScopeTabsForContext(tab) {
++    const group = tab?.group;
++    if (!group?.isConnected || !tab?.isConnected || tab.closing) {
++      return [];
++    }
++    const stackId = getTabStackId(tab);
++    if (stackId) {
++      return [...group.tabs].filter(
++        item =>
++          item.parentNode === group &&
++          !item.closing &&
++          getTabStackId(item) === stackId
++      );
++    }
++    return [...group.tabs].filter(
++      item =>
++        item.parentNode === group &&
++        !item.closing &&
++        !item.pinned &&
++        !item.hasAttribute(PERSONAL_PINNED) &&
++        !getTabStackId(item) &&
++        !item.hasAttribute(ATTR_STACK_HIDDEN)
++    );
++  }
++
++  #getFolderMembersForTab(tab) {
++    const group = tab?.group;
++    const stackId = getTabStackId(tab);
++    if (!group?.isConnected || !stackId) {
++      return [];
++    }
++    return [...group.tabs].filter(
++      item =>
++        item.parentNode === group &&
++        !item.closing &&
++        !item.pinned &&
++        !item.hasAttribute(PERSONAL_PINNED) &&
++        getTabStackId(item) === stackId
++    );
++  }
++
++  #getContextMovingTabs(tab, group) {
++    const stackId = getTabStackId(tab);
++    const isPinned = Boolean(tab.pinned || tab.hasAttribute(PERSONAL_PINNED));
++    const pool = tab.multiselected ? [...gBrowser.selectedTabs] : [tab];
++    const filtered = pool.filter(item => {
++      if (
++        !item ||
++        item.group !== group ||
++        !item.isConnected ||
++        item.closing
++      ) {
++        return false;
++      }
++      if (stackId) {
++        return (
++          getTabStackId(item) === stackId &&
++          !item.pinned &&
++          !item.hasAttribute(PERSONAL_PINNED)
++        );
++      }
++      if (getTabStackId(item)) {
++        return false;
++      }
++      return (
++        Boolean(item.pinned || item.hasAttribute(PERSONAL_PINNED)) === isPinned
++      );
++    });
++    if (!filtered.includes(tab)) {
++      if (
++        stackId
++          ? getTabStackId(tab) === stackId &&
++            !tab.pinned &&
++            !tab.hasAttribute(PERSONAL_PINNED)
++          : !getTabStackId(tab) &&
++            Boolean(tab.pinned || tab.hasAttribute(PERSONAL_PINNED)) === isPinned
++      ) {
++        filtered.unshift(tab);
++      }
++    }
++    return filtered;
++  }
++
++  #getMoveBlocksForTab(group, tab) {
++    const isPinnedSection = Boolean(
++      tab.pinned || tab.hasAttribute(PERSONAL_PINNED)
++    );
++    const blocks = [];
++    const tabToBlock = new Map();
++    if (!group?.isConnected) {
++      return { blocks, tabToBlock };
++    }
++    for (const node of [...group.children]) {
++      if (node.classList?.contains("personal-stack-header")) {
++        if (isPinnedSection) {
++          continue;
++        }
++        const stackId = node.dataset.stackId || "";
++        if (!stackId) {
++          continue;
++        }
++        const members = [...group.children].filter(
++          child =>
++            child.localName === "tab" &&
++            child.parentNode === group &&
++            getTabStackId(child) === stackId &&
++            !child.closing
++        );
++        const block = {
++          kind: "stack",
++          stackId,
++          elements: [node],
++          firstNode: node,
++          lastNode: members.at(-1) || node,
++        };
++        blocks.push(block);
++        for (const member of members) {
++          tabToBlock.set(member, block);
++          block.elements.push(member);
++        }
++        continue;
++      }
++      if (node.localName === "tab") {
++        if (node.closing || getTabStackId(node)) {
++          continue;
++        }
++        const nodePinned = Boolean(
++          node.pinned || node.hasAttribute(PERSONAL_PINNED)
++        );
++        if (nodePinned !== isPinnedSection) {
++          continue;
++        }
++        const block = {
++          kind: "tab",
++          tab: node,
++          elements: [node],
++          firstNode: node,
++          lastNode: node,
++        };
++        blocks.push(block);
++        tabToBlock.set(node, block);
++        continue;
++      }
++      if (node.localName === "tab-split-view-wrapper") {
++        if (node.closing) {
++          continue;
++        }
++        const nodeTabs = [...(node.tabs || [])].filter(t => !t.closing);
++        if (!nodeTabs.length) {
++          continue;
++        }
++        const nodePinned = Boolean(
++          nodeTabs[0].pinned || nodeTabs[0].hasAttribute(PERSONAL_PINNED)
++        );
++        if (nodePinned !== isPinnedSection) {
++          continue;
++        }
++        const block = {
++          kind: "split",
++          element: node,
++          elements: [node],
++          firstNode: node,
++          lastNode: node,
++        };
++        blocks.push(block);
++        for (const nodeTab of nodeTabs) {
++          tabToBlock.set(nodeTab, block);
++        }
++      }
++    }
++    return { blocks, tabToBlock };
++  }
++
++  getContextCloseTabs(tab, direction) {
++    const group = tab?.group;
++    if (!group?.isConnected || !tab?.isConnected || tab.closing) {
++      return [];
++    }
++    const scopeSet = new Set(this.#getScopeTabsForContext(tab));
++    if (!scopeSet.size) {
++      return [];
++    }
++    const groupTabs = [...group.tabs];
++    const index = groupTabs.indexOf(tab);
++    const eligible = item =>
++      scopeSet.has(item) &&
++      item !== tab &&
++      !item.closing &&
++      !item.pinned &&
++      !item.hasAttribute(PERSONAL_PINNED) &&
++      !item.hasAttribute(ATTR_STACK_HIDDEN) &&
++      !item.hidden &&
++      !(tab.multiselected && item.multiselected);
++    if (direction === "start") {
++      return index < 0 ? [] : groupTabs.slice(0, index).filter(eligible);
++    }
++    if (direction === "end") {
++      return index < 0
++        ? groupTabs.filter(eligible)
++        : groupTabs.slice(index + 1).filter(eligible);
++    }
++    return groupTabs.filter(item => item !== tab && eligible(item));
++  }
++
++  closeContextTabs(tab, direction, options = {}) {
++    const tabs = this.getContextCloseTabs(tab, direction);
++    if (!tabs.length) {
++      return false;
++    }
++    const enumMap = {
++      start: Tabbrowser.closingTabsEnum.TO_START,
++      end: Tabbrowser.closingTabsEnum.TO_END,
++      other: Tabbrowser.closingTabsEnum.OTHER,
++    };
++    if (
++      !gBrowser.warnAboutClosingTabs(
++        tabs.length,
++        enumMap[direction] ?? Tabbrowser.closingTabsEnum.OTHER
++      )
++    ) {
++      return false;
++    }
++    gBrowser.removeTabs(tabs, options);
++    return true;
++  }
++
++  getContextMoveAvailability(tab) {
++    const group = tab?.group;
++    if (!group?.isConnected || !tab?.isConnected || tab.closing) {
++      return { canStart: false, canEnd: false };
++    }
++    const stackId = getTabStackId(tab);
++    const moving = this.#getContextMovingTabs(tab, group);
++    if (!moving.length) {
++      return { canStart: false, canEnd: false };
++    }
++    if (stackId) {
++      const members = this.#getFolderMembersForTab(tab);
++      if (!members.length) {
++        return { canStart: false, canEnd: false };
++      }
++      const movingSet = new Set(moving);
++      const count = members.filter(item => movingSet.has(item)).length;
++      if (!count) {
++        return { canStart: false, canEnd: false };
++      }
++      const startDisabled = members
++        .slice(0, count)
++        .every(item => movingSet.has(item));
++      const endDisabled = members
++        .slice(members.length - count)
++        .every(item => movingSet.has(item));
++      return {
++        canStart: !startDisabled,
++        canEnd: !endDisabled,
++      };
++    }
++    const { blocks, tabToBlock } = this.#getMoveBlocksForTab(group, tab);
++    if (!blocks.length) {
++      return { canStart: false, canEnd: false };
++    }
++    const blockIndices = new Set();
++    for (const item of moving) {
++      const block = tabToBlock.get(item);
++      if (block) {
++        blockIndices.add(blocks.indexOf(block));
++      }
++    }
++    if (!blockIndices.size) {
++      return { canStart: false, canEnd: false };
++    }
++    const indices = [...blockIndices].sort((a, b) => a - b);
++    const startDisabled = indices.every((value, index) => value === index);
++    const endDisabled = indices.every(
++      (value, index) =>
++        value === blocks.length - indices.length + index
++    );
++    return {
++      canStart: !startDisabled,
++      canEnd: !endDisabled,
++    };
++  }
++
++  getContextMenuState(tab, contextTabs = null) {
++    if (!tab?.isConnected || !tab.group?.isConnected) {
++      return null;
++    }
++    const move = this.getContextMoveAvailability(tab);
++    return {
++      inFolder: Boolean(getTabStackId(tab)),
++      canCloseStart: this.getContextCloseTabs(tab, "start").length > 0,
++      canCloseEnd: this.getContextCloseTabs(tab, "end").length > 0,
++      canCloseOther: this.getContextCloseTabs(tab, "other").length > 0,
++      canMoveStart: move.canStart,
++      canMoveEnd: move.canEnd,
++      contextTabs,
++    };
++  }
++
++  #moveTabsToFolderEdge(group, stackId, movingTabs, edge, options = {}) {
++    const folderMembers = [...group.tabs].filter(
++      item =>
++        item.parentNode === group &&
++        !item.closing &&
++        !item.pinned &&
++        !item.hasAttribute(PERSONAL_PINNED) &&
++        getTabStackId(item) === stackId
++    );
++    if (folderMembers.length < 2) {
++      return false;
++    }
++    const movingSet = new Set(
++      movingTabs.filter(item => folderMembers.includes(item))
++    );
++    if (!movingSet.size) {
++      return false;
++    }
++    const movingOrder = folderMembers.filter(item => movingSet.has(item));
++    const remaining = folderMembers.filter(item => !movingSet.has(item));
++    const desired =
++      edge === "start"
++        ? [...movingOrder, ...remaining]
++        : [...remaining, ...movingOrder];
++    if (desired.every((item, index) => item === folderMembers[index])) {
++      return false;
++    }
++    const anchorMember = folderMembers[folderMembers.length - 1];
++    const anchor =
++      anchorMember?.parentNode === group ? anchorMember.nextSibling : null;
++    let changed = false;
++    const first = movingOrder[0];
++    const firstElement = first.splitview || first;
++    gBrowser.handleTabMove(
++      firstElement,
++      () => {
++        for (const item of desired) {
++          const element = item.splitview || item;
++          if (anchor?.parentNode === group) {
++            group.insertBefore(element, anchor);
++          } else {
++            group.appendChild(element);
++          }
++        }
++        changed = true;
++      },
++      { metricsContext: options.metricsContext }
++    );
++    if (changed) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++      this.ui?.scheduleUpdate();
++    }
++    return changed;
++  }
++
++  #moveTabsToSectionEdge(group, movingTabs, edge, options = {}) {
++    const firstTab = movingTabs[0];
++    if (!firstTab) {
++      return false;
++    }
++    const { blocks, tabToBlock } = this.#getMoveBlocksForTab(group, firstTab);
++    if (!blocks.length) {
++      return false;
++    }
++    const movingBlockSet = new Set();
++    for (const item of movingTabs) {
++      const block = tabToBlock.get(item);
++      if (block) {
++        movingBlockSet.add(block);
++      }
++    }
++    if (!movingBlockSet.size || movingBlockSet.size === blocks.length) {
++      return false;
++    }
++    const movingBlocks = blocks.filter(block => movingBlockSet.has(block));
++    const remainingBlocks = blocks.filter(block => !movingBlockSet.has(block));
++    const indices = movingBlocks.map(block => blocks.indexOf(block));
++    const sorted = [...indices].sort((a, b) => a - b);
++    const alreadyAtStart = sorted.every((value, index) => value === index);
++    const alreadyAtEnd = sorted.every(
++      (value, index) =>
++        value === blocks.length - sorted.length + index
++    );
++    if ((edge === "start" && alreadyAtStart) || (edge === "end" && alreadyAtEnd)) {
++      return false;
++    }
++    const movingElements = new Set(
++      movingBlocks.map(block => block.elements[0]).filter(Boolean)
++    );
++    let reference = null;
++    if (edge === "start") {
++      reference = remainingBlocks[0].firstNode;
++    } else {
++      reference =
++        remainingBlocks[remainingBlocks.length - 1].lastNode?.nextSibling ??
++        null;
++      while (reference && movingElements.has(reference)) {
++        reference = reference.nextSibling;
++      }
++    }
++    let changed = false;
++    gBrowser.handleTabMove(
++      movingBlocks[0].elements[0],
++      () => {
++        for (const block of movingBlocks) {
++          const element = block.elements[0];
++          if (!element) {
++            continue;
++          }
++          if (reference?.parentNode === group) {
++            group.insertBefore(element, reference);
++          } else {
++            group.appendChild(element);
++          }
++        }
++        changed = true;
++      },
++      { metricsContext: options.metricsContext }
++    );
++    if (changed) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++      this.ui?.scheduleUpdate();
++    }
++    return changed;
++  }
++
++  moveContextTabs(tab, edge, options = {}) {
++    const group = tab?.group;
++    if (!group?.isConnected || !tab?.isConnected || tab.closing) {
++      return false;
++    }
++    const moving = this.#getContextMovingTabs(tab, group);
++    if (!moving.length) {
++      return false;
++    }
++    const stackId = getTabStackId(tab);
++    if (stackId) {
++      return this.#moveTabsToFolderEdge(
++        group,
++        stackId,
++        moving,
++        edge,
++        options
++      );
++    }
++    return this.#moveTabsToSectionEdge(group, moving, edge, options);
++  }
++
++  prepareContextWindowMove(tab) {
++    const group = tab?.group;
++    if (!group?.isConnected || !tab?.isConnected || tab.closing) {
++      return tab ? [tab] : [];
++    }
++    const stackId = getTabStackId(tab);
++    const isPinned = Boolean(tab.pinned || tab.hasAttribute(PERSONAL_PINNED));
++    const pool = tab.multiselected ? [...gBrowser.selectedTabs] : [tab];
++    const scope = pool.filter(item => {
++      if (!item || item.group !== group || !item.isConnected || item.closing) {
++        return false;
++      }
++      if (stackId) {
++        return getTabStackId(item) === stackId;
++      }
++      if (getTabStackId(item)) {
++        return false;
++      }
++      return (
++        Boolean(item.pinned || item.hasAttribute(PERSONAL_PINNED)) === isPinned
++      );
++    });
++    if (!scope.includes(tab)) {
++      scope.unshift(tab);
++    }
++    const scopeSet = new Set(scope);
++    if (tab.multiselected) {
++      for (const selected of [...gBrowser.selectedTabs]) {
++        if (!scopeSet.has(selected)) {
++          gBrowser.removeFromMultiSelectedTabs(selected);
++        }
++      }
++    }
++    let changed = false;
++    for (const item of scope) {
++      if (getTabStackId(item)) {
++        setTabStackId(item, "");
++        changed = true;
++      }
++    }
++    if (changed) {
++      this.#notifyStacksChanged(group);
++    }
++    return scope;
++  }
++
+   #installMoveTabOverrides() {
+     if (this._originalMoveTabToStart) {
+       return;
+@@ -3541,20 +4038,16 @@ class PersonalTabGroupsManager {
+     this._originalMoveTabToEnd = gBrowser.moveTabToEnd;
+     gBrowser.moveTabToStart = (aTab = gBrowser.selectedTab, options = {}) => {
+       const tab = aTab || gBrowser.selectedTab;
+-      if (
+-        this.#isGroupedTab(tab) &&
+-        this.#moveTabToGroupEdge(tab, "start", options)
+-      ) {
++      if (this.#isGroupedTab(tab)) {
++        this.moveContextTabs(tab, "start", options);
+         return;
+       }
+       this._originalMoveTabToStart.call(gBrowser, aTab, options);
+     };
+     gBrowser.moveTabToEnd = (aTab = gBrowser.selectedTab, options = {}) => {
+       const tab = aTab || gBrowser.selectedTab;
+-      if (
+-        this.#isGroupedTab(tab) &&
+-        this.#moveTabToGroupEdge(tab, "end", options)
+-      ) {
++      if (this.#isGroupedTab(tab)) {
++        this.moveContextTabs(tab, "end", options);
+         return;
+       }
+       this._originalMoveTabToEnd.call(gBrowser, aTab, options);
+@@ -3589,61 +4082,6 @@ class PersonalTabGroupsManager {
+     }
+   }
+ 
+-  #moveTabToGroupEdge(tab, edge, { metricsContext } = {}) {
+-    const group = tab?.group;
+-    if (!group?.isConnected) {
+-      return false;
+-    }
+-    const element = tab.splitview || tab;
+-    const tabs = group.tabs;
+-    const pinned = tab.hasAttribute(PERSONAL_PINNED);
+-    const section = tabs.filter(
+-      item => item.hasAttribute(PERSONAL_PINNED) === pinned
+-    );
+-    const elements = [];
+-    for (const item of section) {
+-      const itemElement = item.splitview || item;
+-      if (!elements.includes(itemElement)) {
+-        elements.push(itemElement);
+-      }
+-    }
+-    if (!elements.length) {
+-      return true;
+-    }
+-    const atEdge =
+-      edge === "start" ? elements[0] === element : elements.at(-1) === element;
+-    if (atEdge) {
+-      return true;
+-    }
+-    const remaining = elements.filter(item => item !== element);
+-    let reference = null;
+-    if (edge === "start" && remaining.length) {
+-      reference = remaining[0];
+-    } else if (pinned) {
+-      const firstUnpinned = tabs.find(
+-        item => !item.hasAttribute(PERSONAL_PINNED)
+-      );
+-      reference = firstUnpinned ? firstUnpinned.splitview || firstUnpinned : null;
+-    }
+-    gBrowser.handleTabMove(
+-      element,
+-      () => {
+-        if (
+-          reference?.isConnected &&
+-          reference.closest("tab-group") === group &&
+-          reference !== element
+-        ) {
+-          group.insertBefore(element, reference);
+-        } else {
+-          group.appendChild(element);
+-        }
+-      },
+-      { metricsContext }
+-    );
+-    this.ui?.scheduleUpdate();
+-    return true;
+-  }
+-
+   #sortPinnedTabs(group) {
+     if (!group?.isConnected) {
+       return;
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index dea53a5140e2..b35ffa818a11 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -424,7 +424,7 @@ export class TabDragAndDrop {
+         dropEffect != "copy"
+           ? this.#personalDragContext(draggedTab, movingTabs)
+           : null;
+-      if (personalCtx?.stackId) {
++      if (personalCtx) {
+         this.finishAnimateTabMove();
+         const changed = this.#performPersonalTabDrop(
+           event,
+@@ -1430,110 +1430,14 @@ export class TabDragAndDrop {
+   }
+ 
+   #personalGroupBlocks(ctx) {
+-    const movingSet = new Set(ctx.moving);
+-    const blocks = [];
+-    const seenStacks = new Set();
+-    const group = ctx.group;
+-    for (const node of [...group.children]) {
+-      if (node.classList?.contains("personal-stack-header")) {
+-        const stackId = node.dataset.stackId || "";
+-        if (!stackId || seenStacks.has(stackId)) {
+-          continue;
+-        }
+-        seenStacks.add(stackId);
+-        if (ctx.stackId && stackId === ctx.stackId) {
+-          continue;
+-        }
+-        const members = [...group.tabs].filter(
+-          tab =>
+-            !movingSet.has(tab) &&
+-            tab.parentNode === group &&
+-            (tab.getAttribute(PERSONAL_STACK_ID_ATTR) || "") === stackId
+-        );
+-        let rect = visibleRect(node);
+-        let lastNode = node;
+-        for (const member of members) {
+-          rect = unionRects(rect, visibleRect(member));
+-          lastNode = member;
+-        }
+-        if (!rect) {
+-          continue;
+-        }
+-        blocks.push({
+-          kind: "stack",
+-          firstNode: members[0] || node,
+-          lastNode,
+-          rect,
+-        });
+-        continue;
+-      }
+-      if (node.matches?.(".tabbrowser-tab")) {
+-        if (
+-          movingSet.has(node) ||
+-          node.pinned ||
+-          node.hasAttribute("personal-pinned") ||
+-          node.hasAttribute(PERSONAL_STACK_HIDDEN_ATTR)
+-        ) {
+-          continue;
+-        }
+-        const stackId = node.getAttribute(PERSONAL_STACK_ID_ATTR) || "";
+-        if (stackId) {
+-          if (seenStacks.has(stackId)) {
+-            continue;
+-          }
+-          seenStacks.add(stackId);
+-          if (ctx.stackId && stackId === ctx.stackId) {
+-            continue;
+-          }
+-          const members = [...group.tabs].filter(
+-            tab =>
+-              !movingSet.has(tab) &&
+-              tab.parentNode === group &&
+-              (tab.getAttribute(PERSONAL_STACK_ID_ATTR) || "") === stackId
+-          );
+-          let rect = null;
+-          let lastNode = node;
+-          for (const member of members) {
+-            rect = unionRects(rect, visibleRect(member));
+-            lastNode = member;
+-          }
+-          if (!rect) {
+-            continue;
+-          }
+-          blocks.push({
+-            kind: "stack",
+-            firstNode: members[0] || node,
+-            lastNode,
+-            rect,
+-          });
+-          continue;
+-        }
+-        const rect = visibleRect(node);
+-        if (!rect) {
+-          continue;
+-        }
+-        blocks.push({
+-          kind: "tab",
+-          firstNode: node,
+-          lastNode: node,
+-          rect,
+-        });
+-        continue;
+-      }
+-      if (node.localName === "tab-split-view-wrapper") {
+-        const rect = visibleRect(node);
+-        if (!rect) {
+-          continue;
+-        }
+-        blocks.push({
+-          kind: "split",
+-          firstNode: node,
+-          lastNode: node,
+-          rect,
+-        });
+-      }
++    const win = this._tabbrowserTabs.ownerDocument.defaultView;
++    const ui = win?.PersonalTabGroups?.ui;
++    if (ui?.getTabStripBlocks) {
++      return ui.getTabStripBlocks(ctx.group, {
++        excludeTabs: new Set(ctx.moving),
++      });
+     }
+-    return blocks;
++    return [];
+   }
+ 
+   #personalDropTarget(event, draggedTab, movingTabs = null) {
+@@ -1635,6 +1539,44 @@ export class TabDragAndDrop {
+       return changed;
+     }
+ 
++    if (!ctx.stackId) {
++      const layout = draggedTab._dragData?.personalGroupLayout;
++      const storedTarget = draggedTab._dragData?.personalGroupTarget;
++      if (layout?.blocks && Number.isFinite(storedTarget)) {
++        let storedReference = null;
++        if (storedTarget < layout.blocks.length) {
++          storedReference = layout.blocks[storedTarget].firstNode;
++        } else {
++          storedReference =
++            layout.blocks.at(-1)?.lastNode?.nextSibling ?? null;
++        }
++        while (storedReference && movingSet.has(storedReference)) {
++          storedReference = storedReference.nextSibling;
++        }
++        let changed = false;
++        gBrowser.handleTabMove(
++          draggedTab,
++          () => {
++            for (const tab of moving) {
++              if (
++                !tab?.isConnected ||
++                tab.group !== group ||
++                tab.parentNode !== group ||
++                tab === storedReference ||
++                (storedReference === null && tab.nextSibling === null) ||
++                (storedReference !== null && tab.nextSibling === storedReference)
++              ) {
++                continue;
++              }
++              group.insertBefore(tab, storedReference);
++              changed = true;
++            }
++          },
++          { metricsContext: dropMetricsContext }
++        );
++        return changed;
++      }
++    }
+     const target = this.#personalDropTarget(event, draggedTab, movingTabs);
+     if (!target) {
+       return false;
+@@ -1655,7 +1597,9 @@ export class TabDragAndDrop {
+             !tab?.isConnected ||
+             tab.group !== group ||
+             tab.parentNode !== group ||
+-            tab === referenceNode
++            tab === referenceNode ||
++            (referenceNode === null && tab.nextSibling === null) ||
++            (referenceNode !== null && tab.nextSibling === referenceNode)
+           ) {
+             continue;
+           }
+@@ -2746,6 +2690,199 @@ export class TabDragAndDrop {
+     }
+   }
+ 
++  #animatePersonalGroupTabMove(
++    event,
++    draggedTab,
++    dragData,
++    ctx,
++    { force = false, scrollDirection = 0 } = {}
++  ) {
++    const container = this._tabbrowserTabs;
++    const vertical = container.verticalMode;
++    const screenAxis = vertical ? "screenY" : "screenX";
++    const translateAxis = vertical ? "translateY" : "translateX";
++    const pointerScreen = event[screenAxis];
++    if (!Number.isFinite(pointerScreen)) {
++      return;
++    }
++    if (!dragData.personalGroupLayout) {
++      const blocks = this.#personalGroupBlocks(ctx);
++      const dragNode = elementToMove(draggedTab);
++      let fromIndex = blocks.length;
++      for (let index = 0; index < blocks.length; index++) {
++        const first = blocks[index].firstNode;
++        if (
++          first &&
++          dragNode.compareDocumentPosition(first) &
++            Node.DOCUMENT_POSITION_FOLLOWING
++        ) {
++          fromIndex = index;
++          break;
++        }
++      }
++      let movingLeft = Infinity;
++      let movingTop = Infinity;
++      let movingRight = -Infinity;
++      let movingBottom = -Infinity;
++      let movingSpan = 0;
++      for (const tab of ctx.moving) {
++        const rect = elementToMove(tab).getBoundingClientRect();
++        if (rect.width <= 0.5 && rect.height <= 0.5) {
++          continue;
++        }
++        movingLeft = Math.min(movingLeft, rect.left);
++        movingTop = Math.min(movingTop, rect.top);
++        movingRight = Math.max(movingRight, rect.right);
++        movingBottom = Math.max(movingBottom, rect.bottom);
++        movingSpan += vertical ? rect.height : rect.width;
++      }
++      if (!Number.isFinite(movingLeft)) {
++        return;
++      }
++      const scrollbox = container.arrowScrollbox?.scrollbox;
++      const strip =
++        container.arrowScrollbox?.scrollbox?.getBoundingClientRect?.() ||
++        container.arrowScrollbox?.getBoundingClientRect?.() ||
++        container.getBoundingClientRect();
++      dragData.personalGroupLayout = {
++        blocks,
++        fromIndex,
++        movingWidth: movingSpan,
++        movingStart: vertical ? movingTop : movingLeft,
++        movingEnd: vertical ? movingBottom : movingRight,
++        stripStart: vertical ? strip.top : strip.left,
++        stripEnd: vertical ? strip.bottom : strip.right,
++        scrollStart: vertical
++          ? scrollbox?.scrollTop ?? 0
++          : scrollbox?.scrollLeft ?? 0,
++        targetIndex: fromIndex,
++        lastSwitchContentPos: null,
++        rtl: !vertical && getComputedStyle(container).direction === "rtl",
++        initialized: false,
++      };
++    }
++    dragData.animLastScreenPos ??= dragData[screenAxis];
++    const pointerMoved = pointerScreen !== dragData.animLastScreenPos;
++    if (!pointerMoved && !force) {
++      return;
++    }
++    const layout = dragData.personalGroupLayout;
++    let pointer = vertical ? event.clientY : event.clientX;
++    if (!Number.isFinite(pointer)) {
++      const offset = vertical ? window.mozInnerScreenY : window.mozInnerScreenX;
++      pointer = pointerScreen - offset;
++    }
++    const logicalPointer = layout.rtl ? -pointer : pointer;
++    if (!Number.isFinite(logicalPointer)) {
++      return;
++    }
++    layout.initialized = true;
++    dragData.animLastScreenPos = pointerScreen;
++
++    let translate = pointerScreen - dragData[screenAxis];
++    const minTranslate = layout.stripStart - layout.movingStart;
++    const maxTranslate = layout.stripEnd - layout.movingEnd;
++    if (minTranslate <= maxTranslate) {
++      translate = Math.min(Math.max(translate, minTranslate), maxTranslate);
++    }
++
++    for (const tab of ctx.moving) {
++      const element = elementToMove(tab);
++      if (element) {
++        element.style.transform = `${translateAxis}(${translate}px)`;
++      }
++    }
++
++    const scrollbox = container.arrowScrollbox?.scrollbox;
++    const scrollPos = vertical
++      ? scrollbox?.scrollTop ?? 0
++      : scrollbox?.scrollLeft ?? 0;
++    const scrollDelta = scrollPos - layout.scrollStart;
++    const contentPointer = layout.rtl
++      ? logicalPointer - scrollPos
++      : logicalPointer + scrollPos;
++
++    let rawTarget = layout.blocks.length;
++    for (let index = 0; index < layout.blocks.length; index++) {
++      const rect = layout.blocks[index].rect;
++      const baseCenter = vertical
++        ? rect.top + rect.height / 2 - scrollDelta
++        : rect.left + rect.width / 2 - scrollDelta;
++      const logicalCenter = layout.rtl ? -baseCenter : baseCenter;
++      if (logicalPointer < logicalCenter) {
++        rawTarget = index;
++        break;
++      }
++    }
++    let target = layout.targetIndex;
++    if (rawTarget !== target) {
++      const hysteresis = Math.min(
++        DROP_TARGET_HYSTERESIS_MAX_PX,
++        Math.max(
++          DROP_TARGET_HYSTERESIS_MIN_PX,
++          layout.movingWidth * DROP_TARGET_HYSTERESIS_RATIO
++        )
++      );
++      if (
++        layout.lastSwitchContentPos == null ||
++        Math.abs(contentPointer - layout.lastSwitchContentPos) >= hysteresis ||
++        scrollDirection !== 0
++      ) {
++        target = rawTarget;
++        layout.lastSwitchContentPos = contentPointer;
++      }
++    } else {
++      layout.lastSwitchContentPos = contentPointer;
++    }
++    layout.targetIndex = target;
++    dragData.personalGroupTarget = target;
++    let nativeDropIndex;
++    if (target < layout.blocks.length) {
++      const first = layout.blocks[target].firstNode;
++      nativeDropIndex = Number.isFinite(first?.elementIndex)
++        ? first.elementIndex
++        : target;
++    } else {
++      nativeDropIndex = this._tabbrowserTabs.dragAndDropElements.length;
++    }
++    dragData.animDropElementIndex = nativeDropIndex;
++    if (target < layout.blocks.length) {
++      dragData.dropElement = layout.blocks[target].firstNode;
++      dragData.dropBefore = true;
++    } else {
++      const lastBlock = layout.blocks.at(-1);
++      dragData.dropElement =
++        lastBlock?.lastNode || lastBlock?.firstNode || draggedTab;
++      dragData.dropBefore = false;
++    }
++
++    const shift = layout.movingWidth;
++    const sign = layout.rtl ? -1 : 1;
++    for (let index = 0; index < layout.blocks.length; index++) {
++      const block = layout.blocks[index];
++      let delta = 0;
++      if (
++        target > layout.fromIndex &&
++        index >= layout.fromIndex &&
++        index < target
++      ) {
++        delta = -shift * sign;
++      } else if (
++        target < layout.fromIndex &&
++        index >= target &&
++        index < layout.fromIndex
++      ) {
++        delta = shift * sign;
++      }
++      const transform = delta ? `${translateAxis}(${delta}px)` : "";
++      for (const element of block.elements || []) {
++        if (element?.style.transform !== transform) {
++          element.style.transform = transform;
++        }
++      }
++    }
++  }
++
+   #animatePersonalStackTabMove(event, draggedTab, dragData, ctx) {
+     const container = this._tabbrowserTabs;
+     const vertical = container.verticalMode;
+@@ -2889,13 +3026,23 @@ export class TabDragAndDrop {
+     let movingTabsSet = dragData.movingTabsSet;
+ 
+     const personalStackCtx = this.#personalDragContext(draggedTab, movingTabs);
+-    if (personalStackCtx?.stackId) {
+-      this.#animatePersonalStackTabMove(
+-        event,
+-        draggedTab,
+-        dragData,
+-        personalStackCtx
+-      );
++    if (personalStackCtx) {
++      if (personalStackCtx.stackId) {
++        this.#animatePersonalStackTabMove(
++          event,
++          draggedTab,
++          dragData,
++          personalStackCtx
++        );
++      } else {
++        this.#animatePersonalGroupTabMove(
++          event,
++          draggedTab,
++          dragData,
++          personalStackCtx,
++          { force, scrollDirection }
++        );
++      }
+       return;
+     }
+ 
+@@ -3781,6 +3928,7 @@ export class TabDragAndDrop {
+       header.style.top = "";
+       header.style.pointerEvents = "";
+       header.style.transition = "";
++      header.style.transform = "";
+       header.removeAttribute("dragtarget");
+       delete header.currentIndex;
+     }
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index b45f5d5d45d5..7b3df7310071 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -1048,6 +1048,22 @@ var TabContextMenu = {
+     contextMoveTabToStart.disabled =
+       (isFirstTab || splitAtStart) && allSelectedTabsAdjacent;
+ 
++    // In personal groups `tab.group` always exists (even with no folders), so
++    // native checks above never disable edge moves. Use folder/scope-aware
++    // availability instead.
++    let personalContextState = null;
++    const personalGroups = window.PersonalTabGroups;
++    if (personalGroups?.getContextMenuState) {
++      personalContextState = personalGroups.getContextMenuState(
++        this.contextTab,
++        this.contextTabs
++      );
++      if (personalContextState) {
++        contextMoveTabToStart.disabled = !personalContextState.canMoveStart;
++        contextMoveTabToEnd.disabled = !personalContextState.canMoveEnd;
++      }
++    }
++
+     document.getElementById("context_openTabInWindow").disabled =
+       this.contextTab.hasAttribute("customizemode") ||
+       gBrowser.visibleTabs.length == 1;
+@@ -1114,6 +1130,11 @@ var TabContextMenu = {
+       this._altTabContextMenu ? "close-other-tabs-alt" : "close-other-tabs"
+     );
+     closeOtherTabsItem.disabled = unpinnedTabsToClose < 1;
++    if (personalContextState) {
++      closeTabsToTheStartItem.disabled = !personalContextState.canCloseStart;
++      closeTabsToTheEndItem.disabled = !personalContextState.canCloseEnd;
++      closeOtherTabsItem.disabled = !personalContextState.canCloseOther;
++    }
+ 
+     // Show separator before "Close Other Tabs" in alt layout only
+     document.getElementById("context_closeOtherTabsSeparator").hidden =

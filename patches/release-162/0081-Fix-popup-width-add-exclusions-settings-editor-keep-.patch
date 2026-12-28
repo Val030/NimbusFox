@@ -1,0 +1,633 @@
+From 797dc166633edf7006d6faf487e17697efd13c8c Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 22 Dec 2026 19:10:58 +0300
+Subject: [PATCH 081/158] Fix popup width, add exclusions settings editor, keep
+ main group first
+
+---
+ .../personal/content/personal-groups-ui.mjs   |  18 +-
+ .../personal/content/personal-tab-groups.mjs  |  47 ++++-
+ .../personal/content/personal-tabs.css        |   6 +-
+ .../preferences/config/nimbus-fox.mjs         |  21 +++
+ browser/components/preferences/jar.mn         |   2 +
+ .../nimbus-fox-suspend-exclusions.css         | 164 +++++++++++++++++
+ .../nimbus-fox-suspend-exclusions.mjs         | 172 ++++++++++++++++++
+ browser/locales/en-US/browser/personal.ftl    |   3 +
+ 8 files changed, 425 insertions(+), 8 deletions(-)
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 21e2060b6919..674a273710cc 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -1557,7 +1557,11 @@ export class PersonalGroupsUI {
+   }
+ 
+   #onChipPointerDown(event, chip, group) {
+-    if (event.button !== 0 || !group?.isConnected) {
++    if (
++      event.button !== 0 ||
++      !group?.isConnected ||
++      this.manager.isDefaultGroup?.(group)
++    ) {
+       return;
+     }
+     if (this._chipPress) {
+@@ -1643,6 +1647,9 @@ export class PersonalGroupsUI {
+       [...this.manager.groups].find(
+         group => group.id === targetChip?.dataset.groupId
+       ) || null;
++    if (targetGroup && this.manager.isDefaultGroup?.(targetGroup)) {
++      before = false;
++    }
+     if (
+       targetGroup === press.targetGroup &&
+       targetChip === press.targetChip &&
+@@ -2260,7 +2267,12 @@ export class PersonalGroupsUI {
+     {
+       const orderedGroups = [...this.manager.groups];
+       const index = orderedGroups.indexOf(group);
+-      if (index > 0) {
++      const isMain = this.manager.isDefaultGroup?.(group) || false;
++      if (
++        !isMain &&
++        index > 0 &&
++        !this.manager.isDefaultGroup?.(orderedGroups[index - 1])
++      ) {
+         popup.append(
+           this.#createMenuItem(
+             "personal-groups-menu-move-left",
+@@ -2272,7 +2284,7 @@ export class PersonalGroupsUI {
+           )
+         );
+       }
+-      if (index !== -1 && index < orderedGroups.length - 1) {
++      if (!isMain && index !== -1 && index < orderedGroups.length - 1) {
+         popup.append(
+           this.#createMenuItem(
+             "personal-groups-menu-move-right",
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 50cf205ba554..3a9db8b28810 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -574,14 +574,42 @@ class PersonalTabGroupsManager {
+     }
+   }
+ 
++  #moveMainGroupToFront() {
++    const groups = [...gBrowser.tabGroups];
++    if (groups.length < 2) {
++      return false;
++    }
++    const main = groups.find(group => this.isDefaultGroup(group));
++    if (!main || groups[0] === main) {
++      return false;
++    }
++    this.suppressEvents++;
++    try {
++      this.#moveGroupElement(main, groups[0], true);
++      return true;
++    } catch (error) {
++      console.error(
++        "PersonalTabGroups: cannot move main group first",
++        error
++      );
++      return false;
++    } finally {
++      this.suppressEvents--;
++    }
++  }
++
+   reorderGroup(group, targetGroup, { before = true, notify = true } = {}) {
+     if (
+       !group?.isConnected ||
+       !targetGroup?.isConnected ||
+-      group === targetGroup
++      group === targetGroup ||
++      this.isDefaultGroup(group)
+     ) {
+       return false;
+     }
++    if (before && this.isDefaultGroup(targetGroup)) {
++      before = false;
++    }
+     const groups = [...gBrowser.tabGroups];
+     const fromIndex = groups.indexOf(group);
+     const targetIndex = groups.indexOf(targetGroup);
+@@ -645,7 +673,7 @@ class PersonalTabGroupsManager {
+   }
+ 
+   moveGroupByDirection(group, direction) {
+-    if (!group?.isConnected) {
++    if (!group?.isConnected || this.isDefaultGroup(group)) {
+       return false;
+     }
+     const groups = [...gBrowser.tabGroups];
+@@ -658,19 +686,26 @@ class PersonalTabGroupsManager {
+     if (!target) {
+       return false;
+     }
++    if (delta < 0 && this.isDefaultGroup(target)) {
++      return false;
++    }
+     return this.reorderGroup(group, target, {
+       before: delta < 0,
+     });
+   }
+ 
+   applyGroupOrder(orderedGroups, { notify = false } = {}) {
+-    const desired = [...new Set(orderedGroups || [])].filter(
++    let desired = [...new Set(orderedGroups || [])].filter(
+       group => group?.isConnected && group.parentElement
+     );
+     if (desired.length < 2) {
+       return false;
+     }
+     const allGroups = [...gBrowser.tabGroups];
++    const main = allGroups.find(group => this.isDefaultGroup(group));
++    if (main && desired.includes(main)) {
++      desired = [main, ...desired.filter(group => group !== main)];
++    }
+     const desiredSet = new Set(desired);
+     let cursor = 0;
+     const sequence = allGroups.map(group =>
+@@ -699,6 +734,9 @@ class PersonalTabGroupsManager {
+     } finally {
+       this.suppressEvents--;
+     }
++    if (this.#moveMainGroupToFront()) {
++      changed = true;
++    }
+     if (changed && notify) {
+       this.sync?.notifyLocalChange();
+       this.ui?.scheduleUpdate();
+@@ -1258,6 +1296,9 @@ class PersonalTabGroupsManager {
+ 
+     const mainKeep = this.#dedupeMainGroups();
+     groups = [...gBrowser.tabGroups];
++    if (this.#moveMainGroupToFront()) {
++      groups = [...gBrowser.tabGroups];
++    }
+     if (!active?.isConnected) {
+       active =
+         mainKeep?.isConnected
+diff --git a/browser/components/personal/content/personal-tabs.css b/browser/components/personal/content/personal-tabs.css
+index 577f20b8301c..b210bf345bfe 100644
+--- a/browser/components/personal/content/personal-tabs.css
++++ b/browser/components/personal/content/personal-tabs.css
+@@ -253,8 +253,10 @@
+   display: flex;
+   flex-direction: column;
+   gap: 8px;
+-  min-width: 300px;
+-  max-width: min(360px, calc(100vw - 12px));
++  width: min(300px, calc(100vw - 12px));
++  min-width: 0;
++  max-width: none;
++  box-sizing: border-box;
+ }
+ 
+ .personal-suspend-exclusions-add {
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index ea12a8363bde..e9f8e6e5cddd 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -31,6 +31,7 @@ import {
+   PREF_TAB_SUSPEND_ALLOW_AUDIO,
+   PREF_TAB_SUSPEND_ALLOW_PINNED,
+   PREF_TAB_SUSPEND_ENABLED,
++  PREF_TAB_SUSPEND_EXCLUDED_DOMAINS,
+   PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
+   PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
+   PREF_TAB_SUSPEND_PROTECT_DOWNLOADS,
+@@ -39,6 +40,7 @@ import {
+   PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
+   TAB_SUSPEND_TIMEOUTS_SECONDS,
+ } from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
++import { normalizeExcludedDomains } from "chrome://browser/content/personal/personal-tab-suspension-rules.mjs";
+ 
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-width-slider.mjs";
+@@ -48,6 +50,8 @@ import "chrome://browser/content/preferences/widgets/nimbus-fox-gesture-editor.m
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-thickness-slider.mjs";
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-color-picker.mjs";
++// eslint-disable-next-line import-x/no-unassigned-import
++import "chrome://browser/content/preferences/widgets/nimbus-fox-suspend-exclusions.mjs";
+ 
+ const TAB_SUSPEND_TIMEOUT_L10N_IDS = new Map([
+   [15, "personal-tab-suspend-timeout-15s"],
+@@ -87,6 +91,7 @@ Preferences.addAll([
+   { id: PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME, type: "bool" },
+   { id: PREF_TAB_SUSPEND_PROTECT_FORMS, type: "bool" },
+   { id: PREF_TAB_SUSPEND_PROTECT_DOWNLOADS, type: "bool" },
++  { id: PREF_TAB_SUSPEND_EXCLUDED_DOMAINS, type: "string" },
+   { id: TAB_MIN_WIDTH_PREF, type: "int" },
+   { id: "browser.tabs.insertAfterCurrent", type: "bool" },
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+@@ -202,6 +207,17 @@ Preferences.addSetting({
+   pref: PREF_TAB_SUSPEND_PROTECT_DOWNLOADS,
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendExcludedDomains",
++  pref: PREF_TAB_SUSPEND_EXCLUDED_DOMAINS,
++  get(value) {
++    return JSON.stringify(normalizeExcludedDomains(value ?? ""));
++  },
++  set(value) {
++    return JSON.stringify(normalizeExcludedDomains(value ?? ""));
++  },
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabSuspendCommonHeading",
+ });
+@@ -557,6 +573,11 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-tab-suspend-protect-downloads",
+         control: "moz-checkbox",
+       },
++      {
++        id: "nimbusFoxTabSuspendExcludedDomains",
++        l10nId: "personal-nimbusfox-tab-suspend-excluded-domains",
++        control: "nimbus-fox-suspend-exclusions",
++      },
+     ],
+   },
+   nimbusFoxTopBar: {
+diff --git a/browser/components/preferences/jar.mn b/browser/components/preferences/jar.mn
+index 849670988229..7c551474bc9e 100644
+--- a/browser/components/preferences/jar.mn
++++ b/browser/components/preferences/jar.mn
+@@ -64,6 +64,8 @@ browser.jar:
+    content/browser/preferences/widgets/nimbus-fox-thickness-slider.mjs  (widgets/nimbus-fox-thickness-slider/nimbus-fox-thickness-slider.mjs)
+    content/browser/preferences/widgets/nimbus-fox-color-picker.mjs      (widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs)
+    content/browser/preferences/widgets/nimbus-fox-color-picker.css      (widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css)
++   content/browser/preferences/widgets/nimbus-fox-suspend-exclusions.mjs (widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs)
++   content/browser/preferences/widgets/nimbus-fox-suspend-exclusions.css (widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css)
+    content/browser/preferences/widgets/setting-control.css              (widgets/setting-control/setting-control.css)
+    content/browser/preferences/widgets/setting-control.mjs              (widgets/setting-control/setting-control.mjs)
+    content/browser/preferences/widgets/setting-group.mjs                (widgets/setting-group/setting-group.mjs)
+diff --git a/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css b/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css
+new file mode 100644
+index 000000000000..ce9ca107508d
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css
+@@ -0,0 +1,164 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++:host {
++  color: inherit;
++}
++
++.exclusions-editor {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-small, 8px);
++  margin-block-start: var(--space-small, 4px);
++}
++
++.exclusions-add-row {
++  display: flex;
++  align-items: center;
++  gap: var(--space-small, 8px);
++}
++
++.exclusions-input {
++  flex: 1 1 auto;
++  min-inline-size: 0;
++  block-size: var(--input-height, 32px);
++  padding: 0 var(--space-small, 8px);
++  border: 1px solid
++    var(--input-border-color, color-mix(in srgb, currentColor 30%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background-color: var(--input-background-color, transparent);
++  color: inherit;
++  font: inherit;
++}
++
++.exclusions-input::placeholder {
++  color: var(--text-color-deemphasized, inherit);
++  opacity: 0.8;
++}
++
++.exclusions-input:hover {
++  border-color: var(
++    --input-border-color-hover,
++    color-mix(in srgb, currentColor 45%, transparent)
++  );
++}
++
++.exclusions-input:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: var(--focus-outline-offset, 2px);
++}
++
++.exclusions-add {
++  flex: 0 0 auto;
++  min-block-size: var(--input-height, 32px);
++  padding: 0 var(--space-medium, 12px);
++  border: 1px solid
++    var(--button-border-color, color-mix(in srgb, currentColor 22%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background-color: var(
++    --button-background-color,
++    color-mix(in srgb, currentColor 10%, transparent)
++  );
++  color: var(--button-text-color, inherit);
++  font: inherit;
++  cursor: pointer;
++}
++
++.exclusions-add:hover:not(:disabled) {
++  background-color: color-mix(in srgb, currentColor 16%, transparent);
++}
++
++.exclusions-add:focus-visible,
++.exclusions-remove:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: var(--focus-outline-offset, 2px);
++}
++
++.exclusions-add:disabled,
++.exclusions-remove:disabled,
++.exclusions-input:disabled {
++  cursor: default;
++  opacity: var(--button-opacity-disabled, 0.5);
++}
++
++.exclusions-error {
++  min-block-size: 1.3em;
++  color: var(--color-warning-text, #ffb86b);
++  font-size: 0.92em;
++  line-height: 1.3;
++}
++
++.exclusions-error span {
++  display: none;
++}
++
++.exclusions-error span.is-visible {
++  display: block;
++}
++
++.exclusions-list {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  max-block-size: 220px;
++  overflow-y: auto;
++  scrollbar-width: thin;
++}
++
++.exclusions-row {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: var(--space-small, 8px);
++  min-block-size: 30px;
++  padding: 2px 4px 2px 8px;
++  border: 1px solid
++    var(--border-color-deemphasized, color-mix(in srgb, currentColor 14%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++}
++
++.exclusions-row:hover {
++  background-color: color-mix(in srgb, currentColor 6%, transparent);
++}
++
++.exclusions-domain {
++  flex: 1 1 auto;
++  min-inline-size: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.exclusions-remove {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  flex: 0 0 auto;
++  inline-size: 24px;
++  block-size: 24px;
++  padding: 0;
++  border: 0;
++  border-radius: var(--border-radius-small, 4px);
++  background: transparent;
++  color: inherit;
++  font: inherit;
++  font-size: 16px;
++  line-height: 1;
++  cursor: pointer;
++}
++
++.exclusions-remove:hover:not(:disabled) {
++  background-color: color-mix(in srgb, currentColor 13%, transparent);
++}
++
++.exclusions-empty {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.92em;
++  line-height: 1.35;
++}
++
++:host(:state(disabled)) .exclusions-editor {
++  opacity: var(--button-opacity-disabled, 0.5);
++  pointer-events: none;
++}
+diff --git a/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs b/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs
+new file mode 100644
+index 000000000000..28506d4772a3
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs
+@@ -0,0 +1,172 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { html } from "chrome://global/content/vendor/lit.all.mjs";
++import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
++import {
++  normalizeDomainInput,
++  normalizeExcludedDomains,
++} from "chrome://browser/content/personal/personal-tab-suspension-rules.mjs";
++
++/**
++ * Editor for the list of sites excluded from automatic tab suspension.
++ * The value is stored as a JSON string in the excludedDomains pref.
++ *
++ * @tagname nimbus-fox-suspend-exclusions
++ */
++export class NimbusFoxSuspendExclusions extends MozBaseInputElement {
++  static inputLayout = "block";
++
++  static properties = {
++    _input: { state: true },
++    _error: { state: true },
++  };
++
++  constructor() {
++    super();
++    this.value = "";
++    this._input = "";
++    this._error = "";
++  }
++
++  inputStylesTemplate() {
++    return html`<link
++      rel="stylesheet"
++      href="chrome://browser/content/preferences/widgets/nimbus-fox-suspend-exclusions.css"
++    />`;
++  }
++
++  willUpdate(changedProperties) {
++    super.willUpdate(changedProperties);
++    if (changedProperties.has("value") && this._error) {
++      this._error = "";
++    }
++  }
++
++  get domains() {
++    return normalizeExcludedDomains(this.value || "");
++  }
++
++  #commit(domains) {
++    const normalized = normalizeExcludedDomains(domains);
++    this.value = JSON.stringify(normalized);
++    this.redispatchEvent(
++      new Event("change", { bubbles: true, composed: true })
++    );
++    this.requestUpdate();
++  }
++
++  #addDomain() {
++    const domain = normalizeDomainInput(this._input);
++    if (!domain) {
++      this._error = "invalid";
++      return;
++    }
++    const domains = this.domains;
++    if (domains.includes(domain)) {
++      this._error = "duplicate";
++      return;
++    }
++    this._error = "";
++    this._input = "";
++    this.#commit([...domains, domain]);
++  }
++
++  #removeDomain(domain) {
++    this._error = "";
++    this.#commit(this.domains.filter(item => item !== domain));
++  }
++
++  handleInput(event) {
++    this._input = event.target.value;
++    if (this._error) {
++      this._error = "";
++    }
++  }
++
++  handleKeydown(event) {
++    if (event.key === "Enter") {
++      event.preventDefault();
++      this.#addDomain();
++    }
++  }
++
++  inputTemplate() {
++    const domains = this.domains;
++    const disabled = this.disabled || this.parentDisabled;
++    return html`
++      <div class="exclusions-editor">
++        <div class="exclusions-add-row">
++          <input
++            id="input"
++            class="exclusions-input"
++            type="text"
++            .value=${this._input}
++            placeholder="example.com"
++            autocomplete="off"
++            spellcheck="false"
++            data-l10n-id="personal-suspend-exclusions-input"
++            aria-describedby="description"
++            ?disabled=${disabled}
++            @input=${event => this.handleInput(event)}
++            @keydown=${event => this.handleKeydown(event)}
++          />
++          <button
++            type="button"
++            class="exclusions-add"
++            data-l10n-id="personal-suspend-exclusions-add"
++            ?disabled=${disabled}
++            @click=${() => this.#addDomain()}
++          >
++            Add
++          </button>
++        </div>
++        <div class="exclusions-error" role="status" aria-live="polite">
++          <span
++            class=${this._error === "invalid" ? "is-visible" : ""}
++            data-l10n-id="personal-suspend-exclusions-invalid"
++          ></span>
++          <span
++            class=${this._error === "duplicate" ? "is-visible" : ""}
++            data-l10n-id="personal-suspend-exclusions-duplicate"
++          ></span>
++        </div>
++        ${domains.length
++          ? html`<div class="exclusions-list" role="list">
++              ${domains.map(
++                domain => html`
++                  <div class="exclusions-row" role="listitem">
++                    <span class="exclusions-domain" title=${domain}
++                      >${domain}</span
++                    >
++                    <button
++                      type="button"
++                      class="exclusions-remove"
++                      data-l10n-id="personal-suspend-exclusions-remove"
++                      data-l10n-args=${JSON.stringify({ domain })}
++                      ?disabled=${disabled}
++                      @click=${() => this.#removeDomain(domain)}
++                    >
++                      ×
++                    </button>
++                  </div>
++                `
++              )}
++            </div>`
++          : html`<div
++              class="exclusions-empty"
++              data-l10n-id="personal-suspend-exclusions-empty"
++            >
++              No excluded sites yet. Tabs on these sites are not suspended
++              automatically.
++            </div>`}
++      </div>
++    `;
++  }
++}
++
++customElements.define(
++  "nimbus-fox-suspend-exclusions",
++  NimbusFoxSuspendExclusions
++);
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 2b8fee5a2459..7ea1eccb0580 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -205,6 +205,9 @@ personal-nimbusfox-tab-suspend-protect-forms =
+ personal-nimbusfox-tab-suspend-protect-downloads =
+     .label = Do not suspend tabs with unfinished downloads
+     .description = Skip tabs that started a download that is still in progress or paused, including memory-pressure unloading.
++personal-nimbusfox-tab-suspend-excluded-domains =
++    .label = Excluded sites
++    .description = Tabs on these sites are not suspended automatically by the timer or memory-pressure unloading. Manual suspension still works.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips, and address bar display.

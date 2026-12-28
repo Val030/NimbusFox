@@ -1,0 +1,377 @@
+From 1840eef5d5692de6d296ea5c9a470188503a8c8d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 21 Dec 2026 22:16:15 +0300
+Subject: [PATCH 076/158] Persist suspended tab state across session restore
+ and undo close
+
+---
+ .../content/personal-tab-suspension.mjs       | 148 +++++++++++++++++-
+ .../sessionstore/SessionStore.sys.mjs         |  18 ++-
+ .../sessionstore/TabAttributes.sys.mjs        |   3 +
+ 3 files changed, 163 insertions(+), 6 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index ccb48ef677f0..bdd09e7549d3 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -60,6 +60,8 @@ const PLACEHOLDER_ID = "personal-tab-suspend-placeholder";
+ const PLACEHOLDER_TITLE_ID = "personal-suspend-placeholder-tab-title";
+ const PLACEHOLDER_URL_ID = "personal-suspend-placeholder-url";
+ const PANE_PLACEHOLDER_CLASS = "personal-tab-suspend-pane-placeholder";
++const SUSPENDED_SCROLL_KEY = "personal-suspended-scroll-y";
++const SUSPENDED_VIDEO_TIME_KEY = "personal-suspended-video-time";
+ const ACTOR_NAME = "PersonalTabSuspension";
+ const STATE_TIMEOUT_MS = 20_000;
+ const STATE_POLL_MS = 300;
+@@ -82,6 +84,7 @@ export class PersonalTabSuspensionManager {
+     this._onTabAttrModified = null;
+     this._onTabClose = null;
+     this._onSSTabRestored = null;
++    this._onSuspendedTabRestored = null;
+     this._onTabBrowserDiscarded = null;
+     this._onPopupShowing = null;
+     this._onMenuCommand = null;
+@@ -273,6 +276,8 @@ export class PersonalTabSuspensionManager {
+       this.#updatePlaceholder();
+     };
+     this._onSSTabRestored = event => this.#handleSSTabRestored(event.target);
++    this._onSuspendedTabRestored = event =>
++      this.#handleSuspendedTabRestored(event.target);
+     this._onTabBrowserDiscarded = event =>
+       this.#handleTabBrowserDiscarded(event.target);
+     this._onSplitViewChanged = () => this.#updatePlaceholder();
+@@ -280,6 +285,10 @@ export class PersonalTabSuspensionManager {
+     tabContainer.addEventListener("TabAttrModified", this._onTabAttrModified);
+     tabContainer.addEventListener("TabClose", this._onTabClose);
+     tabContainer.addEventListener("SSTabRestored", this._onSSTabRestored);
++    tabContainer.addEventListener(
++      "PersonalTabSuspendedRestored",
++      this._onSuspendedTabRestored
++    );
+     tabContainer.addEventListener(
+       "TabBrowserDiscarded",
+       this._onTabBrowserDiscarded
+@@ -348,6 +357,8 @@ export class PersonalTabSuspensionManager {
+               if (splitTab.hasAttribute("pending")) {
+                 this.restoreTab(splitTab);
+               } else {
++                this.#ensureSuspendedState(splitTab);
++                this.#clearPersistedSuspendedState(splitTab);
+                 clearSuspendedTabData(splitTab);
+                 this.#scheduleRestoreState(splitTab);
+               }
+@@ -484,6 +495,10 @@ export class PersonalTabSuspensionManager {
+         this._onTabBrowserDiscarded
+       );
+       tabContainer.removeEventListener("SSTabRestored", this._onSSTabRestored);
++      tabContainer.removeEventListener(
++        "PersonalTabSuspendedRestored",
++        this._onSuspendedTabRestored
++      );
+     }
+     if (this._tabsProgressListener && this.gBrowser) {
+       try {
+@@ -537,6 +552,7 @@ export class PersonalTabSuspensionManager {
+     this._tabState.clear();
+     this._dirtyFormTabs.clear();
+     this._nativePreparedState.clear();
++    this._onSuspendedTabRestored = null;
+   }
+ 
+   #setupPlaceholder() {
+@@ -553,6 +569,77 @@ export class PersonalTabSuspensionManager {
+     this._placeholder.hidden = true;
+   }
+ 
++  #getPersistedSuspendedValue(tab, key) {
++    try {
++      return lazy.SessionStore.getCustomTabValue?.(tab, key) || "";
++    } catch (error) {
++      return "";
++    }
++  }
++
++  #ensureSuspendedState(tab) {
++    let state = this._tabState.get(tab);
++    if (state) {
++      return state;
++    }
++    const url =
++      tab.getAttribute(ATTR_TAB_SUSPENDED_URL) ||
++      getSuspendedTabURL(tab) ||
++      this.#getTabURL(tab) ||
++      "";
++    const title =
++      tab.getAttribute(ATTR_TAB_SUSPENDED_TITLE) ||
++      getSuspendedTabTitle(tab) ||
++      tab.label ||
++      url;
++    const scrollY = Number.parseFloat(
++      this.#getPersistedSuspendedValue(tab, SUSPENDED_SCROLL_KEY)
++    );
++    const videoTime = Number.parseFloat(
++      this.#getPersistedSuspendedValue(tab, SUSPENDED_VIDEO_TIME_KEY)
++    );
++    state = {
++      url,
++      title,
++      scrollY: Number.isFinite(scrollY) && scrollY > 0 ? scrollY : 0,
++      videoTime:
++        Number.isFinite(videoTime) && videoTime > 0 ? videoTime : null,
++      restoreScheduled: false,
++    };
++    this._tabState.set(tab, state);
++    return state;
++  }
++
++  #persistSuspendedState(tab, state) {
++    try {
++      const scrollY = Math.max(0, Math.round(Number(state?.scrollY) || 0));
++      lazy.SessionStore.setCustomTabValue?.(
++        tab,
++        SUSPENDED_SCROLL_KEY,
++        String(scrollY)
++      );
++      const videoTime = Number(state?.videoTime);
++      lazy.SessionStore.setCustomTabValue?.(
++        tab,
++        SUSPENDED_VIDEO_TIME_KEY,
++        Number.isFinite(videoTime) && videoTime > 0
++          ? String(videoTime)
++          : ""
++      );
++    } catch (error) {
++      // Persisting restoration state is best-effort.
++    }
++  }
++
++  #clearPersistedSuspendedState(tab) {
++    try {
++      lazy.SessionStore.deleteCustomTabValue?.(tab, SUSPENDED_SCROLL_KEY);
++      lazy.SessionStore.deleteCustomTabValue?.(tab, SUSPENDED_VIDEO_TIME_KEY);
++    } catch (error) {
++      // Best-effort cleanup.
++    }
++  }
++
+   #cleanupStaleMarkers() {
+     for (const tab of this.gBrowser.tabs) {
+       const hasData =
+@@ -565,10 +652,19 @@ export class PersonalTabSuspensionManager {
+             setSuspendedTabData(tab, url, tab.label || url);
+           }
+         }
++        this.#ensureSuspendedState(tab);
+         continue;
+       }
+       if (tab.hasAttribute(ATTR_TAB_SUSPENDED) || hasData) {
++        const wasSuspended = tab.hasAttribute(ATTR_TAB_SUSPENDED);
++        if (wasSuspended) {
++          this.#ensureSuspendedState(tab);
++        }
++        this.#clearPersistedSuspendedState(tab);
+         clearSuspendedTabData(tab);
++        if (wasSuspended && !tab.hasAttribute("pending")) {
++          this.#scheduleRestoreState(tab);
++        }
+       }
+     }
+   }
+@@ -602,6 +698,7 @@ export class PersonalTabSuspensionManager {
+     if (!tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
+       return false;
+     }
++    this.#ensureSuspendedState(tab);
+     let restored = false;
+     try {
+       restored = lazy.SessionStore.restoreSuspendedTab(tab);
+@@ -612,6 +709,7 @@ export class PersonalTabSuspensionManager {
+       this.#hidePlaceholder();
+       this._dirtyFormTabs.delete(tab);
+       if (!tab.hasAttribute("pending") && tab.hasAttribute(ATTR_TAB_SUSPENDED)) {
++        this.#clearPersistedSuspendedState(tab);
+         clearSuspendedTabData(tab);
+         this.#scheduleRestoreState(tab);
+       }
+@@ -640,6 +738,7 @@ export class PersonalTabSuspensionManager {
+     this._tabState.delete(tab);
+     this._dirtyFormTabs.delete(tab);
+     this._nativePreparedState.delete(tab);
++    this.#clearPersistedSuspendedState(tab);
+     clearSuspendedTabData(tab);
+     try {
+       lazy.SessionStore.discardPendingTabRestore?.(tab);
+@@ -656,10 +755,15 @@ export class PersonalTabSuspensionManager {
+ 
+   #handleTabSelected() {
+     const tab = this.gBrowser.selectedTab;
++    if (tab?.hasAttribute(ATTR_TAB_SUSPENDED)) {
++      this.#ensureSuspendedState(tab);
++    }
+     if (tab?.splitview) {
+       if (!this.keepSuspendedOnSelect) {
+         for (const splitTab of tab.splitview.tabs) {
+           if (splitTab.hasAttribute(ATTR_TAB_SUSPENDED)) {
++            this.#ensureSuspendedState(splitTab);
++            this.#clearPersistedSuspendedState(splitTab);
+             clearSuspendedTabData(splitTab);
+             this.#scheduleRestoreState(splitTab);
+           }
+@@ -669,6 +773,8 @@ export class PersonalTabSuspensionManager {
+       tab?.hasAttribute(ATTR_TAB_SUSPENDED) &&
+       (!this.keepSuspendedOnSelect || !tab.hasAttribute("pending"))
+     ) {
++      this.#ensureSuspendedState(tab);
++      this.#clearPersistedSuspendedState(tab);
+       clearSuspendedTabData(tab);
+       this.#scheduleRestoreState(tab);
+     }
+@@ -713,6 +819,8 @@ export class PersonalTabSuspensionManager {
+       tab?.hasAttribute(ATTR_TAB_SUSPENDED) &&
+       !tab.hasAttribute("pending")
+     ) {
++      this.#ensureSuspendedState(tab);
++      this.#clearPersistedSuspendedState(tab);
+       clearSuspendedTabData(tab);
+       this.#scheduleRestoreState(tab);
+     }
+@@ -723,17 +831,43 @@ export class PersonalTabSuspensionManager {
+     if (!tab) {
+       return;
+     }
++    if (
++      tab.hasAttribute(ATTR_TAB_SUSPENDED) &&
++      tab.hasAttribute("pending")
++    ) {
++      this.#ensureSuspendedState(tab);
++      this.#updatePlaceholder();
++      return;
++    }
+     if (
+       tab.hasAttribute(ATTR_TAB_SUSPENDED) ||
+       tab.hasAttribute(ATTR_TAB_SUSPENDED_URL) ||
+       tab.hasAttribute(ATTR_TAB_SUSPENDED_TITLE)
+     ) {
++      this.#ensureSuspendedState(tab);
++      this.#clearPersistedSuspendedState(tab);
+       clearSuspendedTabData(tab);
+     }
+     this.#scheduleRestoreState(tab);
+     this.#updatePlaceholder();
+   }
+ 
++  #handleSuspendedTabRestored(tab) {
++    if (!tab) {
++      return;
++    }
++    this.#ensureSuspendedState(tab);
++    this.#updatePlaceholder();
++    if (this.gBrowser.selectedTab === tab) {
++      this.#syncPlaceholderUrlBar(tab);
++      try {
++        this.win.BookmarkingUI?.updateStarState?.();
++      } catch (error) {
++        // Star state is best-effort.
++      }
++    }
++  }
++
+   #handleTabBrowserDiscarded(tab) {
+     const prepared = this._nativePreparedState.get(tab) || null;
+     this._nativePreparedState.delete(tab);
+@@ -752,13 +886,17 @@ export class PersonalTabSuspensionManager {
+     setSuspendedTabData(tab, url, title);
+     tab.toggleAttribute("discarded", true);
+     if (!this._tabState.has(tab)) {
+-      this._tabState.set(tab, {
++      const state = {
+         url,
+         title,
+         scrollY: this.restoreScroll ? prepared?.scrollY || 0 : 0,
+         videoTime: this.keepYouTubeTime ? prepared?.videoTime ?? null : null,
+         restoreScheduled: false,
+-      });
++      };
++      this._tabState.set(tab, state);
++      this.#persistSuspendedState(tab, state);
++    } else {
++      this.#persistSuspendedState(tab, this._tabState.get(tab));
+     }
+     this.#updatePlaceholder();
+   }
+@@ -1248,13 +1386,15 @@ export class PersonalTabSuspensionManager {
+       return false;
+     }
+     setSuspendedTabData(tab, url, title);
+-    this._tabState.set(tab, {
++    const state = {
+       url,
+       title,
+       scrollY: contentState?.scrollY || 0,
+       videoTime: contentState?.youtubeTime ?? null,
+       restoreScheduled: false,
+-    });
++    };
++    this._tabState.set(tab, state);
++    this.#persistSuspendedState(tab, state);
+ 
+     if (wasSelected && this.keepSuspendedOnSelect) {
+       this.gBrowser.selectedTab = tab;
+diff --git a/browser/components/sessionstore/SessionStore.sys.mjs b/browser/components/sessionstore/SessionStore.sys.mjs
+index f1ac48238afe..72bb849d1345 100644
+--- a/browser/components/sessionstore/SessionStore.sys.mjs
++++ b/browser/components/sessionstore/SessionStore.sys.mjs
+@@ -7004,6 +7004,8 @@ class _SessionStore {
+       lazy.TabAttributes.set(tab, tabData.attributes);
+     }
+ 
++    let keepSuspended = this.#shouldKeepSuspendedTab(tab);
++
+     if (isBrowserInserted) {
+       // Start a new epoch to discard all tab state updates relating to a
+       // previous epoch. All async messages that are still on their way to chrome
+@@ -7023,9 +7025,9 @@ class _SessionStore {
+ 
+       // This could cause us to ignore MAX_CONCURRENT_TAB_RESTORES a bit, but
+       // it ensures each window will have its selected tab loaded.
+-      if (willRestoreImmediately) {
++      if (willRestoreImmediately && !keepSuspended) {
+         this.#restoreTabContent(tab, options);
+-      } else if (!forceOnDemand) {
++      } else if (!keepSuspended && !forceOnDemand) {
+         TabRestoreQueue.add(tab);
+         // Check if a tab is in queue and will be restored
+         // after the currently loading tabs. If so, prepare
+@@ -7097,6 +7099,18 @@ class _SessionStore {
+     // while we wait for the messages to be processed.
+     this.#updateTabLabelAndIcon(tab, tabData);
+ 
++    if (keepSuspended) {
++      try {
++        tab.dispatchEvent(
++          new window.CustomEvent("PersonalTabSuspendedRestored", {
++            bubbles: true,
++          })
++        );
++      } catch (error) {
++        // Best-effort notification for the personal suspension manager.
++      }
++    }
++
+     // Decrease the busy state counter after we're done.
+     this.#setWindowStateReady(window);
+   }
+diff --git a/browser/components/sessionstore/TabAttributes.sys.mjs b/browser/components/sessionstore/TabAttributes.sys.mjs
+index ab28f8dd4def..19afb3eeff5e 100644
+--- a/browser/components/sessionstore/TabAttributes.sys.mjs
++++ b/browser/components/sessionstore/TabAttributes.sys.mjs
+@@ -7,6 +7,9 @@ const PERSISTED_ATTRIBUTES = [
+   "customizemode",
+   "personal-pinned",
+   "personal-sync-id",
++  "personal-suspended",
++  "personal-suspended-url",
++  "personal-suspended-title",
+ ];
+ 
+ // A set of tab attributes to persist. We will read a given list of tab

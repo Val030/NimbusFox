@@ -1,0 +1,618 @@
+From 7091d75b7f4833c59ba20acff147ad058723f6fe Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 20:10:12 +0300
+Subject: [PATCH 063/158] Refine gesture editor: cache-reset labels, stable
+ modal, square canvas, 7-gesture preset, HEX color
+
+---
+ browser/app/profile/firefox.js                |   4 +-
+ .../content/personal-gestures-data.mjs        |  77 ++--------
+ .../content/personal-mouse-gestures.mjs       |  12 --
+ .../nimbus-fox-color-picker.css               |  33 ++++-
+ .../nimbus-fox-color-picker.mjs               | 140 +++++++++++++++---
+ .../nimbus-fox-gesture-editor.css             |  19 ++-
+ .../nimbus-fox-gesture-editor.mjs             |  32 ++--
+ browser/locales/en-US/browser/personal.ftl    |  31 ++--
+ 8 files changed, 218 insertions(+), 130 deletions(-)
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index bf6fd028e25c..15c3e0aff766 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1233,12 +1233,12 @@ pref("browser.personal.gestures.showTrail", true);
+ pref("browser.personal.gestures.showHint", false);
+ pref("browser.personal.gestures.showCancelZone", true);
+ pref("browser.personal.gestures.trailThickness", 4);
+-pref("browser.personal.gestures.trailColor", "#0a84ff");
++pref("browser.personal.gestures.trailColor", "#47add1");
+ pref("browser.personal.gestures.sensitivity", 24);
+ pref("browser.personal.gestures.blacklist", "");
+ pref(
+   "browser.personal.gestures.map",
+-  '[{"gesture":"L","action":"back"},{"gesture":"R","action":"forward"},{"gesture":"U","action":"scrollTop"},{"gesture":"D","action":"scrollBottom"},{"gesture":"DU","action":"reload"},{"gesture":"DL","action":"closeTab","closeTarget":"left"},{"gesture":"DR","action":"closeTab","closeTarget":"right"},{"gesture":"UR","action":"newTab"},{"gesture":"UD","action":"reopenClosedTab"},{"gesture":"LR","action":"nextTab"},{"gesture":"RL","action":"prevTab"}]'
++  '[{"gesture":"L","action":"back"},{"gesture":"R","action":"forward"},{"gesture":"D","action":"scrollPageDown"},{"gesture":"U","action":"scrollPageUp"},{"gesture":"LR","action":"reload","bypassCache":true},{"gesture":"DL","action":"closeTab","closeTarget":"left"},{"gesture":"DR","action":"closeTab","closeTarget":"right"}]'
+ );
+ 
+ // Personal browser: smooth scrolling (MSD physics) enabled by default when
+diff --git a/browser/components/personal/content/personal-gestures-data.mjs b/browser/components/personal/content/personal-gestures-data.mjs
+index 2364e12c9b32..05df966eebbf 100644
+--- a/browser/components/personal/content/personal-gestures-data.mjs
++++ b/browser/components/personal/content/personal-gestures-data.mjs
+@@ -26,7 +26,7 @@ export const MAX_GESTURE_DIRECTIONS = 8;
+ export const DEFAULT_TRAIL_THICKNESS = 4;
+ export const MIN_TRAIL_THICKNESS = 1;
+ export const MAX_TRAIL_THICKNESS = 10;
+-export const DEFAULT_TRAIL_COLOR = "#0a84ff";
++export const DEFAULT_TRAIL_COLOR = "#47add1";
+ 
+ export const DIRECTION_ARROWS = {
+   L: "←",
+@@ -100,15 +100,11 @@ export const CLOSE_TARGET_HINT_L10N_IDS = {
+ export const DEFAULT_GESTURES = [
+   { gesture: "L", action: "back" },
+   { gesture: "R", action: "forward" },
+-  { gesture: "U", action: "scrollTop" },
+-  { gesture: "D", action: "scrollBottom" },
+-  { gesture: "DU", action: "reload" },
++  { gesture: "D", action: "scrollPageDown" },
++  { gesture: "U", action: "scrollPageUp" },
++  { gesture: "LR", action: "reload", bypassCache: true },
+   { gesture: "DL", action: "closeTab", closeTarget: "left" },
+   { gesture: "DR", action: "closeTab", closeTarget: "right" },
+-  { gesture: "UR", action: "newTab" },
+-  { gesture: "UD", action: "reopenClosedTab" },
+-  { gesture: "LR", action: "nextTab" },
+-  { gesture: "RL", action: "prevTab" },
+ ];
+ 
+ export function cloneDefaultGestures() {
+@@ -137,38 +133,6 @@ export function getActionHintL10nId(entry) {
+   return ACTION_BY_ID.get(entry.action)?.l10nId || "";
+ }
+ 
+-function isLegacyV1DefaultMap(raw) {
+-  if (!Array.isArray(raw) || raw.length !== 11) {
+-    return false;
+-  }
+-  const expected = new Map([
+-    ["L", "back"],
+-    ["R", "forward"],
+-    ["U", "scrollTop"],
+-    ["D", "scrollBottom"],
+-    ["DU", "reload"],
+-    ["UD", "reloadBypassCache"],
+-    ["DR", "closeTab"],
+-    ["UR", "newTab"],
+-    ["LR", "nextTab"],
+-    ["RL", "prevTab"],
+-    ["DL", "reopenClosedTab"],
+-  ]);
+-  const seen = new Set();
+-  for (const item of raw) {
+-    if (!item || typeof item !== "object") {
+-      return false;
+-    }
+-    const gesture = String(item.gesture || "").toUpperCase();
+-    const action = String(item.action || "");
+-    if (expected.get(gesture) !== action || seen.has(gesture)) {
+-      return false;
+-    }
+-    seen.add(gesture);
+-  }
+-  return seen.size === expected.size;
+-}
+-
+ export function normalizeGestureMap(value) {
+   let raw = value;
+   if (typeof raw === "string") {
+@@ -184,9 +148,6 @@ export function normalizeGestureMap(value) {
+   if (!Array.isArray(raw)) {
+     return cloneDefaultGestures();
+   }
+-  if (isLegacyV1DefaultMap(raw)) {
+-    return cloneDefaultGestures();
+-  }
+   const result = [];
+   const seen = new Set();
+   for (const item of raw) {
+@@ -194,26 +155,7 @@ export function normalizeGestureMap(value) {
+       continue;
+     }
+     const gesture = String(item.gesture || "").toUpperCase();
+-    let action = String(item.action || "");
+-    let bypassCache = item.bypassCache === true;
+-    let closeTarget = "";
+-    if (action === "reloadBypassCache") {
+-      action = "reload";
+-      bypassCache = true;
+-    } else if (action === "closeTabLeft") {
+-      action = "closeTab";
+-      closeTarget = "left";
+-    } else if (action === "closeTabRight") {
+-      action = "closeTab";
+-      closeTarget = "right";
+-    } else if (action === "closeTabLastActive") {
+-      action = "closeTab";
+-      closeTarget = "lastActive";
+-    } else if (action === "closeTab") {
+-      if (["left", "right", "lastActive"].includes(item.closeTarget)) {
+-        closeTarget = item.closeTarget;
+-      }
+-    }
++    const action = String(item.action || "");
+     if (
+       !/^[LRUD]{1,8}$/.test(gesture) ||
+       !ACTION_BY_ID.has(action) ||
+@@ -223,11 +165,14 @@ export function normalizeGestureMap(value) {
+     }
+     seen.add(gesture);
+     const entry = { gesture, action };
+-    if (action === "reload" && bypassCache) {
++    if (action === "reload" && item.bypassCache === true) {
+       entry.bypassCache = true;
+     }
+-    if (action === "closeTab" && closeTarget) {
+-      entry.closeTarget = closeTarget;
++    if (
++      action === "closeTab" &&
++      ["left", "right", "lastActive"].includes(item.closeTarget)
++    ) {
++      entry.closeTarget = item.closeTarget;
+     }
+     result.push(entry);
+   }
+diff --git a/browser/components/personal/content/personal-mouse-gestures.mjs b/browser/components/personal/content/personal-mouse-gestures.mjs
+index 5692d6f312b8..ad43251c2b15 100644
+--- a/browser/components/personal/content/personal-mouse-gestures.mjs
++++ b/browser/components/personal/content/personal-mouse-gestures.mjs
+@@ -533,9 +533,6 @@ export class PersonalMouseGesturesManager {
+             gBrowser.reload();
+           }
+           break;
+-        case "reloadBypassCache":
+-          this.executeAction("reload", { linkUrl, bypassCache: true });
+-          break;
+         case "scrollTop":
+           this._scrollContent("top");
+           break;
+@@ -551,15 +548,6 @@ export class PersonalMouseGesturesManager {
+         case "closeTab":
+           this._closeTab(tab, closeTarget);
+           break;
+-        case "closeTabLeft":
+-          this._closeTab(tab, "left");
+-          break;
+-        case "closeTabRight":
+-          this._closeTab(tab, "right");
+-          break;
+-        case "closeTabLastActive":
+-          this._closeTab(tab, "lastActive");
+-          break;
+         case "newTab": {
+           const newTab = gBrowser.addTrustedTab("about:newtab", {
+             triggeringPrincipal:
+diff --git a/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css
+index 410186fb57da..ea98b8fdc35b 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css
++++ b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css
+@@ -25,7 +25,38 @@
+   opacity: var(--button-opacity-disabled, 0.5);
+ }
+ 
+-.color-value {
++.color-code {
++  inline-size: 10ch;
++  min-inline-size: 10ch;
++  block-size: var(--input-height, 32px);
++  padding: 0 var(--space-small, 8px);
++  border: 1px solid var(--input-border-color, color-mix(in srgb, currentColor 30%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background-color: var(--input-background-color, transparent);
++  color: inherit;
++  font: inherit;
+   font-variant-numeric: tabular-nums;
++}
++
++.color-code::placeholder {
+   color: var(--text-color-deemphasized, inherit);
++  opacity: 0.8;
++}
++
++.color-code:hover {
++  border-color: var(--input-border-color-hover, color-mix(in srgb, currentColor 45%, transparent));
++}
++
++.color-code:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: var(--focus-outline-offset, 2px);
++}
++
++.color-code[aria-invalid="true"] {
++  border-color: var(--border-color-error, #ff6b6b);
++}
++
++.color-code:disabled {
++  cursor: default;
++  opacity: var(--button-opacity-disabled, 0.5);
+ }
+diff --git a/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs
+index bdb0320dd13e..6ce38711030c 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs
+@@ -5,11 +5,26 @@
+ import { html } from "chrome://global/content/vendor/lit.all.mjs";
+ import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
+ 
+-const DEFAULT_COLOR = "#0a84ff";
+-const COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
++const DEFAULT_COLOR = "#47add1";
++const FULL_COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
++
++function parseHexColor(value, { allowShort = true } = {}) {
++  const raw = String(value ?? "")
++    .trim()
++    .replace(/^#/, "");
++  if (/^[0-9a-f]{6}$/i.test(raw)) {
++    return `#${raw.toLowerCase()}`;
++  }
++  if (allowShort && /^[0-9a-f]{3}$/i.test(raw)) {
++    return `#${[...raw.toLowerCase()].map(ch => ch + ch).join("")}`;
++  }
++  return null;
++}
+ 
+ /**
+- * Color picker used by the NimbusFox gesture trail color setting.
++ * Color picker used by the NimbusFox gesture trail color setting. Offers a
++ * native color swatch and an editable HEX code field that accepts #rgb and
++ * #rrggbb with or without a leading '#'.
+  *
+  * @tagname nimbus-fox-color-picker
+  * @property {string} value - Hex color in #rrggbb form.
+@@ -17,45 +32,132 @@ const COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
+ export class NimbusFoxColorPicker extends MozBaseInputElement {
+   static inputLayout = "block";
+ 
++  static properties = {
++    _text: { state: true },
++    _invalid: { state: true },
++  };
++
+   constructor() {
+     super();
+     this.value = DEFAULT_COLOR;
+-  }
+-
+-  inputStylesTemplate() {
+-    return html`<link
+-      rel="stylesheet"
+-      href="chrome://browser/content/preferences/widgets/nimbus-fox-color-picker.css"
+-    />`;
++    this._text = DEFAULT_COLOR;
++    this._invalid = false;
+   }
+ 
+   get displayColor() {
+-    return COLOR_PATTERN.test(this.value || "")
++    return FULL_COLOR_PATTERN.test(this.value || "")
+       ? this.value.toLowerCase()
+       : DEFAULT_COLOR;
+   }
+ 
+-  handleInput(event) {
+-    this.value = event.target.value;
+-    this.redispatchEvent(
+-      new Event("change", { bubbles: true, composed: true })
+-    );
++  willUpdate(changedProperties) {
++    super.willUpdate(changedProperties);
++    if (changedProperties.has("value")) {
++      const color = this.displayColor;
++      if (this._text !== color) {
++        this._text = color;
++      }
++      if (FULL_COLOR_PATTERN.test(this.value || "")) {
++        this._invalid = false;
++      }
++    }
++  }
++
++  #commitColor(color) {
++    const normalized = parseHexColor(color);
++    if (!normalized) {
++      return false;
++    }
++    this._invalid = false;
++    if (this.value !== normalized) {
++      this.value = normalized;
++      this.redispatchEvent(
++        new Event("change", { bubbles: true, composed: true })
++      );
++    }
++    this.requestUpdate();
++    return true;
++  }
++
++  #commitText({ keepInvalid = false } = {}) {
++    const parsed = parseHexColor(this._text, { allowShort: true });
++    if (parsed) {
++      if (this._text !== parsed) {
++        this._text = parsed;
++      }
++      this.#commitColor(parsed);
++      return;
++    }
++    if (keepInvalid) {
++      this._invalid = true;
++      this.requestUpdate();
++      return;
++    }
++    this._text = this.displayColor;
++    this._invalid = false;
+     this.requestUpdate();
+   }
+ 
++  handleSwatchInput(event) {
++    this.#commitColor(event.target.value);
++  }
++
++  handleTextInput(event) {
++    const raw = event.target.value;
++    this._text = raw;
++    const parsed = parseHexColor(raw, { allowShort: false });
++    if (parsed) {
++      this.#commitColor(parsed);
++    } else {
++      this._invalid = false;
++      this.requestUpdate();
++    }
++  }
++
++  handleTextChange() {
++    this.#commitText({ keepInvalid: true });
++  }
++
++  handleTextBlur() {
++    this.#commitText({ keepInvalid: false });
++  }
++
++  handleTextKeydown(event) {
++    if (event.key === "Enter") {
++      event.preventDefault();
++      this.#commitText({ keepInvalid: true });
++    }
++  }
++
+   inputTemplate() {
+     const color = this.displayColor;
++    const disabled = this.disabled || this.parentDisabled;
+     return html`
+       <div class="color-row">
+         <input
+           id="input"
+           type="color"
+           .value=${color}
+-          ?disabled=${this.disabled || this.parentDisabled}
++          ?disabled=${disabled}
+           aria-label=${color}
+-          @input=${this.handleInput}
++          @input=${this.handleSwatchInput}
++        />
++        <input
++          class="color-code"
++          type="text"
++          .value=${this._text}
++          .placeholder=${"#47add1"}
++          maxlength="7"
++          spellcheck="false"
++          autocomplete="off"
++          aria-invalid=${this._invalid ? "true" : "false"}
++          data-l10n-id="personal-gesture-color-code"
++          ?disabled=${disabled}
++          @input=${this.handleTextInput}
++          @change=${this.handleTextChange}
++          @blur=${this.handleTextBlur}
++          @keydown=${this.handleTextKeydown}
+         />
+-        <output class="color-value" for="input">${color}</output>
+       </div>
+     `;
+   }
+diff --git a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+index 0425ade9bf9d..b4c23d67a74f 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
++++ b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+@@ -57,6 +57,7 @@
+ .gesture-footer {
+   display: flex;
+   align-items: center;
++  justify-content: space-between;
+   gap: var(--space-small, 8px);
+   margin-block-start: var(--space-small, 4px);
+ }
+@@ -64,8 +65,8 @@
+ /* Add-gesture dialog */
+ 
+ .gesture-dialog {
+-  inline-size: min(640px, calc(100vw - 64px));
+-  max-inline-size: 640px;
++  inline-size: min(600px, calc(100vw - 64px));
++  max-inline-size: 600px;
+   padding: 0;
+   border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+   border-radius: 12px;
+@@ -98,8 +99,12 @@
+ }
+ 
+ #gesture-capture {
+-  inline-size: 100%;
+-  block-size: 140px;
++  display: block;
++  inline-size: clamp(240px, 38vh, 320px);
++  max-inline-size: 100%;
++  block-size: auto;
++  aspect-ratio: 1 / 1;
++  margin-inline: auto;
+   border: 1px dashed var(--input-border-color, color-mix(in srgb, currentColor 30%, transparent));
+   border-radius: var(--border-radius-small, 4px);
+   background-color: color-mix(in srgb, currentColor 4%, transparent);
+@@ -109,8 +114,14 @@
+ 
+ .gesture-duplicate {
+   margin: 0;
++  min-block-size: 1.35em;
+   color: var(--color-warning-text, #ffb86b);
+   font-size: 0.9em;
++  visibility: hidden;
++}
++
++.gesture-duplicate.is-visible {
++  visibility: visible;
+ }
+ 
+ .gesture-dialog-controls {
+diff --git a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+index ad4791aff7e3..bafed82c5e97 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+@@ -397,7 +397,15 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     return html`<span class="capture-option-placeholder"></span>`;
+   }
+ 
++  #hasDuplicate() {
++    return (
++      !!this._captureSequence &&
++      this.gestures.some(item => item.gesture === this._captureSequence)
++    );
++  }
++
+   #dialogTemplate() {
++    const duplicate = this.#hasDuplicate();
+     return html`
+       <dialog
+         class="gesture-dialog"
+@@ -419,8 +427,8 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+           ></p>
+           <canvas
+             id="gesture-capture"
+-            width="400"
+-            height="140"
++            width="320"
++            height="320"
+             @pointerdown=${event => this.#onPointerDown(event)}
+             @pointermove=${event => this.#onPointerMove(event)}
+             @pointerup=${event => this.#onPointerUp(event)}
+@@ -431,11 +439,11 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+             }}
+           ></canvas>
+           <p
+-            class="gesture-duplicate"
+-            ?hidden=${!this._captureSequence ||
+-            !this.gestures.some(
+-              item => item.gesture === this._captureSequence
+-            )}
++            class=${duplicate
++              ? "gesture-duplicate is-visible"
++              : "gesture-duplicate"}
++            aria-hidden=${duplicate ? "false" : "true"}
++            aria-live="polite"
+             data-l10n-id="personal-gesture-duplicate"
+           ></p>
+           <div class="gesture-dialog-controls">
+@@ -512,16 +520,16 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+         </div>
+ 
+         <div class="gesture-footer">
+-          <moz-button
+-            class="gesture-add-btn"
+-            data-l10n-id="personal-gesture-editor-add"
+-            @click=${() => this.#openDialog()}
+-          ></moz-button>
+           <moz-button
+             class="gesture-reset"
+             data-l10n-id="personal-gesture-editor-reset"
+             @click=${() => this.#resetDefaults()}
+           ></moz-button>
++          <moz-button
++            class="gesture-add-btn"
++            data-l10n-id="personal-gesture-editor-add"
++            @click=${() => this.#openDialog()}
++          ></moz-button>
+         </div>
+ 
+         ${this._dialogOpen ? this.#dialogTemplate() : ""}
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index d87ae40dc135..298161b35458 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -158,7 +158,7 @@ personal-nimbusfox-gestures-trail-thickness =
+     .description = Thickness of the trail line during a gesture (1–10 px).
+ personal-nimbusfox-gestures-trail-color =
+     .label = Trail color
+-    .description = Color of the trail line and dot during a gesture.
++    .description = Color of the trail line and dot during a gesture. You can enter a HEX code, for example #47add1.
+ personal-nimbusfox-gestures-hint =
+     .label = Show action hint
+     .description = While drawing a gesture, show the action it will perform next to the pointer.
+@@ -183,7 +183,7 @@ personal-nimbusfox-gestures-map =
+ personal-gesture-editor-add =
+     .label = Add
+ personal-gesture-editor-reset =
+-    .label = Reset to preset
++    .label = Default
+ personal-gesture-editor-remove =
+     .label = Remove
+ personal-gesture-editor-empty = No gestures yet — press Add.
+@@ -197,15 +197,18 @@ personal-gesture-duplicate = This gesture is already assigned — its action wil
+ personal-gesture-reload-normal =
+     .label = Normal reload
+ personal-gesture-reload-bypass =
+-    .label = Bypass cache (Ctrl+F5)
++    .label = Reload with cache reset
++personal-gesture-color-code =
++    .aria-label = HEX color code
++    .placeholder = #47add1
+ personal-gesture-close-target-default =
+     .label = As in browser
+ personal-gesture-close-target-left =
+-    .label = Tab to the left
++    .label = Switch left
+ personal-gesture-close-target-right =
+-    .label = Tab to the right
++    .label = Switch right
+ personal-gesture-close-target-last-active =
+-    .label = Last active
++    .label = Switch to last active
+ personal-gesture-hint-no-action = No action
+ personal-gesture-cancel-zone = Cancel
+ personal-gesture-action-back = Back
+@@ -214,8 +217,8 @@ personal-gesture-action-forward = Forward
+     .label = Forward
+ personal-gesture-action-reload = Reload
+     .label = Reload
+-personal-gesture-action-reload-bypass-cache = Reload bypassing cache
+-    .label = Reload bypassing cache
++personal-gesture-action-reload-bypass-cache = Reload with cache reset
++    .label = Reload with cache reset
+ personal-gesture-action-scroll-top = To top of page
+     .label = To top of page
+ personal-gesture-action-scroll-bottom = To bottom of page
+@@ -226,12 +229,12 @@ personal-gesture-action-scroll-page-down = Page down (one screen)
+     .label = Page down (one screen)
+ personal-gesture-action-close-tab = Close tab
+     .label = Close tab
+-personal-gesture-action-close-tab-left = Close tab → left
+-    .label = Close tab → left
+-personal-gesture-action-close-tab-right = Close tab → right
+-    .label = Close tab → right
+-personal-gesture-action-close-tab-last-active = Close tab → last active
+-    .label = Close tab → last active
++personal-gesture-action-close-tab-left = Close tab → switch left
++    .label = Close tab → switch left
++personal-gesture-action-close-tab-right = Close tab → switch right
++    .label = Close tab → switch right
++personal-gesture-action-close-tab-last-active = Close tab → switch to last active
++    .label = Close tab → switch to last active
+ personal-gesture-action-new-tab = New tab
+     .label = New tab
+ personal-gesture-action-duplicate-tab = Duplicate tab

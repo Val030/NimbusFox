@@ -1,0 +1,7 @@
+# Automatically download and use compiled C++ components:
+ac_add_options --enable-artifact-builds
+# Official Firefox 162.0.1 release artifact (Firefox branding).
+ac_add_options --enable-official-branding
+
+mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-artifact-build
+mk_add_options MOZ_PARALLEL_BUILD=2

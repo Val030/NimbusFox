@@ -1,0 +1,695 @@
+From 80f29b391eb46c4d60fe89d9e10435d8c70b8349 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 21:22:30 +0300
+Subject: [PATCH 014/158] Personal groups: fix main marker, chip overflow,
+ pinned rail, and name limits
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 233 +++++++++++++++++-
+ .../personal/content/personal-groups.css      | 115 ++++++++-
+ .../personal/content/personal-tab-groups.mjs  |  55 ++++-
+ .../sessionstore/TabGroupState.sys.mjs        |   3 +
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |   3 +
+ .../tabbrowser/content/tab-context-menu.js    |   8 +-
+ browser/locales/en-US/browser/personal.ftl    |   6 +
+ 7 files changed, 406 insertions(+), 17 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 064d7c7fd707..a4f3c8c43795 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -12,6 +12,17 @@ const GROUP_COLORS = [
+   "red",
+ ];
+ 
++const MAX_GROUP_NAME_LENGTH = 40;
++const MAX_CHIP_NAME_LENGTH = 14;
++
++function truncateChipName(name) {
++  const chars = Array.from(name);
++  if (chars.length <= MAX_CHIP_NAME_LENGTH) {
++    return name;
++  }
++  return `${chars.slice(0, MAX_CHIP_NAME_LENGTH).join("")}…`;
++}
++
+ function h(tag, attrs = {}, children = []) {
+   const node = document.createElementNS(XHTML_NS, tag);
+   for (const [key, value] of Object.entries(attrs)) {
+@@ -64,6 +75,10 @@ export class PersonalGroupsUI {
+   constructor(manager) {
+     this.manager = manager;
+     this.rail = null;
++    this.pinnedRail = null;
++    this.chipsEl = null;
++    this.scrollLeftButton = null;
++    this.scrollRightButton = null;
+     this.dropdownPopup = null;
+     this.groupMenuPopup = null;
+     this.dialogBackdrop = null;
+@@ -82,6 +97,7 @@ export class PersonalGroupsUI {
+     if (!this.rail) {
+       return;
+     }
++    this.#insertPinnedRail();
+     this.#createPopups();
+     this.#attachGlobalListeners();
+     this.render();
+@@ -121,6 +137,25 @@ export class PersonalGroupsUI {
+     this.rail = rail;
+   }
+ 
++  #insertPinnedRail() {
++    const existing = document.getElementById("personal-pinned-rail");
++    if (existing) {
++      this.pinnedRail = existing;
++      return;
++    }
++    const tabs = document.getElementById("tabbrowser-tabs");
++    if (!tabs?.parentNode) {
++      this.pinnedRail = null;
++      return;
++    }
++    const rail = h("div", {
++      id: "personal-pinned-rail",
++      hidden: true,
++    });
++    tabs.parentNode.insertBefore(rail, tabs);
++    this.pinnedRail = rail;
++  }
++
+   #mountLayer(...nodes) {
+     // Panels must live inside the window's body (not as siblings of <html>),
+     // otherwise they paint but fail hit-testing for real pointer events.
+@@ -149,7 +184,10 @@ export class PersonalGroupsUI {
+     this._handlers = {
+       mousedown: event => this.#onGlobalMouseDown(event),
+       keydown: event => this.#onGlobalKeyDown(event),
+-      resize: () => this.closePopups(),
++      resize: () => {
++        this.closePopups();
++        this.scheduleUpdate();
++      },
+       blur: event => {
+         // Only react to the window losing focus, not to focus moving between
+         // elements inside the window (blur in capture phase catches both).
+@@ -214,6 +252,46 @@ export class PersonalGroupsUI {
+       }
+       chips.append(this.#createChip(group));
+     }
++    chips.addEventListener("scroll", () => this.#updateScrollButtons(), {
++      passive: true,
++    });
++    chips.addEventListener("wheel", event => this.#onChipsWheel(event), {
++      passive: false,
++    });
++    const leftButton = l10nAttrs(
++      h("button", {
++        type: "button",
++        class: "personal-groups-scroll-button personal-groups-scroll-left",
++        title: "Scroll groups left",
++        "aria-label": "Scroll groups left",
++        hidden: true,
++        text: "‹",
++      }),
++      "personal-groups-scroll-left",
++      { title: "Scroll groups left", "aria-label": "Scroll groups left" }
++    );
++    const rightButton = l10nAttrs(
++      h("button", {
++        type: "button",
++        class: "personal-groups-scroll-button personal-groups-scroll-right",
++        title: "Scroll groups right",
++        "aria-label": "Scroll groups right",
++        hidden: true,
++        text: "›",
++      }),
++      "personal-groups-scroll-right",
++      { title: "Scroll groups right", "aria-label": "Scroll groups right" }
++    );
++    leftButton.addEventListener("click", event => {
++      event.preventDefault();
++      event.stopPropagation();
++      this.#scrollChips(-1);
++    });
++    rightButton.addEventListener("click", event => {
++      event.preventDefault();
++      event.stopPropagation();
++      this.#scrollChips(1);
++    });
+     const menuButton = h("button", {
+       type: "button",
+       class: "personal-groups-menu-button",
+@@ -229,7 +307,147 @@ export class PersonalGroupsUI {
+       event.stopPropagation();
+       this.toggleDropdown(menuButton);
+     });
+-    this.rail.replaceChildren(chips, menuButton);
++    this.chipsEl = chips;
++    this.scrollLeftButton = leftButton;
++    this.scrollRightButton = rightButton;
++    this.rail.replaceChildren(leftButton, chips, rightButton, menuButton);
++    this.#renderPinnedRail();
++    this.#queueScrollButtonsUpdate();
++  }
++
++  #scrollChips(direction) {
++    const chips = this.chipsEl;
++    if (!chips) {
++      return;
++    }
++    const amount = Math.max(140, Math.round(chips.clientWidth * 0.7));
++    const rtl = getComputedStyle(chips).direction === "rtl";
++    const delta = (rtl ? -direction : direction) * amount;
++    chips.scrollBy({ left: delta, behavior: "smooth" });
++  }
++
++  #onChipsWheel(event) {
++    const chips = this.chipsEl;
++    if (!chips || chips.scrollWidth <= chips.clientWidth + 1) {
++      return;
++    }
++    const delta =
++      Math.abs(event.deltaY) > Math.abs(event.deltaX)
++        ? event.deltaY
++        : event.deltaX;
++    if (!delta) {
++      return;
++    }
++    event.preventDefault();
++    chips.scrollLeft += delta;
++  }
++
++  #queueScrollButtonsUpdate() {
++    window.requestAnimationFrame(() => this.#updateScrollButtons());
++  }
++
++  #updateScrollButtons() {
++    const chips = this.chipsEl;
++    const left = this.scrollLeftButton;
++    const right = this.scrollRightButton;
++    if (!chips || !left || !right) {
++      return;
++    }
++    const maxScroll = Math.max(0, chips.scrollWidth - chips.clientWidth);
++    const overflowing = maxScroll > 1;
++    left.hidden = !overflowing;
++    right.hidden = !overflowing;
++    if (!overflowing) {
++      return;
++    }
++    const rtl = getComputedStyle(chips).direction === "rtl";
++    const position = rtl ? -chips.scrollLeft : chips.scrollLeft;
++    left.disabled = position <= 1;
++    right.disabled = position >= maxScroll - 1;
++  }
++
++  #renderPinnedRail() {
++    const rail = this.pinnedRail;
++    const tabs = document.getElementById("tabbrowser-tabs");
++    if (!rail || !tabs) {
++      return;
++    }
++    const activeGroup = this.manager.activeGroup;
++    const pinnedTabs = activeGroup?.isConnected
++      ? activeGroup.tabs.filter(tab => tab.hasAttribute("personal-pinned"))
++      : [];
++
++    const buttons = [];
++    for (const tab of pinnedTabs) {
++      const title = tab.label || tab.linkedBrowser?.contentTitle || "";
++      const button = h(
++        "button",
++        {
++          type: "button",
++          class: `personal-pinned-tab${tab.selected ? " personal-pinned-tab-selected" : ""}`,
++          title,
++          "aria-label": title,
++          "aria-pressed": String(tab.selected),
++        },
++        [
++          h("img", {
++            class: "personal-pinned-tab-icon",
++            src:
++              tab.image ||
++              "chrome://global/skin/icons/defaultFavicon.svg",
++            alt: "",
++            draggable: "false",
++          }),
++        ]
++      );
++      button._personalTab = tab;
++      button.addEventListener("click", event => {
++        if (event.button !== 0) {
++          return;
++        }
++        event.preventDefault();
++        event.stopPropagation();
++        this.closePopups();
++        if (gBrowser.selectedTab !== tab) {
++          gBrowser.selectedTab = tab;
++        }
++      });
++      button.addEventListener("contextmenu", event => {
++        event.preventDefault();
++        event.stopPropagation();
++        const popup = document.getElementById("tabContextMenu");
++        if (popup) {
++          popup._personalTriggerTab = tab;
++          popup.openPopupAtScreen(event.screenX, event.screenY, true, event);
++        }
++      });
++      buttons.push(button);
++    }
++    rail.replaceChildren(...buttons);
++    rail.hidden = !pinnedTabs.length;
++
++    const collapsedWidth =
++      parseFloat(
++        getComputedStyle(document.documentElement).getPropertyValue(
++          "--tab-collapsed-width"
++        )
++      ) || 48;
++    const pinnedWidth = pinnedTabs.length
++      ? pinnedTabs.length * collapsedWidth + (pinnedTabs.length - 1) * 4 + 4
++      : 0;
++    const target = document.getElementById(
++      "TabsToolbar-customization-target"
++    );
++    const availableWidth = target?.getBoundingClientRect().width || 0;
++    const useInline =
++      pinnedTabs.length > 0 &&
++      pinnedWidth > availableWidth * 0.5;
++    tabs.classList.toggle(
++      "personal-pinned-fixed",
++      pinnedTabs.length > 0 && !useInline
++    );
++    tabs.classList.toggle("personal-pinned-inline", useInline);
++    rail.hidden = !pinnedTabs.length || useInline;
+   }
+ 
+   #createChip(group) {
+@@ -268,7 +486,12 @@ export class PersonalGroupsUI {
+         })
+       );
+       if (name) {
+-        chip.append(h("span", { class: "personal-group-chip-name", text: name }));
++        chip.append(
++          h("span", {
++            class: "personal-group-chip-name",
++            text: truncateChipName(name),
++          })
++        );
+       }
+     }
+     if (this.manager.showCounts) {
+@@ -861,7 +1084,7 @@ export class PersonalGroupsUI {
+       type: "text",
+       class: "personal-dialog-input",
+       value: this.manager.getGroupLabel(group),
+-      maxlength: "120",
++      maxlength: String(MAX_GROUP_NAME_LENGTH),
+     });
+     const colorLabel = l10n(
+       h("div", { class: "personal-dialog-field-label" }),
+@@ -922,7 +1145,7 @@ export class PersonalGroupsUI {
+       type: "text",
+       class: "personal-dialog-input",
+       value: this.manager.getGroupLabel(group),
+-      maxlength: "120",
++      maxlength: String(MAX_GROUP_NAME_LENGTH),
+     });
+     const colorLabel = l10n(
+       h("div", { class: "personal-dialog-field-label" }),
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 82f2494353bf..2a9c3c188d0f 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -5,6 +5,7 @@
+ /* Personal browser: horizontal Yandex-style tab groups. */
+ 
+ #personal-groups-rail,
++#personal-pinned-rail,
+ .personal-groups-popup,
+ .personal-groups-dialog-backdrop {
+   --personal-surface: var(
+@@ -83,8 +84,8 @@
+   display: inline-flex;
+   align-items: center;
+   gap: 6px;
+-  flex: 0 1 auto;
+-  min-width: 0;
++  flex: 0 0 auto;
++  min-width: 72px;
+   max-width: 172px;
+   height: 26px;
+   padding: 0 9px;
+@@ -98,16 +99,68 @@
+   appearance: none;
+ }
+ 
++.personal-group-chip-default,
++.personal-group-chip-unnamed {
++  justify-content: center;
++  min-width: 42px;
++  gap: 6px;
++}
++
++.personal-group-chip-default:not(:has(.personal-group-chip-count)),
++.personal-group-chip-unnamed:not(:has(.personal-group-chip-count)) {
++  min-width: 32px;
++}
++
++.personal-group-chip:not(.personal-group-chip-default):not(.personal-group-chip-unnamed):not(:has(.personal-group-chip-count)) {
++  min-width: 56px;
++}
++
+ .personal-group-chip:hover {
+   background: color-mix(in srgb, var(--personal-group-color) 24%, transparent);
+ }
+ 
+ .personal-group-chip:focus-visible,
+-.personal-groups-menu-button:focus-visible {
++.personal-groups-menu-button:focus-visible,
++.personal-groups-scroll-button:focus-visible,
++.personal-pinned-tab:focus-visible {
+   outline: 2px solid var(--focus-outline-color, #0061e0);
+   outline-offset: 1px;
+ }
+ 
++.personal-groups-scroll-button {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  flex: 0 0 auto;
++  width: 18px;
++  height: 26px;
++  padding: 0;
++  border: 0;
++  border-radius: 5px;
++  background: transparent;
++  color: inherit;
++  font: inherit;
++  font-size: 16px;
++  line-height: 1;
++  cursor: pointer;
++  opacity: 0.8;
++  appearance: none;
++}
++
++.personal-groups-scroll-button:hover:not(:disabled) {
++  background: var(--personal-active);
++  opacity: 1;
++}
++
++.personal-groups-scroll-button:disabled {
++  opacity: 0.28;
++  cursor: default;
++}
++
++.personal-groups-scroll-button[hidden] {
++  display: none !important;
++}
++
+ .personal-group-chip-active {
+   border-color: var(--personal-group-color);
+   background: color-mix(in srgb, var(--personal-group-color) 24%, transparent);
+@@ -130,6 +183,7 @@
+ }
+ 
+ .personal-group-chip-name {
++  flex: 0 1 auto;
+   min-width: 0;
+   overflow: hidden;
+   text-overflow: ellipsis;
+@@ -185,6 +239,61 @@
+   background: color-mix(in srgb, currentColor 14%, transparent);
+ }
+ 
++/* Fixed pinned-tab rail (used while pinned tabs take <= 50% of tab strip). */
++
++#personal-pinned-rail {
++  display: flex;
++  align-items: center;
++  align-self: stretch;
++  flex: 0 0 auto;
++  gap: 4px;
++  padding-inline: 2px;
++  color: inherit;
++  -moz-window-dragging: no-drag;
++}
++
++#personal-pinned-rail[hidden] {
++  display: none !important;
++}
++
++.personal-pinned-tab {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  flex: 0 0 auto;
++  width: var(--tab-collapsed-width);
++  height: var(--tab-min-height);
++  padding: 0;
++  border: 1px solid transparent;
++  border-radius: var(--tab-border-radius, 8px);
++  background: transparent;
++  color: inherit;
++  cursor: pointer;
++  appearance: none;
++}
++
++.personal-pinned-tab:hover {
++  background: var(--personal-hover);
++}
++
++.personal-pinned-tab-selected {
++  border-color: var(--personal-border);
++  background: var(--personal-active);
++}
++
++.personal-pinned-tab-icon {
++  width: 16px;
++  height: 16px;
++  object-fit: contain;
++  pointer-events: none;
++}
++
++#tabbrowser-tabs.personal-pinned-fixed
++  tab-group[personal-keep-empty]
++  > .tabbrowser-tab[personal-pinned] {
++  display: none !important;
++}
++
+ /* Native tab group chrome is replaced by the chips rail and group menu. */
+ 
+ tab-group[personal-keep-empty] > .tab-group-label-container,
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 6020199e6c02..71174113c9ff 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -10,6 +10,7 @@ const PERSONAL_PINNED = "personal-pinned";
+ const PERSONAL_PINNED_TO_PANEL = "personal-pinned-to-panel";
+ const PERSONAL_KEEP_EMPTY = "personal-keep-empty";
+ const PERSONAL_DEFAULT_LABEL = "personal-default-label";
++const PERSONAL_MAIN_GROUP = "personal-main-group";
+ const PERSONAL_CLOUD = "personal-cloud";
+ const PERSONAL_CLOUD_ID = "personal-cloud-id";
+ const PREF_SHOW_COUNTS = "browser.personal.groups.showCounts";
+@@ -60,7 +61,10 @@ class PersonalTabGroupsManager {
+   }
+ 
+   isDefaultGroup(group) {
+-    return Boolean(group?.hasAttribute(PERSONAL_DEFAULT_LABEL));
++    return Boolean(
++      group?.hasAttribute(PERSONAL_MAIN_GROUP) ||
++        group?.hasAttribute(PERSONAL_DEFAULT_LABEL)
++    );
+   }
+ 
+   getGroupLabel(group) {
+@@ -91,17 +95,30 @@ class PersonalTabGroupsManager {
+         .map(group => this.getGroupLabel(group))
+         .filter(Boolean)
+     );
+-    for (let number = 1; number <= 9999; number++) {
+-      const candidate = await this.#formatL10nValue(
++    let staticPrefix = null;
++    for (let number = 1; number <= 999; number++) {
++      const raw = await this.#formatL10nValue(
+         "personal-groups-new-name",
+         `Group ${number}`,
+         { number: String(number) }
+       );
++      if (number === 1) {
++        staticPrefix = raw;
++      } else if (number === 2 && raw !== staticPrefix) {
++        staticPrefix = null;
++      }
++      const candidate = staticPrefix ? `${staticPrefix} ${number}` : raw;
++      if (!used.has(candidate)) {
++        return candidate;
++      }
++    }
++    for (let number = 1; number <= 999; number++) {
++      const candidate = `Group ${number}`;
+       if (!used.has(candidate)) {
+         return candidate;
+       }
+     }
+-    return `Group ${Date.now()}`;
++    return "Group";
+   }
+ 
+   #scheduleLocaleRefresh() {
+@@ -183,6 +200,7 @@ class PersonalTabGroupsManager {
+         label: this.defaultGroupLabel,
+         color: DEFAULT_GROUP_COLOR,
+       });
++      active?.setAttribute(PERSONAL_MAIN_GROUP, "true");
+       active?.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+     } else if (orphanTabs.length) {
+       active.addTabs(orphanTabs);
+@@ -194,6 +212,7 @@ class PersonalTabGroupsManager {
+         label: this.defaultGroupLabel,
+         color: DEFAULT_GROUP_COLOR,
+       });
++      active?.setAttribute(PERSONAL_MAIN_GROUP, "true");
+       active?.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+     }
+ 
+@@ -205,8 +224,24 @@ class PersonalTabGroupsManager {
+       active.label === "Main"
+     ) {
+       // Migrate the auto-created default group from pre-localization profiles.
++      active.setAttribute(PERSONAL_MAIN_GROUP, "true");
+       active.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+     }
++    let mainGroup = groups.find(group =>
++      group.hasAttribute(PERSONAL_MAIN_GROUP)
++    );
++    const legacyDefault = groups.find(group =>
++      group.hasAttribute(PERSONAL_DEFAULT_LABEL)
++    );
++    if (!mainGroup && legacyDefault) {
++      legacyDefault.setAttribute(PERSONAL_MAIN_GROUP, "true");
++      mainGroup = legacyDefault;
++    }
++    if (!mainGroup && groups.length) {
++      // Recover the main group in profiles where an earlier build removed its
++      // marker after a rename: the first group is the original main group.
++      groups[0].setAttribute(PERSONAL_MAIN_GROUP, "true");
++    }
+     for (const group of groups) {
+       this.#ensureGroupAttrs(group);
+     }
+@@ -250,6 +285,11 @@ class PersonalTabGroupsManager {
+       TabOpen: event => this.#handleTabOpen(event.target),
+       TabSelect: event => this.#handleTabSelect(event.target),
+       TabClose: () => this.ui?.scheduleUpdate(),
++      TabAttrModified: event => {
++        if (event.target?.hasAttribute?.(PERSONAL_PINNED)) {
++          this.ui?.scheduleUpdate();
++        }
++      },
+       TabGroupCreate: event => this.#handleTabGroupCreate(event.target),
+       TabGroupRemoved: event => this.#handleTabGroupRemoved(event.target),
+       TabGroupUpdate: () => this.ui?.scheduleUpdate(),
+@@ -531,6 +571,7 @@ class PersonalTabGroupsManager {
+       DEFAULT_GROUP_COLOR
+     );
+     if (group) {
++      group.setAttribute(PERSONAL_MAIN_GROUP, "true");
+       group.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+       this.activateGroup(group);
+     }
+@@ -652,14 +693,14 @@ class PersonalTabGroupsManager {
+     }
+     const trimmedLabel = label.trim();
+     const currentLabel = this.getGroupLabel(group);
+-    const isDefault = group.hasAttribute(PERSONAL_DEFAULT_LABEL);
++    const isDefaultLabel = group.hasAttribute(PERSONAL_DEFAULT_LABEL);
+     if (!trimmedLabel) {
+       group.removeAttribute(PERSONAL_DEFAULT_LABEL);
+       if (group.label !== "") {
+         group.label = "";
+       }
+-    } else if (isDefault && trimmedLabel === currentLabel) {
+-      // Keeping the localized default name unchanged preserves the marker.
++    } else if (isDefaultLabel && trimmedLabel === currentLabel) {
++      // Keeping the localized default name unchanged preserves the auto label.
+     } else {
+       group.removeAttribute(PERSONAL_DEFAULT_LABEL);
+       if (group.label !== trimmedLabel) {
+diff --git a/browser/components/sessionstore/TabGroupState.sys.mjs b/browser/components/sessionstore/TabGroupState.sys.mjs
+index e1e75fdca7ed..ff7bfee04ddc 100644
+--- a/browser/components/sessionstore/TabGroupState.sys.mjs
++++ b/browser/components/sessionstore/TabGroupState.sys.mjs
+@@ -24,6 +24,8 @@
+  *   Whether this group is shown as a chip on the horizontal panel.
+  * @property {boolean} [personalDefaultLabel]
+  *   Whether the group label is the localized automatic default name.
++ * @property {boolean} [personalMainGroup]
++ *   Whether this is the primary personal group (shown with the home chip).
+  * @property {boolean} [personalCloud]
+  *   Reserved: whether this group is linked to a cloud account.
+  * @property {string} [personalCloudId]
+@@ -111,6 +113,7 @@ class _TabGroupState {
+       personalPinnedToPanel:
+         tabGroup.getAttribute("personal-pinned-to-panel") !== "false",
+       personalDefaultLabel: tabGroup.hasAttribute("personal-default-label"),
++      personalMainGroup: tabGroup.hasAttribute("personal-main-group"),
+       saveOnWindowClose: tabGroup.saveOnWindowClose,
+     };
+     if (tabGroup.hasAttribute("personal-cloud")) {
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 61ad78c789c7..1a5b889499bf 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4306,6 +4306,9 @@ export class Tabbrowser {
+     if (stateData.personalDefaultLabel) {
+       group.setAttribute("personal-default-label", "true");
+     }
++    if (stateData.personalMainGroup) {
++      group.setAttribute("personal-main-group", "true");
++    }
+     if (stateData.personalPinnedToPanel === false) {
+       group.setAttribute("personal-pinned-to-panel", "false");
+     }
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index 169ee5dcaff5..2cea15115114 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -525,9 +525,13 @@ var TabContextMenu = {
+   updateContextMenu(aPopupMenu) {
+     this._ensureMenuArranged(aPopupMenu);
+ 
++    let triggerNode = aPopupMenu.triggerNode;
+     let triggerTab =
+-      aPopupMenu.triggerNode &&
+-      (aPopupMenu.triggerNode.tab || aPopupMenu.triggerNode.closest("tab"));
++      triggerNode &&
++      (triggerNode.tab ||
++        triggerNode.closest?.("tab") ||
++        triggerNode._personalTab ||
++        aPopupMenu._personalTriggerTab);
+     this.contextTab = triggerTab || gBrowser.selectedTab;
+     this.contextTab.addEventListener("TabAttrModified", this);
+     aPopupMenu.addEventListener("popuphidden", this);
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 04a27a0099c1..e701dbd834b1 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -65,6 +65,12 @@ personal-groups-color-green =
+ personal-groups-color-gray =
+     .title = Gray
+     .aria-label = Gray
++personal-groups-scroll-left =
++    .title = Scroll groups left
++    .aria-label = Scroll groups left
++personal-groups-scroll-right =
++    .title = Scroll groups right
++    .aria-label = Scroll groups right
+ personal-groups-color-red =
+     .title = Red
+     .aria-label = Red

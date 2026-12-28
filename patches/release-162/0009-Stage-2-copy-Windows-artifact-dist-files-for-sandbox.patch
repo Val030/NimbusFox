@@ -1,0 +1,98 @@
+From 61c28c5a384681d290c3b8a9acda3fc656313ca9 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 17:25:48 +0300
+Subject: [PATCH 009/158] Stage 2: copy Windows artifact dist files for
+ sandboxed chrome scripts
+
+---
+ .../action/process_install_manifest.py        | 22 ++++++++++++++++++-
+ python/mozbuild/mozbuild/faster_daemon.py     | 18 ++++++++++++++-
+ 2 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/python/mozbuild/mozbuild/action/process_install_manifest.py b/python/mozbuild/mozbuild/action/process_install_manifest.py
+index 67d1a9d12c7c..67e3c4f05d38 100644
+--- a/python/mozbuild/mozbuild/action/process_install_manifest.py
++++ b/python/mozbuild/mozbuild/action/process_install_manifest.py
+@@ -50,6 +50,19 @@ def process_manifest(destdir, paths, track, no_symlinks=False):
+     copier = FileCopier()
+     link_policy = "copy" if no_symlinks else "symlink"
+     manifest.populate_registry(copier, link_policy=link_policy)
++
++    if no_symlinks:
++        # Switching an existing artifact dist from symlink-installed files to
++        # real copies must remove the old symlinks first; otherwise File.copy
++        # treats the symlink as a newer destination and leaves it in place.
++        # Iterate over the populated registry to cover expanded pattern links.
++        for dest, _ in copier:
++            path = os.path.join(destdir, dest)
++            if os.path.islink(path):
++                try:
++                    os.unlink(path)
++                except OSError:
++                    pass
+     with errors.accumulate():
+         result = copier.copy(
+             destdir,
+@@ -86,11 +99,18 @@ def main(argv):
+ 
+     start = time.monotonic()
+ 
++    # On Windows, content processes run sandboxed and cannot open chrome files
++    # that are symbolic links into the source tree. That breaks extension
++    # child scripts (ext-browser.js / ext-toolkit.js) and makes the built-in
++    # newtab add-on hang during startup, which later aborts on shutdown
++    # (AsyncShutdown timeout + Crash Reporter). Install real copies instead.
++    no_symlinks = args.no_symlinks or sys.platform == "win32"
++
+     result = process_manifest(
+         args.destdir,
+         args.manifests,
+         track=args.track,
+-        no_symlinks=args.no_symlinks,
++        no_symlinks=no_symlinks,
+     )
+ 
+     elapsed = time.monotonic() - start
+diff --git a/python/mozbuild/mozbuild/faster_daemon.py b/python/mozbuild/mozbuild/faster_daemon.py
+index 6400e0c9fece..d9d404b51859 100644
+--- a/python/mozbuild/mozbuild/faster_daemon.py
++++ b/python/mozbuild/mozbuild/faster_daemon.py
+@@ -9,6 +9,7 @@ Use pywatchman to watch source directories and perform partial
+ 
+ import datetime
+ import functools
++import os
+ import sys
+ import time
+ 
+@@ -79,7 +80,12 @@ class Daemon:
+             )
+         )
+ 
+-        unified_manifest.populate_registry(file_copier)
++        # On Windows, sandboxed content processes cannot open chrome files
++        # that are symlinks into the source tree. Copy real files instead so
++        # extension child scripts (ext-browser.js / ext-toolkit.js) and the
++        # built-in newtab add-on can start normally.
++        link_policy = "copy" if sys.platform == "win32" else "symlink"
++        unified_manifest.populate_registry(file_copier, link_policy=link_policy)
+ 
+         return file_copier
+ 
+@@ -161,6 +167,16 @@ class Daemon:
+             )
+ 
+         destdir = mozpath.join(self.config_environment.topobjdir, "dist", "bin")
++        if sys.platform == "win32":
++            # Remove symlinks left by previous builds so copy policy replaces
++            # them with regular files (File.copy would skip them as newer).
++            for dest in copier.paths():
++                path = mozpath.join(destdir, dest)
++                if os.path.islink(path):
++                    try:
++                        os.unlink(path)
++                    except OSError:
++                        pass
+         start = time.monotonic()
+         result = copier.copy(
+             destdir,

@@ -1,0 +1,4516 @@
+From 0bf0bdacf18d38ba0a021d2aa847ed4be3760905 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 28 Dec 2026 18:54:52 +0300
+Subject: [PATCH 156/158] Round 53: multi-cloud Personal Sync stage 1
+ (accounts, provider mirrors, failover/catch-up, selective reset, cloud drives
+ UI)
+
+---
+ browser/app/profile/firefox.js                |    1 +
+ .../personal/content/personal-sync-crypto.mjs |    2 +
+ .../personal/content/personal-sync-multi.mjs  |  219 ++
+ .../content/personal-sync-providers.mjs       |  113 +-
+ .../content/personal-sync-settings.css        |   53 +
+ .../content/personal-sync-settings.mjs        |  384 ++-
+ .../personal/content/personal-sync-store.mjs  |  145 +-
+ .../personal/content/personal-sync.mjs        | 2572 +++++++++++------
+ browser/components/personal/jar.mn            |    1 +
+ browser/locales/en-US/browser/personal.ftl    |   34 +-
+ 10 files changed, 2562 insertions(+), 962 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-sync-multi.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 91383d8f4949..35f7246dba21 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1288,6 +1288,7 @@ pref("general.autoscroll.prevent_to_start.altKey", true);
+ // Personal browser: Stage 4 end-to-end encrypted sync (groups, tabs, pinned).
+ pref("browser.personal.sync.enabled", false);
+ pref("browser.personal.sync.provider", "yandex");
++pref("browser.personal.sync.accounts", "[]");
+ pref("browser.personal.sync.rememberKey", true);
+ pref("browser.personal.sync.kdf.iterations", 600000);
+ pref("browser.personal.sync.requestTimeoutMs", 60000);
+diff --git a/browser/components/personal/content/personal-sync-crypto.mjs b/browser/components/personal/content/personal-sync-crypto.mjs
+index eebc0e438f98..4e5cbe139da3 100644
+--- a/browser/components/personal/content/personal-sync-crypto.mjs
++++ b/browser/components/personal/content/personal-sync-crypto.mjs
+@@ -212,6 +212,7 @@ export async function createVault(
+     vault: {
+       version: 1,
+       vaultId: crypto.randomUUID(),
++      updatedAt: Date.now(),
+       kdf: {
+         name: "PBKDF2-SHA-256",
+         iterations: kdfIterations,
+@@ -327,6 +328,7 @@ export async function rewrapVaultPassphrase(
+   const wrappedKey = await wrapBytes(masterKeyBytes, kek);
+   return {
+     ...vault,
++    updatedAt: Math.max(Date.now(), (Number(vault?.updatedAt) || 0) + 1),
+     kdf: {
+       name: "PBKDF2-SHA-256",
+       iterations: kdfIterations,
+diff --git a/browser/components/personal/content/personal-sync-multi.mjs b/browser/components/personal/content/personal-sync-multi.mjs
+new file mode 100644
+index 000000000000..21d915b67278
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-multi.mjs
+@@ -0,0 +1,219 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Pure helpers for multi-cloud Personal Sync: per-provider cache shape,
++// cross-provider record merging and vault reconciliation.
++
++import { mergeGroupRecord } from "chrome://browser/content/personal/personal-sync-engine.mjs";
++import { mergeContainerRecord } from "chrome://browser/content/personal/personal-sync-containers.mjs";
++import { mergeSingleRecord } from "chrome://browser/content/personal/personal-sync-records.mjs";
++
++export function createProviderCache() {
++  return {
++    vault: null,
++    files: {},
++    groups: {},
++    containers: {},
++    lagging: false,
++    initialized: false,
++  };
++}
++
++function normalizeVaultEntry(value) {
++  if (
++    !value ||
++    typeof value !== "object" ||
++    Array.isArray(value) ||
++    typeof value.md5 !== "string" ||
++    !value.md5
++  ) {
++    return null;
++  }
++  return {
++    md5: value.md5,
++    modified: value.modified || 0,
++    size: Number(value.size) || 0,
++  };
++}
++
++function normalizeFileCacheMap(value) {
++  if (!value || typeof value !== "object" || Array.isArray(value)) {
++    return {};
++  }
++  const result = {};
++  for (const [name, entry] of Object.entries(value)) {
++    if (
++      !name ||
++      !entry ||
++      typeof entry !== "object" ||
++      Array.isArray(entry) ||
++      typeof entry.md5 !== "string" ||
++      !entry.md5
++    ) {
++      continue;
++    }
++    result[name] = {
++      md5: entry.md5,
++      modified: entry.modified || 0,
++      size: Number(entry.size) || 0,
++    };
++  }
++  return result;
++}
++
++function normalizeRecordCacheMap(value) {
++  if (!value || typeof value !== "object" || Array.isArray(value)) {
++    return {};
++  }
++  const result = {};
++  for (const [id, entry] of Object.entries(value)) {
++    if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) {
++      continue;
++    }
++    result[id] = {
++      md5: typeof entry.md5 === "string" && entry.md5 ? entry.md5 : null,
++      modified: entry.modified || 0,
++      size: Number(entry.size) || 0,
++      record:
++        entry.record &&
++        typeof entry.record === "object" &&
++        !Array.isArray(entry.record)
++          ? entry.record
++          : null,
++    };
++  }
++  return result;
++}
++
++export function normalizeProviderCache(value) {
++  const source =
++    value && typeof value === "object" && !Array.isArray(value) ? value : {};
++  return {
++    vault: normalizeVaultEntry(source.vault),
++    files: normalizeFileCacheMap(source.files),
++    groups: normalizeRecordCacheMap(source.groups),
++    containers: normalizeRecordCacheMap(source.containers),
++    lagging: Boolean(source.lagging),
++    initialized: Boolean(source.initialized),
++  };
++}
++
++export function normalizeLegacyProviderCache(decrypted) {
++  return {
++    vault: normalizeVaultEntry(decrypted?.vault),
++    files: normalizeFileCacheMap(decrypted?.remoteFiles),
++    groups: normalizeRecordCacheMap(decrypted?.remoteGroups),
++    containers: normalizeRecordCacheMap(decrypted?.remoteContainers),
++    lagging: false,
++    initialized: true,
++  };
++}
++
++/**
++ * Fold remote group records from several providers with the existing LWW
++ * merge so the merged map can be merged with the local world afterwards.
++ */
++export function mergeRemoteGroupMaps(maps) {
++  const merged = new Map();
++  for (const records of maps) {
++    if (!records) {
++      continue;
++    }
++    const entries =
++      records instanceof Map ? records.entries() : Object.entries(records);
++    for (const [cloudId, record] of entries) {
++      if (!record) {
++        continue;
++      }
++      const existing = merged.get(cloudId) || null;
++      merged.set(
++        cloudId,
++        existing ? mergeGroupRecord(existing, record) : mergeGroupRecord(null, record)
++      );
++    }
++  }
++  return merged;
++}
++
++export function mergeRemoteContainerMaps(maps) {
++  const merged = new Map();
++  for (const records of maps) {
++    if (!records) {
++      continue;
++    }
++    const entries =
++      records instanceof Map ? records.entries() : Object.entries(records);
++    for (const [syncId, record] of entries) {
++      if (!record) {
++        continue;
++      }
++      const existing = merged.get(syncId) || null;
++      merged.set(
++        syncId,
++        existing
++          ? mergeContainerRecord(existing, record)
++          : mergeContainerRecord(null, record)
++      );
++    }
++  }
++  return merged;
++}
++
++export function mergeRemoteCategoryRecords(category, recordsMaps, options = {}) {
++  const merged = {};
++  for (const records of recordsMaps) {
++    if (!records) {
++      continue;
++    }
++    const entries =
++      records instanceof Map ? records.entries() : Object.entries(records);
++    for (const [id, record] of entries) {
++      if (!record) {
++        continue;
++      }
++      merged[id] = mergeSingleRecord(
++        category,
++        merged[id] || null,
++        record,
++        options
++      );
++    }
++  }
++  return merged;
++}
++
++/**
++ * Pick the vault document that should be mirrored to all connected clouds.
++ * Vaults created by this version carry updatedAt; for legacy vaults without
++ * it we keep the old single-provider behaviour where a differing remote
++ * vault wins over the local copy.
++ */
++export function chooseCanonicalVault(localVault, remoteVaults = []) {
++  if (!localVault) {
++    return { vault: null, changed: false };
++  }
++  const localJson = JSON.stringify(localVault);
++  const localUpdatedAt = Number(localVault.updatedAt) || 0;
++  let best = localVault;
++  let bestJson = localJson;
++  let bestUpdatedAt = localUpdatedAt;
++  for (const remote of remoteVaults) {
++    if (!remote || remote.vaultId !== localVault.vaultId) {
++      continue;
++    }
++    const json = JSON.stringify(remote);
++    if (json === bestJson) {
++      continue;
++    }
++    const updatedAt = Number(remote.updatedAt) || 0;
++    const legacyRemoteWins =
++      updatedAt === 0 && bestUpdatedAt === 0 && bestJson === localJson;
++    if (updatedAt > bestUpdatedAt || legacyRemoteWins) {
++      best = remote;
++      bestJson = json;
++      bestUpdatedAt = updatedAt;
++    }
++  }
++  return { vault: best, changed: bestJson !== localJson };
++}
+diff --git a/browser/components/personal/content/personal-sync-providers.mjs b/browser/components/personal/content/personal-sync-providers.mjs
+index a78cb5ad34c0..84425e8e8f60 100644
+--- a/browser/components/personal/content/personal-sync-providers.mjs
++++ b/browser/components/personal/content/personal-sync-providers.mjs
+@@ -17,6 +17,17 @@ export const SYNC_PROVIDERS = Object.freeze([
+   {
+     id: "yandex",
+     labelL10nId: "personal-sync-provider-yandex",
++    descriptionL10nId: "personal-sync-yandex-description",
++    loginL10nId: "personal-sync-yandex-login",
++    connectedL10nId: "personal-sync-yandex-connected",
++    disconnectL10nId: "personal-sync-yandex-disconnect",
++    authWaitingL10nId: "personal-sync-yandex-auth-waiting",
++    authFallbackL10nId: "personal-sync-yandex-auth-fallback",
++    cancelAuthL10nId: "personal-sync-yandex-cancel",
++    codeLabelL10nId: "personal-sync-yandex-code-label",
++    completeAuthL10nId: "personal-sync-yandex-complete-auth",
++    connectedNoticeL10nId: "personal-sync-yandex-connected-notice",
++    disconnectedNoticeL10nId: "personal-sync-yandex-disconnected-notice",
+   },
+ ]);
+ 
+@@ -29,6 +40,44 @@ function providerError(code, cause = null) {
+   return error;
+ }
+ 
++function yandexConfig(prefs, account = null) {
++  const overrides =
++    account?.config && typeof account.config === "object"
++      ? account.config
++      : {};
++  return {
++    clientId: String(
++      overrides.clientId ?? overrides.yandexClientId ?? prefs.yandexClientId ?? ""
++    ),
++    authorizeUrl: String(
++      overrides.authorizeUrl ??
++        overrides.yandexAuthorizeUrl ??
++        prefs.yandexAuthorizeUrl ??
++        ""
++    ),
++    tokenUrl: String(
++      overrides.tokenUrl ?? overrides.yandexTokenUrl ?? prefs.yandexTokenUrl ?? ""
++    ),
++    redirectUri: String(
++      overrides.redirectUri ??
++        overrides.yandexRedirectUri ??
++        prefs.yandexRedirectUri ??
++        ""
++    ),
++    apiBase: String(
++      overrides.apiBase ?? overrides.yandexApiBase ?? prefs.yandexApiBase ?? ""
++    ),
++    retryBaseDelayMs:
++      overrides.retryBaseDelayMs ?? prefs.yandexRetryBaseDelayMs,
++    maxRetries: overrides.maxRetries ?? prefs.yandexMaxRetries,
++    requestTimeoutMs: overrides.requestTimeoutMs ?? prefs.requestTimeoutMs,
++  };
++}
++
++function accountKey(account, accountId) {
++  return String(account?.id || accountId || "yandex").trim() || "yandex";
++}
++
+ const PROVIDER_DEFINITIONS = new Map([
+   [
+     "yandex",
+@@ -36,29 +85,33 @@ const PROVIDER_DEFINITIONS = new Map([
+       id: "yandex",
+       labelL10nId: "personal-sync-provider-yandex",
+ 
+-      async isConnected({ prefs, store }) {
+-        const token = await store.getYandexToken();
+-        return Boolean(token?.accessToken && prefs.yandexClientId);
++      async isConnected({ prefs, store, account = null, accountId = null }) {
++        const token = await store.getProviderToken(
++          accountKey(account, accountId)
++        );
++        return Boolean(token?.accessToken && yandexConfig(prefs, account).clientId);
+       },
+ 
+-      async createInstance({ prefs, store }) {
+-        if (!prefs.yandexClientId) {
++      async createInstance({ prefs, store, account = null, accountId = null }) {
++        const id = accountKey(account, accountId);
++        const config = yandexConfig(prefs, account);
++        if (!config.clientId) {
+           throw providerError("yandex-client-id-required");
+         }
+-        const token = await store.getYandexToken();
++        const token = await store.getProviderToken(id);
+         if (!token?.accessToken) {
+           throw providerError("provider-not-connected");
+         }
+         return new YandexDiskProvider({
+           token,
+-          apiBase: prefs.yandexApiBase,
+-          tokenUrl: prefs.yandexTokenUrl,
+-          retryBaseDelayMs: prefs.yandexRetryBaseDelayMs,
+-          maxRetries: prefs.yandexMaxRetries,
+-          requestTimeoutMs: prefs.requestTimeoutMs,
++          apiBase: config.apiBase,
++          tokenUrl: config.tokenUrl,
++          retryBaseDelayMs: config.retryBaseDelayMs,
++          maxRetries: config.maxRetries,
++          requestTimeoutMs: config.requestTimeoutMs,
+           onTokenUpdated: async newToken => {
+             try {
+-              await store.setYandexToken(newToken);
++              await store.setProviderToken(id, newToken);
+             } catch (error) {
+               console.error("PersonalSync: cannot save refreshed token", error);
+             }
+@@ -66,15 +119,16 @@ const PROVIDER_DEFINITIONS = new Map([
+         });
+       },
+ 
+-      prepareAuthStart({ prefs, clientId, redirectUri }) {
+-        const id = String(clientId ?? prefs.yandexClientId ?? "").trim();
++      prepareAuthStart({ prefs, clientId, redirectUri, account = null }) {
++        const config = yandexConfig(prefs, account);
++        const id = String(clientId ?? config.clientId ?? "").trim();
+         if (!id) {
+           throw providerError("yandex-client-id-required");
+         }
+         return {
+           clientId: id,
+-          authorizeUrl: prefs.yandexAuthorizeUrl,
+-          redirectUri: redirectUri || prefs.yandexRedirectUri,
++          authorizeUrl: config.authorizeUrl,
++          redirectUri: redirectUri || config.redirectUri,
+         };
+       },
+ 
+@@ -82,22 +136,23 @@ const PROVIDER_DEFINITIONS = new Map([
+         return new YandexOAuthFlow(handlers);
+       },
+ 
+-      async exchangeCode({ code, pending, prefs }) {
++      async exchangeCode({ code, pending, prefs, account = null }) {
++        const config = yandexConfig(prefs, account);
+         return exchangeYandexCode({
+           code,
+           clientId: pending.clientId,
+           verifier: pending.verifier,
+-          tokenUrl: prefs.yandexTokenUrl,
+-          timeoutMs: prefs.requestTimeoutMs,
++          tokenUrl: config.tokenUrl,
++          timeoutMs: config.requestTimeoutMs,
+         });
+       },
+ 
+-      async saveToken({ store, token }) {
+-        await store.setYandexToken(token);
++      async saveToken({ store, token, account = null, accountId = null }) {
++        await store.setProviderToken(accountKey(account, accountId), token);
+       },
+ 
+-      async clearCredentials({ store }) {
+-        await store.clearYandexToken();
++      async clearCredentials({ store, account = null, accountId = null }) {
++        await store.clearProviderToken(accountKey(account, accountId));
+       },
+ 
+       isIgnoredResetError(code) {
+@@ -107,13 +162,15 @@ const PROVIDER_DEFINITIONS = new Map([
+   ],
+ ]);
+ 
+-export function getSyncProvider(prefs) {
+-  const kind =
+-    String(prefs?.provider || DEFAULT_SYNC_PROVIDER).trim() ||
+-    DEFAULT_SYNC_PROVIDER;
+-  const definition = PROVIDER_DEFINITIONS.get(kind);
++export function getSyncProviderByKind(kind) {
++  const id = String(kind || "").trim() || DEFAULT_SYNC_PROVIDER;
++  const definition = PROVIDER_DEFINITIONS.get(id);
+   if (!definition) {
+     throw providerError("provider-unsupported");
+   }
+   return definition;
+ }
++
++export function getSyncProvider(prefs) {
++  return getSyncProviderByKind(prefs?.provider);
++}
+diff --git a/browser/components/personal/content/personal-sync-settings.css b/browser/components/personal/content/personal-sync-settings.css
+index fc159129b422..cbe1f74678cc 100644
+--- a/browser/components/personal/content/personal-sync-settings.css
++++ b/browser/components/personal/content/personal-sync-settings.css
+@@ -267,3 +267,56 @@ button.sync-button:focus-visible {
+   color: light-dark(#8a1118, #ffb7bc);
+   font-size: 0.86em;
+ }
++
++.sync-provider-list {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++}
++
++.sync-provider-row {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding: 10px 12px;
++  border: 1px solid var(--border-color, light-dark(#d7d7db, #52525e));
++  border-radius: 8px;
++}
++
++.sync-provider-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px;
++}
++
++.sync-provider-name {
++  font-weight: var(--font-weight-semibold, 600);
++}
++
++.sync-provider-state {
++  font-size: 0.86em;
++  color: var(--text-color-deemphasized, light-dark(#5b5b66, #bfbfc9));
++}
++
++.sync-provider-lagging {
++  padding: 1px 7px;
++  border-radius: 999px;
++  font-size: 0.82em;
++  background: color-mix(in srgb, light-dark(#a45d00, #ffc46b) 16%, transparent);
++  color: light-dark(#7a4500, #ffd79a);
++}
++
++.sync-reset-accounts {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  padding: 10px 12px;
++  border: 1px solid var(--border-color, light-dark(#d7d7db, #52525e));
++  border-radius: 8px;
++}
++
++.sync-reset-account-id {
++  font-size: 0.85em;
++  color: var(--text-color-deemphasized, light-dark(#5b5b66, #bfbfc9));
++}
+diff --git a/browser/components/personal/content/personal-sync-settings.mjs b/browser/components/personal/content/personal-sync-settings.mjs
+index e8d44fcd43dc..6d11be28e5b5 100644
+--- a/browser/components/personal/content/personal-sync-settings.mjs
++++ b/browser/components/personal/content/personal-sync-settings.mjs
+@@ -146,6 +146,7 @@ export class PersonalSyncSettings extends MozLitElement {
+     _recoveryCode: { state: true },
+     _revealRecoveryCode: { state: true },
+     _resetMode: { state: true },
++    _resetSelection: { state: true },
+     _confirmSyncToggle: { state: true },
+     _showRecovery: { state: true },
+     _syncAvailable: { state: true },
+@@ -165,6 +166,7 @@ export class PersonalSyncSettings extends MozLitElement {
+     this._recoveryCode = null;
+     this._revealRecoveryCode = false;
+     this._resetMode = null;
++    this._resetSelection = [];
+     this._confirmSyncToggle = null;
+     this._showRecovery = false;
+     this._syncAvailable = false;
+@@ -226,6 +228,7 @@ export class PersonalSyncSettings extends MozLitElement {
+     this._recoveryCode = null;
+     this._revealRecoveryCode = false;
+     this._resetMode = null;
++    this._resetSelection = [];
+     this._confirmSyncToggle = null;
+     this._showRecovery = false;
+     if (!sync) {
+@@ -269,7 +272,7 @@ export class PersonalSyncSettings extends MozLitElement {
+     if (notice === "sync-required") {
+       this._notice = {
+         id: "personal-sync-notice-sync-required",
+-        fallback: "Connect Yandex.Disk and set up a vault first.",
++        fallback: "Connect a cloud drive and set up a vault first.",
+       };
+     } else if (notice === "sync-paused") {
+       this._notice = {
+@@ -294,12 +297,24 @@ export class PersonalSyncSettings extends MozLitElement {
+     if (status.paused) {
+       return;
+     }
+-    if (prev && !prev.providerConnected && status.providerConnected) {
++    const prevProviders = new Map(
++      (prev?.providers || []).map(provider => [provider.id, provider])
++    );
++    const newlyConnected = (status.providers || []).find(
++      provider =>
++        provider.connected && !prevProviders.get(provider.id)?.connected
++    );
++    if (prev && newlyConnected) {
+       this._error = null;
+-      this._notice = {
+-        id: "personal-sync-yandex-connected-notice",
+-        fallback: "Yandex.Disk connected.",
+-      };
++      const definition = (status.availableProviders || []).find(
++        provider => provider.id === newlyConnected.kind
++      );
++      if (definition?.connectedNoticeL10nId) {
++        this._notice = {
++          id: definition.connectedNoticeL10nId,
++          fallback: "Cloud drive connected.",
++        };
++      }
+       if (!this._remote || this._remote.exists === undefined) {
+         this._refreshRemote();
+       }
+@@ -387,29 +402,41 @@ export class PersonalSyncSettings extends MozLitElement {
+     });
+   };
+ 
+-  _onYandexLogin = () => {
++  _codeFieldName(kind) {
++    return kind === "yandex" ? "yandex-code" : `${kind}-code`;
++  }
++
++  _onProviderLogin = event => {
++    const kind =
++      event.currentTarget.getAttribute("data-sync-provider") || "yandex";
+     this._run(async () => {
+-      await this._sync.beginYandexAuth();
++      await this._sync.beginProviderAuth({ provider: kind });
+     });
+   };
+ 
+-  _onYandexCancel = () => {
++  _onProviderCancel = () => {
+     this._run(async () => {
+-      await this._sync.cancelYandexAuth();
++      await this._sync.cancelProviderAuth();
+     });
+   };
+ 
+-  _onYandexCompleteManual = () => {
+-    const code = this._value("yandex-code");
++  _onProviderCompleteManual = event => {
++    const kind =
++      event?.currentTarget?.getAttribute?.("data-sync-provider") ||
++      this._status?.oauthProvider ||
++      "yandex";
++    const code = this._value(this._codeFieldName(kind));
+     this._run(async () => {
+-      await this._sync.completeYandexAuth(code);
++      await this._sync.completeProviderAuth(code);
+       this._error = null;
+     });
+   };
+ 
+-  _onYandexCheck = () => {
++  _onProviderCheck = event => {
++    const accountId =
++      event.currentTarget.getAttribute("data-sync-account") || null;
+     this._run(async () => {
+-      await this._sync.testProviderConnection();
++      await this._sync.testProviderConnection(accountId);
+       this._notice = {
+         id: "personal-sync-success-provider",
+         fallback: "Connection checked successfully.",
+@@ -417,17 +444,27 @@ export class PersonalSyncSettings extends MozLitElement {
+     });
+   };
+ 
+-  _onYandexDisconnect = () => {
++  _onProviderDisconnect = event => {
++    const kind =
++      event.currentTarget.getAttribute("data-sync-provider") || "yandex";
++    const accountId =
++      event.currentTarget.getAttribute("data-sync-account") || null;
++    const definition = (this._status?.availableProviders || []).find(
++      provider => provider.id === kind
++    );
+     this._run(async () => {
+-      await this._sync.disconnectYandex();
++      await this._sync.disconnectProvider(accountId || kind);
+       this._remote = null;
+       this._recoveryCode = null;
+       this._showRecovery = false;
+       this._resetMode = null;
++      this._resetSelection = [];
+       this._confirmSyncToggle = null;
+       this._notice = {
+-        id: "personal-sync-yandex-disconnected-notice",
+-        fallback: "Yandex.Disk disconnected.",
++        id:
++          definition?.disconnectedNoticeL10nId ||
++          "personal-sync-yandex-disconnected-notice",
++        fallback: "Cloud drive disconnected.",
+       };
+     });
+   };
+@@ -561,7 +598,14 @@ export class PersonalSyncSettings extends MozLitElement {
+     });
+   };
+ 
++  _connectedProviderIds() {
++    return (this._status?.providers || [])
++      .filter(provider => provider.connected)
++      .map(provider => provider.id);
++  }
++
+   _onResetCloudRequest = () => {
++    this._resetSelection = this._connectedProviderIds();
+     this._resetMode = "cloud";
+     this._confirmSyncToggle = null;
+     this._error = null;
+@@ -569,6 +613,7 @@ export class PersonalSyncSettings extends MozLitElement {
+   };
+ 
+   _onResetFullRequest = () => {
++    this._resetSelection = this._connectedProviderIds();
+     this._resetMode = "full";
+     this._confirmSyncToggle = null;
+     this._error = null;
+@@ -577,29 +622,55 @@ export class PersonalSyncSettings extends MozLitElement {
+ 
+   _onResetCancel = () => {
+     this._resetMode = null;
++    this._resetSelection = [];
++  };
++
++  _onResetAccountChange = event => {
++    const id = event.target.getAttribute("data-sync-reset-account");
++    const checked = Boolean(event.target.checked);
++    const selected = new Set(this._resetSelection);
++    if (checked) {
++      selected.add(id);
++    } else {
++      selected.delete(id);
++    }
++    this._resetSelection = [...selected];
++  };
++
++  _onResetSelectAllChange = event => {
++    const checked = Boolean(event.target.checked);
++    this._resetSelection = checked ? this._connectedProviderIds() : [];
+   };
+ 
+   _onResetCloudConfirm = () => {
++    const accountIds = this._connectedProviderIds().filter(id =>
++      this._resetSelection.includes(id)
++    );
+     this._run(async () => {
+-      await this._sync.resetCloud();
++      await this._sync.resetCloud({ accountIds });
+       this._recoveryCode = null;
+       this._resetMode = null;
++      this._resetSelection = [];
+       this._showRecovery = false;
+       this._remote = { exists: false };
+       this._error = null;
+       this._notice = {
+         id: "personal-sync-reset-done",
+         fallback:
+-          "Cloud data deleted. Local groups and tabs were not changed. Yandex.Disk is still connected.",
++          "Cloud data deleted on the selected drives. Local groups and tabs were not changed. Cloud drives stay connected.",
+       };
+     });
+   };
+ 
+   _onResetFullConfirm = () => {
++    const accountIds = this._connectedProviderIds().filter(id =>
++      this._resetSelection.includes(id)
++    );
+     this._run(async () => {
+-      const result = await this._sync.fullResetSync();
++      const result = await this._sync.fullResetSync({ accountIds });
+       this._recoveryCode = null;
+       this._resetMode = null;
++      this._resetSelection = [];
+       this._confirmSyncToggle = null;
+       this._showRecovery = false;
+       this._remote = null;
+@@ -608,12 +679,12 @@ export class PersonalSyncSettings extends MozLitElement {
+         ? {
+             id: "personal-sync-full-reset-cloud-done",
+             fallback:
+-              "Sync reset completely. Cloud data deleted, Yandex.Disk disconnected. Local groups and tabs were not changed.",
++              "Sync reset completely. Cloud data deleted on the selected drives and all cloud drives disconnected. Local groups and tabs were not changed.",
+           }
+         : {
+             id: "personal-sync-full-reset-local-done",
+             fallback:
+-              "Local sync data reset and Yandex.Disk disconnected. Cloud data was not deleted because Yandex.Disk was not connected. Local groups and tabs were not changed.",
++              "Local sync data reset and all cloud drives disconnected. Cloud data was not deleted. Local groups and tabs were not changed.",
+           };
+     });
+   };
+@@ -699,7 +770,11 @@ export class PersonalSyncSettings extends MozLitElement {
+ 
+   _renderStatus(status) {
+     const [phaseId] = PHASE_MAP[status.phase] || PHASE_MAP.disabled;
+-    const connected = status.providerConnected;
++    const providerList = status.providers || [];
++    const totalProviders = providerList.length;
++    const connectedProviders = providerList.filter(
++      provider => provider.connected
++    ).length;
+     const lastSync = status.lastSyncAt
+       ? new Date(status.lastSyncAt).toLocaleString()
+       : "";
+@@ -711,9 +786,17 @@ export class PersonalSyncSettings extends MozLitElement {
+         <h2 data-l10n-id="personal-sync-status-title">Status</h2>
+         <div class="sync-status-line sync-status-phase" data-sync-status="phase" data-l10n-id=${phaseId}></div>
+         <div class="sync-status-line" data-sync-status="provider">
+-          <span data-l10n-id="personal-sync-provider-yandex">Yandex.Disk</span>
++          <span data-l10n-id="personal-sync-providers-label">Cloud drives</span>
+           <span aria-hidden="true">·</span>
+-          <span data-l10n-id=${connected ? "personal-sync-provider-connected" : "personal-sync-provider-disconnected"}></span>
++          ${totalProviders <= 1
++            ? html`<span data-l10n-id=${connectedProviders ? "personal-sync-provider-connected" : "personal-sync-provider-disconnected"}></span>`
++            : html`<span
++                data-l10n-id="personal-sync-providers-status-count"
++                data-l10n-args=${JSON.stringify({
++                  connected: connectedProviders,
++                  total: totalProviders,
++                })}
++              ></span>`}
+         </div>
+         <div
+           class="sync-status-line"
+@@ -817,89 +900,158 @@ export class PersonalSyncSettings extends MozLitElement {
+     `;
+   }
+ 
+-  _renderProvider(status) {
+-    const pending = status.oauthPending;
++  _providerRowStatus(status, kind) {
++    const list = (status.providers || []).filter(
++      provider => provider.kind === kind
++    );
++    return list.find(provider => provider.connected) || list[0] || null;
++  }
++
++  _renderProviderRow(status, definition) {
++    const account = this._providerRowStatus(status, definition.id);
++    const connected = Boolean(account?.connected);
++    const error = account?.error || null;
++    const lagging = Boolean(account?.lagging);
++    const pending = Boolean(
++      status.oauthPending &&
++        (!status.oauthProvider || status.oauthProvider === definition.id)
++    );
+     const mode = status.oauthMode;
++    const isYandex = definition.id === "yandex";
++    const actionName = (name, yandexName) =>
++      isYandex ? yandexName : `provider-${name}`;
+     return html`
+-      <section class="sync-section" data-sync-section="provider">
+-        <h2 data-l10n-id="personal-sync-provider-title">Yandex.Disk</h2>
+-        ${!status.providerConnected && !pending
+-          ? html`
+-              <p class="sync-hint" data-l10n-id="personal-sync-yandex-description">
+-                Tab groups, tabs and pinned tabs are synced end-to-end encrypted through your Yandex.Disk app folder.
+-              </p>
+-              <div class="sync-actions">
+-                <button
+-                  type="button"
+-                  class="sync-button primary"
+-                  data-sync-action="yandex-login"
+-                  data-l10n-id="personal-sync-yandex-login"
+-                  ?disabled=${this._busy}
+-                  @click=${this._onYandexLogin}
+-                >Sign in to Yandex.Disk</button>
+-              </div>
+-            `
++      <div class="sync-provider-row" data-sync-provider-row=${definition.id}>
++        <div class="sync-provider-head">
++          <span class="sync-provider-name" data-l10n-id=${definition.labelL10nId}></span>
++          <span
++            class="sync-provider-state"
++            data-l10n-id=${connected
++              ? "personal-sync-provider-connected"
++              : "personal-sync-provider-disconnected"}
++          ></span>
++          ${lagging
++            ? html`<span
++                class="sync-provider-lagging"
++                data-l10n-id="personal-sync-provider-lagging"
++              ></span>`
++            : nothing}
++        </div>
++        ${error
++          ? html`<div
++              class="sync-banner sync-banner-error sync-banner-compact"
++              role="status"
++              data-sync-provider-error=${definition.id}
++              data-l10n-id=${errorInfo(error).id}
++              title=${error.code || ""}
++            ></div>`
+           : nothing}
+         ${pending
+           ? html`
+-              <p class="sync-hint" data-l10n-id=${mode === "loopback" ? "personal-sync-yandex-auth-waiting" : "personal-sync-yandex-auth-fallback"}>
+-                Finish signing in in the opened window. It will close automatically.
+-              </p>
++              <p
++                class="sync-hint"
++                data-l10n-id=${mode === "loopback"
++                  ? definition.authWaitingL10nId
++                  : definition.authFallbackL10nId}
++              ></p>
+               <div class="sync-actions">
+                 <button
+                   type="button"
+                   class="sync-button"
+-                  data-sync-action="yandex-cancel"
+-                  data-l10n-id="personal-sync-yandex-cancel"
++                  data-sync-action=${actionName("cancel", "yandex-cancel")}
++                  data-sync-provider=${definition.id}
++                  data-l10n-id=${definition.cancelAuthL10nId}
+                   ?disabled=${this._busy}
+-                  @click=${this._onYandexCancel}
++                  @click=${this._onProviderCancel}
+                 >Cancel sign-in</button>
+               </div>
+               ${mode === "verification_code"
+                 ? html`
+                     ${this._fieldTemplate({
+-                      labelId: "personal-sync-yandex-code-label",
+-                      labelFallback: "Confirmation code",
+-                      field: "yandex-code",
++                      labelId: definition.codeLabelL10nId,
++                      field: this._codeFieldName(definition.id),
+                       placeholder: "XXXX-XXXX",
+                     })}
+                     <div class="sync-actions">
+                       <button
+                         type="button"
+                         class="sync-button primary"
+-                        data-sync-action="yandex-complete-auth"
+-                        data-l10n-id="personal-sync-yandex-complete-auth"
++                        data-sync-action=${actionName(
++                          "complete-auth",
++                          "yandex-complete-auth"
++                        )}
++                        data-sync-provider=${definition.id}
++                        data-l10n-id=${definition.completeAuthL10nId}
+                         ?disabled=${this._busy}
+-                        @click=${this._onYandexCompleteManual}
++                        @click=${this._onProviderCompleteManual}
+                       >Finish sign-in</button>
+                     </div>
+                   `
+                 : nothing}
+             `
+-          : nothing}
+-        ${status.providerConnected
+-          ? html`
+-              <p class="sync-ok" data-l10n-id="personal-sync-yandex-connected">Yandex.Disk is connected</p>
+-              <div class="sync-actions">
+-                <button
+-                  type="button"
+-                  class="sync-button"
+-                  data-sync-action="yandex-check"
+-                  data-l10n-id="personal-sync-provider-test"
+-                  ?disabled=${this._busy}
+-                  @click=${this._onYandexCheck}
+-                >Check connection</button>
+-                <button
+-                  type="button"
+-                  class="sync-button"
+-                  data-sync-action="yandex-disconnect"
+-                  data-l10n-id="personal-sync-yandex-disconnect"
+-                  ?disabled=${this._busy}
+-                  @click=${this._onYandexDisconnect}
+-                >Disconnect Yandex.Disk</button>
+-              </div>
+-            `
+-          : nothing}
++          : connected
++            ? html`
++                <p class="sync-ok" data-l10n-id=${definition.connectedL10nId}></p>
++                <div class="sync-actions">
++                  <button
++                    type="button"
++                    class="sync-button"
++                    data-sync-action=${actionName("check", "yandex-check")}
++                    data-sync-provider=${definition.id}
++                    data-sync-account=${account?.id || definition.id}
++                    data-l10n-id="personal-sync-provider-test"
++                    ?disabled=${this._busy}
++                    @click=${this._onProviderCheck}
++                  >Check connection</button>
++                  <button
++                    type="button"
++                    class="sync-button"
++                    data-sync-action=${actionName(
++                      "disconnect",
++                      "yandex-disconnect"
++                    )}
++                    data-sync-provider=${definition.id}
++                    data-sync-account=${account?.id || definition.id}
++                    data-l10n-id=${definition.disconnectL10nId}
++                    ?disabled=${this._busy}
++                    @click=${this._onProviderDisconnect}
++                  >Disconnect</button>
++                </div>
++              `
++            : html`
++                <p
++                  class="sync-hint"
++                  data-l10n-id=${definition.descriptionL10nId}
++                ></p>
++                <div class="sync-actions">
++                  <button
++                    type="button"
++                    class="sync-button primary"
++                    data-sync-action=${actionName("login", "yandex-login")}
++                    data-sync-provider=${definition.id}
++                    data-l10n-id=${definition.loginL10nId}
++                    ?disabled=${this._busy}
++                    @click=${this._onProviderLogin}
++                  >Sign in</button>
++                </div>
++              `}
++      </div>
++    `;
++  }
++
++  _renderProvider(status) {
++    const providers = status.availableProviders || [];
++    return html`
++      <section class="sync-section" data-sync-section="provider">
++        <h2 data-l10n-id="personal-sync-provider-title">Cloud drives</h2>
++        <p class="sync-hint" data-l10n-id="personal-sync-providers-hint">
++          Connect one or more cloud drives. All connected drives mirror the same end-to-end encrypted vault, and sync continues through the remaining drives if one is unavailable.
++        </p>
++        <div class="sync-provider-list">
++          ${providers.map(definition =>
++            this._renderProviderRow(status, definition)
++          )}
++        </div>
+       </section>
+     `;
+   }
+@@ -1144,6 +1296,23 @@ export class PersonalSyncSettings extends MozLitElement {
+       resetMode === "cloud"
+         ? "personal-sync-reset-cloud-confirm-message"
+         : "personal-sync-reset-full-confirm-message";
++    const definitions = new Map(
++      (status.availableProviders || []).map(definition => [
++        definition.id,
++        definition,
++      ])
++    );
++    const accounts = (status.providers || []).filter(
++      provider => provider.connected
++    );
++    const selectedIds = new Set(
++      accounts
++        .map(account => account.id)
++        .filter(id => this._resetSelection.includes(id))
++    );
++    const allSelected =
++      accounts.length > 0 && selectedIds.size === accounts.length;
++    const canConfirm = accounts.length === 0 || selectedIds.size > 0;
+     return html`
+       <section class="sync-section" data-sync-section="reset">
+         <h2 data-l10n-id="personal-sync-reset-title">Danger zone</h2>
+@@ -1152,6 +1321,53 @@ export class PersonalSyncSettings extends MozLitElement {
+         </p>
+         ${confirming
+           ? html`
++              ${accounts.length
++                ? html`
++                    <div class="sync-reset-accounts">
++                      <div
++                        class="sync-subheading"
++                        data-l10n-id="personal-sync-reset-drives-title"
++                      >
++                        Drives to clean
++                      </div>
++                      <label class="sync-checkbox-row sync-reset-select-all">
++                        <input
++                          type="checkbox"
++                          data-sync-field="reset-select-all"
++                          .checked=${allSelected}
++                          ?disabled=${this._busy}
++                          @change=${this._onResetSelectAllChange}
++                        />
++                        <span data-l10n-id="personal-sync-reset-select-all"
++                          >Select all</span
++                        >
++                      </label>
++                      ${accounts.map(account => {
++                        const definition = definitions.get(account.kind);
++                        return html`
++                          <label class="sync-checkbox-row sync-reset-account-row">
++                            <input
++                              type="checkbox"
++                              data-sync-reset-account=${account.id}
++                              .checked=${selectedIds.has(account.id)}
++                              ?disabled=${this._busy}
++                              @change=${this._onResetAccountChange}
++                            />
++                            <span
++                              data-l10n-id=${definition?.labelL10nId ||
++                              "personal-sync-provider-yandex"}
++                            ></span>
++                            ${account.id !== account.kind
++                              ? html`<span class="sync-reset-account-id"
++                                  >(${account.id})</span
++                                >`
++                              : nothing}
++                          </label>
++                        `;
++                      })}
++                    </div>
++                  `
++                : nothing}
+               <div
+                 class="sync-banner sync-banner-error"
+                 role="status"
+@@ -1164,7 +1380,7 @@ export class PersonalSyncSettings extends MozLitElement {
+                   class="sync-button danger"
+                   data-sync-action=${confirmAction}
+                   data-l10n-id=${confirmId}
+-                  ?disabled=${this._busy}
++                  ?disabled=${this._busy || !canConfirm}
+                   @click=${resetMode === "cloud"
+                     ? this._onResetCloudConfirm
+                     : this._onResetFullConfirm}
+diff --git a/browser/components/personal/content/personal-sync-store.mjs b/browser/components/personal/content/personal-sync-store.mjs
+index 37b7d04ff407..fe2db386384a 100644
+--- a/browser/components/personal/content/personal-sync-store.mjs
++++ b/browser/components/personal/content/personal-sync-store.mjs
+@@ -26,6 +26,7 @@ const SECRET_REALMS = {
+ export const SYNC_PREFS = {
+   enabled: "browser.personal.sync.enabled",
+   provider: "browser.personal.sync.provider",
++  accounts: "browser.personal.sync.accounts",
+   rememberKey: "browser.personal.sync.rememberKey",
+   iterations: "browser.personal.sync.kdf.iterations",
+   requestTimeoutMs: "browser.personal.sync.requestTimeoutMs",
+@@ -40,6 +41,16 @@ export const SYNC_PREFS = {
+   autoSyncIntervalSeconds: "browser.personal.sync.autoSyncIntervalSeconds",
+ };
+ 
++function secretKey(realm) {
++  const mapped = SECRET_REALMS[realm] || realm;
++  return mapped.startsWith("personal-sync:") ? mapped : `personal-sync:${mapped}`;
++}
++
++function providerSecretRealm(accountId) {
++  const id = String(accountId || "").trim();
++  return id === "yandex" ? "yandex" : `provider:${id}`;
++}
++
+ export const SYNC_CATEGORY_PREFS = Object.freeze({
+   bookmarks: "browser.personal.sync.categories.bookmarks",
+   history: "browser.personal.sync.categories.history",
+@@ -136,10 +147,108 @@ export function getKdfIterations() {
+   return typeof value === "number" && value > 0 ? value : 600000;
+ }
+ 
++function normalizeProviderAccount(value) {
++  if (typeof value === "string") {
++    const kind = value.trim();
++    return kind ? { id: kind, kind } : null;
++  }
++  if (!value || typeof value !== "object" || Array.isArray(value)) {
++    return null;
++  }
++  const kind = String(value.kind || value.id || "").trim();
++  if (!kind) {
++    return null;
++  }
++  const id = String(value.id || kind).trim() || kind;
++  const account = { id, kind };
++  if (value.config && typeof value.config === "object" && !Array.isArray(value.config)) {
++    const config = {};
++    for (const [key, raw] of Object.entries(value.config)) {
++      if (
++        typeof raw === "string" ||
++        typeof raw === "number" ||
++        typeof raw === "boolean"
++      ) {
++        config[key] = raw;
++      }
++    }
++    if (Object.keys(config).length) {
++      account.config = config;
++    }
++  }
++  return account;
++}
++
++export function getSyncAccounts() {
++  let parsed;
++  try {
++    parsed = JSON.parse(prefString(SYNC_PREFS.accounts, "[]") || "[]");
++  } catch (error) {
++    parsed = [];
++  }
++  const accounts = [];
++  const seenIds = new Set();
++  for (const item of Array.isArray(parsed) ? parsed : []) {
++    const account = normalizeProviderAccount(item);
++    if (!account || seenIds.has(account.id)) {
++      continue;
++    }
++    seenIds.add(account.id);
++    accounts.push(account);
++  }
++  return accounts;
++}
++
++function saveSyncAccounts(accounts) {
++  setSyncPrefString(SYNC_PREFS.accounts, JSON.stringify(accounts));
++}
++
++export function addSyncAccount(kind, { id = null, config = null } = {}) {
++  const kindValue = String(kind || "").trim();
++  if (!kindValue) {
++    return null;
++  }
++  const accountId = String(id || kindValue).trim() || kindValue;
++  const existingAccounts = getSyncAccounts();
++  const previous = existingAccounts.find(item => item.id === accountId);
++  const account = normalizeProviderAccount({
++    id: accountId,
++    kind: kindValue,
++    config: config ?? previous?.config ?? null,
++  });
++  if (!account) {
++    return null;
++  }
++  const accounts = existingAccounts.filter(item => item.id !== accountId);
++  accounts.push(account);
++  saveSyncAccounts(accounts);
++  return account;
++}
++
++export function removeSyncAccount(accountId) {
++  const id = String(accountId || "").trim();
++  if (!id) {
++    return false;
++  }
++  const accounts = getSyncAccounts();
++  const filtered = accounts.filter(account => account.id !== id);
++  if (filtered.length === accounts.length) {
++    return false;
++  }
++  saveSyncAccounts(filtered);
++  return true;
++}
++
++export function getSyncAccountByKind(kind) {
++  const id = String(kind || "").trim();
++  return getSyncAccounts().find(account => account.kind === id) || null;
++}
++
+ export function getSyncPrefs() {
+   return {
+     enabled: prefBool(SYNC_PREFS.enabled, false),
+     provider: prefString(SYNC_PREFS.provider, "yandex") || "yandex",
++    accounts: getSyncAccounts(),
+     rememberKey: prefBool(SYNC_PREFS.rememberKey, true),
+     iterations: getKdfIterations(),
+     requestTimeoutMs: Math.max(
+@@ -274,11 +383,11 @@ export class PersonalSyncStore {
+     return this._writeChain;
+   }
+ 
+-  async #findLogins(realm) {
++  async #findLogins(realmKey) {
+     try {
+       return await Services.logins.searchLoginsAsync({
+         origin: LOGIN_ORIGIN,
+-        httpRealm: realm,
++        httpRealm: realmKey,
+       });
+     } catch (error) {
+       console.error("PersonalSync: Login Manager search failed", error);
+@@ -287,19 +396,19 @@ export class PersonalSyncStore {
+   }
+ 
+   async getSecret(realm) {
+-    const key = SECRET_REALMS[realm] || realm;
++    const key = secretKey(realm);
+     const logins = await this.#findLogins(key);
+     return logins.length ? logins[0].password ?? "" : null;
+   }
+ 
+   async hasSecret(realm) {
+-    const key = SECRET_REALMS[realm] || realm;
++    const key = secretKey(realm);
+     const logins = await this.#findLogins(key);
+     return logins.length > 0;
+   }
+ 
+   async setSecret(realm, username, secret) {
+-    const key = SECRET_REALMS[realm] || realm;
++    const key = secretKey(realm);
+     await this.removeSecret(key);
+     const login = Cc["@mozilla.org/login-manager/loginInfo;1"].createInstance(
+       Ci.nsILoginInfo
+@@ -321,7 +430,7 @@ export class PersonalSyncStore {
+   }
+ 
+   async removeSecret(realm) {
+-    const key = SECRET_REALMS[realm] || realm;
++    const key = secretKey(realm);
+     const logins = await this.#findLogins(key);
+     for (const login of logins) {
+       try {
+@@ -332,8 +441,8 @@ export class PersonalSyncStore {
+     }
+   }
+ 
+-  async getYandexToken() {
+-    const raw = await this.getSecret("yandex");
++  async getProviderToken(accountId) {
++    const raw = await this.getSecret(providerSecretRealm(accountId));
+     if (!raw) {
+       return null;
+     }
+@@ -345,12 +454,28 @@ export class PersonalSyncStore {
+     }
+   }
+ 
++  async setProviderToken(accountId, token) {
++    await this.setSecret(
++      providerSecretRealm(accountId),
++      token.clientId || accountId,
++      JSON.stringify(token)
++    );
++  }
++
++  async clearProviderToken(accountId) {
++    await this.removeSecret(providerSecretRealm(accountId));
++  }
++
++  async getYandexToken() {
++    return this.getProviderToken("yandex");
++  }
++
+   async setYandexToken(token) {
+-    await this.setSecret("yandex", token.clientId || "yandex", JSON.stringify(token));
++    await this.setProviderToken("yandex", token);
+   }
+ 
+   async clearYandexToken() {
+-    await this.removeSecret("yandex");
++    await this.clearProviderToken("yandex");
+   }
+ 
+   async getRememberedMasterKey() {
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 178625849ed6..d2201d7ac50c 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -41,9 +41,12 @@ import {
+   PersonalSyncStore,
+   SYNC_CATEGORY_PREFS,
+   SYNC_PREFS,
++  addSyncAccount,
+   getKdfIterations,
++  getSyncAccounts,
+   getSyncCategoryEnabled,
+   getSyncPrefs,
++  removeSyncAccount,
+   setSyncPrefBool,
+ } from "chrome://browser/content/personal/personal-sync-store.mjs";
+ import {
+@@ -56,10 +59,19 @@ import {
+   normalizeCategoryDocument,
+   normalizeRecordMap,
+   parseCategoryFileName,
++  recordsForShard,
+   sameRecordMap,
+   shardForId,
+   splitRecordsByShard,
+ } from "chrome://browser/content/personal/personal-sync-records.mjs";
++import {
++  chooseCanonicalVault,
++  mergeRemoteCategoryRecords,
++  mergeRemoteContainerMaps,
++  mergeRemoteGroupMaps,
++  normalizeLegacyProviderCache,
++  normalizeProviderCache,
++} from "chrome://browser/content/personal/personal-sync-multi.mjs";
+ import { createBookmarksAdapter } from "chrome://browser/content/personal/personal-sync-bookmarks.mjs";
+ import { createHistoryAdapter } from "chrome://browser/content/personal/personal-sync-history.mjs";
+ import { createPasswordsAdapter } from "chrome://browser/content/personal/personal-sync-passwords.mjs";
+@@ -69,7 +81,10 @@ import {
+   isSyncablePrefName,
+ } from "chrome://browser/content/personal/personal-sync-prefs.mjs";
+ import { createAddonsAdapter } from "chrome://browser/content/personal/personal-sync-addons.mjs";
+-import { getSyncProvider } from "chrome://browser/content/personal/personal-sync-providers.mjs";
++import {
++  SYNC_PROVIDERS,
++  getSyncProviderByKind,
++} from "chrome://browser/content/personal/personal-sync-providers.mjs";
+ 
+ const { PlacesUtils } = ChromeUtils.importESModule(
+   "resource://gre/modules/PlacesUtils.sys.mjs"
+@@ -98,7 +113,7 @@ const CONTAINER_AAD_PREFIX = "personal-sync/containers/v1/";
+ const CATEGORY_AAD_PREFIX = "personal-sync/";
+ const CATEGORIES_SHADOW_FILE = "personal-sync-categories.enc.json";
+ const CATEGORIES_SHADOW_AAD = "personal-sync/shadow/v1";
+-const SHADOW_VERSION = 2;
++const SHADOW_VERSION = 3;
+ const SYNC_NETWORK_CONCURRENCY = 4;
+ const FOCUS_SYNC_MIN_INTERVAL_MS = 15000;
+ const FULL_LOCAL_SCAN_INTERVAL_MS = 5 * 60 * 1000;
+@@ -141,28 +156,6 @@ function utf8ByteLength(text) {
+   return UTF8_ENCODER.encode(String(text)).length;
+ }
+ 
+-function normalizeCachedObjectMap(value) {
+-  if (!value || typeof value !== "object" || Array.isArray(value)) {
+-    return {};
+-  }
+-  const result = {};
+-  for (const [id, entry] of Object.entries(value)) {
+-    if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) {
+-      continue;
+-    }
+-    result[id] = {
+-      md5: typeof entry.md5 === "string" && entry.md5 ? entry.md5 : null,
+-      modified: entry.modified || 0,
+-      size: Number(entry.size) || 0,
+-      record:
+-        entry.record && typeof entry.record === "object" && !Array.isArray(entry.record)
+-          ? entry.record
+-          : null,
+-    };
+-  }
+-  return result;
+-}
+-
+ async function runWithConcurrency(items, limit, worker) {
+   const list = Array.isArray(items) ? items : [];
+   if (!list.length) {
+@@ -239,9 +232,12 @@ export class PersonalSync {
+     this._initialTimer = 0;
+     this._periodicTimer = 0;
+     this._providerConnected = false;
++    this._providerConnectedMap = new Map();
++    this._providerErrors = new Map();
+     this._lastError = null;
+     this._oauthPending = null;
+     this._authFlow = null;
++    this._authFlowKind = null;
+     this._pendingNotice = null;
+     this._ownerWindow = window;
+     this._listeners = new Set();
+@@ -356,6 +352,7 @@ export class PersonalSync {
+       await this.store.loadState();
+       this.#attachWindowListeners();
+       this.#attachDataObservers();
++      await this.#migrateLegacyAccounts();
+       await this.#refreshProviderInfo();
+ 
+       const prefs = getSyncPrefs();
+@@ -647,6 +644,7 @@ export class PersonalSync {
+     this.#cancelAuthFlow();
+     this._authFlow?.destroy();
+     this._authFlow = null;
++    this._authFlowKind = null;
+     this.#detachWindowListeners();
+     this.#detachDataObservers();
+     this._listeners.clear();
+@@ -789,11 +787,15 @@ export class PersonalSync {
+       paused,
+       provider: prefs.provider,
+       providerConnected: Boolean(this._providerConnected),
++      providers: this.#getProviderStatuses(),
++      availableProviders: SYNC_PROVIDERS.map(provider => ({ ...provider })),
+       hasVault,
+       unlocked,
+       rememberKey: prefs.rememberKey,
+       oauthPending: Boolean(this._oauthPending),
+       oauthMode: this._oauthPending?.mode || null,
++      oauthProvider: this._oauthPending?.provider || null,
++      oauthAccountId: this._oauthPending?.accountId || null,
+       lastSyncAt: this.state?.lastSyncAt || 0,
+       lastError: this._lastError || this.state?.lastError || null,
+       syncing: Boolean(this._syncRunning),
+@@ -809,10 +811,7 @@ export class PersonalSync {
+     return {
+       version: SHADOW_VERSION,
+       categories: {},
+-      remoteFiles: {},
+-      vault: null,
+-      remoteGroups: {},
+-      remoteContainers: {},
++      providers: {},
+     };
+   }
+ 
+@@ -858,7 +857,9 @@ export class PersonalSync {
+           CATEGORIES_SHADOW_AAD
+         );
+         if (
+-          (decrypted?.version === 1 || decrypted?.version === SHADOW_VERSION) &&
++          (decrypted?.version === 1 ||
++            decrypted?.version === 2 ||
++            decrypted?.version === SHADOW_VERSION) &&
+           decrypted.categories &&
+           typeof decrypted.categories === "object" &&
+           !Array.isArray(decrypted.categories)
+@@ -881,33 +882,37 @@ export class PersonalSync {
+                 : [],
+             };
+           }
+-          let vault = null;
++          const providers = {};
+           if (
+-            decrypted.vault &&
+-            typeof decrypted.vault === "object" &&
+-            typeof decrypted.vault.md5 === "string" &&
+-            decrypted.vault.md5
++            decrypted.providers &&
++            typeof decrypted.providers === "object" &&
++            !Array.isArray(decrypted.providers)
+           ) {
+-            vault = {
+-              md5: decrypted.vault.md5,
+-              modified: decrypted.vault.modified || 0,
+-              size: Number(decrypted.vault.size) || 0,
+-            };
++            for (const [accountId, cache] of Object.entries(
++              decrypted.providers
++            )) {
++              if (!accountId) {
++                continue;
++              }
++              providers[accountId] = normalizeProviderCache(cache);
++            }
++          }
++          const hasLegacyFields =
++            decrypted.remoteFiles !== undefined ||
++            decrypted.vault !== undefined ||
++            decrypted.remoteGroups !== undefined ||
++            decrypted.remoteContainers !== undefined;
++          if (
++            !Object.keys(providers).length &&
++            (decrypted.version <= 2 || hasLegacyFields)
++          ) {
++            providers[this.#getLegacyProviderAccountId()] =
++              normalizeLegacyProviderCache(decrypted);
+           }
+           shadow = {
+             version: SHADOW_VERSION,
+             categories,
+-            remoteFiles:
+-              decrypted.remoteFiles &&
+-              typeof decrypted.remoteFiles === "object" &&
+-              !Array.isArray(decrypted.remoteFiles)
+-                ? decrypted.remoteFiles
+-                : {},
+-            vault,
+-            remoteGroups: normalizeCachedObjectMap(decrypted.remoteGroups),
+-            remoteContainers: normalizeCachedObjectMap(
+-              decrypted.remoteContainers
+-            ),
++            providers,
+           };
+         }
+       } catch (error) {
+@@ -1047,57 +1052,232 @@ export class PersonalSync {
+     return this.getStatus();
+   }
+ 
+-  #getProviderDefinition(prefs = getSyncPrefs()) {
+-    return getSyncProvider(prefs);
++  #getProviderDefinitionByKind(kind) {
++    return getSyncProviderByKind(kind);
+   }
+ 
+-  #isIgnoredResetError(code) {
++  #isIgnoredResetErrorForKind(kind, code) {
+     try {
+-      return this.#getProviderDefinition().isIgnoredResetError(code);
++      return this.#getProviderDefinitionByKind(kind).isIgnoredResetError(code);
+     } catch (error) {
+       return false;
+     }
+   }
+ 
+-  async #refreshProviderInfo() {
+-    let connected = false;
++  async #migrateLegacyAccounts() {
++    if (getSyncAccounts().length) {
++      return;
++    }
+     try {
+       const prefs = getSyncPrefs();
+-      const provider = this.#getProviderDefinition(prefs);
+-      connected = await provider.isConnected({ prefs, store: this.store });
++      const kind = prefs.provider || "yandex";
++      const token = await this.store.getProviderToken(kind);
++      if (token) {
++        addSyncAccount(kind, { id: kind });
++      }
+     } catch (error) {
+-      connected = false;
++      // Ignore migration failures; the user can reconnect manually.
+     }
+-    this._providerConnected = connected;
+   }
+ 
+-  async #createProvider() {
++  #getLegacyProviderAccountId() {
+     const prefs = getSyncPrefs();
+-    const provider = this.#getProviderDefinition(prefs);
+-    return provider.createInstance({ prefs, store: this.store });
++    const kind = prefs.provider || "yandex";
++    const accounts = prefs.accounts || [];
++    const match =
++      accounts.find(account => account.kind === kind) || accounts[0] || null;
++    return match?.id || kind;
+   }
+ 
+-  async testProviderConnection() {
+-    try {
+-      const provider = await this.#createProvider();
+-      await provider.testConnection();
+-      this._providerConnected = true;
+-      await this.store.saveState();
+-      this.#emit();
+-      return true;
+-    } catch (error) {
+-      throw normalizeError(error, "provider-connection-failed");
++  #getProviderCache(accountId) {
++    if (!this._categoriesShadow) {
++      return null;
++    }
++    const providers = (this._categoriesShadow.providers ||= {});
++    let cache = providers[accountId];
++    if (!cache || typeof cache !== "object") {
++      cache = {};
++      providers[accountId] = cache;
++    }
++    if (
++      !cache.files ||
++      typeof cache.files !== "object" ||
++      Array.isArray(cache.files)
++    ) {
++      cache.files = {};
++    }
++    if (
++      !cache.groups ||
++      typeof cache.groups !== "object" ||
++      Array.isArray(cache.groups)
++    ) {
++      cache.groups = {};
++    }
++    if (
++      !cache.containers ||
++      typeof cache.containers !== "object" ||
++      Array.isArray(cache.containers)
++    ) {
++      cache.containers = {};
++    }
++    if (cache.vault === undefined) {
++      cache.vault = null;
++    }
++    cache.lagging = Boolean(cache.lagging);
++    cache.initialized = Boolean(cache.initialized);
++    return cache;
++  }
++
++  #getProviderStatuses() {
++    const prefs = getSyncPrefs();
++    const accounts = prefs.accounts || [];
++    return accounts.map(account => ({
++      id: account.id,
++      kind: account.kind,
++      connected: Boolean(this._providerConnectedMap.get(account.id)),
++      error: this._providerErrors.get(account.id) || null,
++      lagging: Boolean(
++        this._categoriesShadow?.providers?.[account.id]?.lagging
++      ),
++    }));
++  }
++
++  #setProviderError(accountId, error, fallback = "sync-error") {
++    const normalized = normalizeError(error, fallback);
++    this._providerErrors.set(accountId, {
++      code: normalized.code,
++      message: normalized.details || normalized.message || "",
++      at: Date.now(),
++    });
++    return normalized;
++  }
++
++  #clearProviderError(accountId) {
++    this._providerErrors.delete(accountId);
++  }
++
++  async #refreshProviderInfo() {
++    await this.#migrateLegacyAccounts();
++    const prefs = getSyncPrefs();
++    const connectedMap = new Map();
++    for (const account of prefs.accounts || []) {
++      let connected = false;
++      try {
++        const definition = this.#getProviderDefinitionByKind(account.kind);
++        connected = await definition.isConnected({
++          prefs,
++          store: this.store,
++          account,
++          accountId: account.id,
++        });
++      } catch (error) {
++        connected = false;
++      }
++      connectedMap.set(account.id, connected);
++    }
++    this._providerConnectedMap = connectedMap;
++    const values = Array.from(connectedMap.values());
++    this._providerConnected = values.some(Boolean);
++  }
++
++  async #getAccountContexts() {
++    await this.#migrateLegacyAccounts();
++    const prefs = getSyncPrefs();
++    const contexts = [];
++    for (const account of prefs.accounts || []) {
++      let provider = null;
++      let error = null;
++      try {
++        const definition = this.#getProviderDefinitionByKind(account.kind);
++        provider = await definition.createInstance({
++          prefs,
++          store: this.store,
++          account,
++          accountId: account.id,
++        });
++      } catch (caught) {
++        error = normalizeError(caught, "provider-not-connected");
++      }
++      contexts.push({
++        account,
++        accountId: account.id,
++        kind: account.kind,
++        provider,
++        error,
++        failed: Boolean(error),
++      });
++    }
++    return contexts;
++  }
++
++  async testProviderConnection(accountId = null) {
++    const prefs = getSyncPrefs();
++    const accounts = prefs.accounts || [];
++    let targets;
++    if (accountId === null || accountId === undefined) {
++      targets = accounts;
++    } else {
++      const wanted = String(accountId);
++      const byId = accounts.filter(account => account.id === wanted);
++      targets = byId.length
++        ? byId
++        : accounts.filter(account => account.kind === wanted);
++    }
++    if (!targets.length) {
++      throw makeError("provider-not-connected");
++    }
++    let firstError = null;
++    let successCount = 0;
++    for (const account of targets) {
++      try {
++        const definition = this.#getProviderDefinitionByKind(account.kind);
++        const provider = await definition.createInstance({
++          prefs,
++          store: this.store,
++          account,
++          accountId: account.id,
++        });
++        await provider.testConnection();
++        successCount++;
++        this._providerConnectedMap.set(account.id, true);
++        this.#clearProviderError(account.id);
++      } catch (error) {
++        const normalized = this.#setProviderError(
++          account.id,
++          error,
++          "provider-connection-failed"
++        );
++        this._providerConnectedMap.set(account.id, false);
++        if (!firstError) {
++          firstError = normalized;
++        }
++      }
++    }
++    this._providerConnected = Array.from(
++      this._providerConnectedMap.values()
++    ).some(Boolean);
++    await this.store.saveState();
++    this.#emit();
++    if (accountId !== null && accountId !== undefined && firstError) {
++      throw firstError;
+     }
++    if (!successCount) {
++      throw firstError || makeError("provider-connection-failed");
++    }
++    return true;
+   }
+ 
+-  #ensureAuthFlow() {
+-    if (!this._authFlow) {
+-      const provider = this.#getProviderDefinition();
++  #ensureAuthFlow(kind = null) {
++    const flowKind = String(kind || getSyncPrefs().provider || "yandex");
++    if (!this._authFlow || this._authFlowKind !== flowKind) {
++      this._authFlow?.destroy();
++      const provider = this.#getProviderDefinitionByKind(flowKind);
+       this._authFlow = provider.createAuthFlow({
+         onCode: code => this.#handleAuthFlowCode(code),
+         onError: error => this.#handleAuthFlowError(error),
+         onCancel: () => this.#handleAuthFlowCancelled(),
+       });
++      this._authFlowKind = flowKind;
+     }
+     return this._authFlow;
+   }
+@@ -1141,12 +1321,52 @@ export class PersonalSync {
+     }
+   }
+ 
+-  async beginProviderAuth({ clientId, redirectUri } = {}) {
++  #resolveAccounts(selector = null) {
++    const prefs = getSyncPrefs();
++    const accounts = prefs.accounts || [];
++    if (selector === null || selector === undefined) {
++      return accounts.slice();
++    }
++    const list = Array.isArray(selector) ? selector : [selector];
++    const wanted = new Set();
++    for (const value of list) {
++      const text = String(value ?? "").trim();
++      if (text) {
++        wanted.add(text);
++      }
++    }
++    const byId = accounts.filter(account => wanted.has(account.id));
++    if (byId.length) {
++      return byId;
++    }
++    return accounts.filter(account => wanted.has(account.kind));
++  }
++
++  async beginProviderAuth({
++    clientId,
++    redirectUri,
++    provider = null,
++    accountId = null,
++  } = {}) {
+     const prefs = getSyncPrefs();
+-    const provider = this.#getProviderDefinition(prefs);
+-    const start = provider.prepareAuthStart({ prefs, clientId, redirectUri });
++    const kind = String(provider || prefs.provider || "yandex").trim();
++    const definition = this.#getProviderDefinitionByKind(kind);
++    const accounts = prefs.accounts || [];
++    const existing = accountId
++      ? accounts.find(account => account.id === String(accountId))
++      : accounts.find(account => account.kind === kind);
++    const account = existing || {
++      id: String(accountId || kind).trim() || kind,
++      kind,
++    };
++    const start = definition.prepareAuthStart({
++      prefs,
++      clientId,
++      redirectUri,
++      account,
++    });
+     this.#cancelAuthFlow({ notify: false });
+-    const flow = this.#ensureAuthFlow();
++    const flow = this.#ensureAuthFlow(kind);
+     let started;
+     try {
+       started = await flow.start(start);
+@@ -1154,6 +1374,9 @@ export class PersonalSync {
+       throw normalizeError(error, "yandex-popup-failed");
+     }
+     this._oauthPending = {
++      provider: kind,
++      kind,
++      accountId: account.id,
+       clientId: start.clientId,
+       verifier: started.verifier || flow.pending?.verifier || null,
+       state: started.state,
+@@ -1172,11 +1395,11 @@ export class PersonalSync {
+   }
+ 
+   async beginYandexAuth(options = {}) {
+-    return this.beginProviderAuth(options);
++    return this.beginProviderAuth({ ...options, provider: "yandex" });
+   }
+ 
+   async openYandexAuthWindow(options = {}) {
+-    return this.beginProviderAuth(options);
++    return this.beginProviderAuth({ ...options, provider: "yandex" });
+   }
+ 
+   async completeProviderAuth(code) {
+@@ -1184,16 +1407,24 @@ export class PersonalSync {
+     if (!pending) {
+       throw makeError("oauth-not-started");
+     }
+-    const flow = this.#ensureAuthFlow();
++    const kind = String(
++      pending.provider || pending.kind || getSyncPrefs().provider || "yandex"
++    );
++    const definition = this.#getProviderDefinitionByKind(kind);
++    const accountId = String(pending.accountId || kind).trim() || kind;
++    const flow = this.#ensureAuthFlow(kind);
+     const verifier = pending.verifier || flow.pending?.verifier || null;
+     const prefs = getSyncPrefs();
+-    const provider = this.#getProviderDefinition(prefs);
++    const existing =
++      (prefs.accounts || []).find(account => account.id === accountId) || null;
++    const account = existing || { id: accountId, kind };
+     let token;
+     try {
+-      token = await provider.exchangeCode({
++      token = await definition.exchangeCode({
+         code,
+         pending: { ...pending, verifier },
+         prefs,
++        account,
+       });
+     } catch (error) {
+       if (pending.mode === "loopback") {
+@@ -1203,11 +1434,20 @@ export class PersonalSync {
+       this.#emit();
+       throw normalizeError(error, "yandex-token-failed");
+     }
+-    await provider.saveToken({ store: this.store, token });
++    const savedAccount =
++      addSyncAccount(kind, { id: accountId }) || account;
++    await definition.saveToken({
++      store: this.store,
++      token,
++      account: savedAccount,
++      accountId,
++    });
+     this._oauthPending = null;
+-    this._providerConnected = true;
++    this._providerConnectedMap.set(accountId, true);
++    this.#clearProviderError(accountId);
+     this._lastError = null;
+     flow.closePopup();
++    await this.#refreshProviderInfo();
+     this.#emit();
+     return true;
+   }
+@@ -1228,38 +1468,134 @@ export class PersonalSync {
+     return this.cancelProviderAuth();
+   }
+ 
+-  async disconnectProvider() {
++  async disconnectProvider(accountId = null) {
+     this.#cancelAuthFlow({ notify: false });
+     const prefs = getSyncPrefs();
+-    const provider = this.#getProviderDefinition(prefs);
+-    await provider.clearCredentials({ store: this.store });
+-    this._oauthPending = null;
++    const targets = this.#resolveAccounts(accountId);
++    if (!targets.length && (accountId === null || accountId === undefined)) {
++      const kind = prefs.provider || "yandex";
++      try {
++        const definition = this.#getProviderDefinitionByKind(kind);
++        const account = { id: kind, kind };
++        await definition.clearCredentials({
++          store: this.store,
++          account,
++          accountId: kind,
++        });
++      } catch (error) {
++        console.error("PersonalSync: cannot clear provider credentials", error);
++      }
++      await this.#refreshProviderInfo();
++      this.#emit();
++      return;
++    }
++    let shadowChanged = false;
++    for (const account of targets) {
++      try {
++        const definition = this.#getProviderDefinitionByKind(account.kind);
++        await definition.clearCredentials({
++          store: this.store,
++          account,
++          accountId: account.id,
++        });
++      } catch (error) {
++        console.error("PersonalSync: cannot clear provider credentials", error);
++      }
++      removeSyncAccount(account.id);
++      this._providerConnectedMap.delete(account.id);
++      this._providerErrors.delete(account.id);
++      if (this._categoriesShadow?.providers?.[account.id]) {
++        delete this._categoriesShadow.providers[account.id];
++        shadowChanged = true;
++      }
++    }
++    if (
++      this._oauthPending &&
++      (accountId === null ||
++        accountId === undefined ||
++        targets.some(account => account.id === this._oauthPending.accountId))
++    ) {
++      this._oauthPending = null;
++    }
++    if (shadowChanged) {
++      await this.#saveCategoriesShadow();
++    }
+     await this.#refreshProviderInfo();
+     this.#emit();
+   }
+ 
+   async disconnectYandex() {
+-    return this.disconnectProvider();
++    return this.disconnectProvider("yandex");
+   }
+ 
+-  async checkRemoteVault() {
++  async checkRemoteVault(accountId = null) {
+     if (!this.active) {
+       return { exists: false };
+     }
+-    let provider;
+-    try {
+-      provider = await this.#createProvider();
+-    } catch (error) {
+-      throw normalizeError(error, "provider-not-connected");
++    const contexts = await this.#getAccountContexts();
++    let targets;
++    if (accountId === null || accountId === undefined) {
++      targets = contexts.filter(context => context.provider);
++    } else {
++      const wanted = String(accountId);
++      const byId = contexts.filter(
++        context => context.provider && context.accountId === wanted
++      );
++      targets = byId.length
++        ? byId
++        : contexts.filter(
++            context => context.provider && context.kind === wanted
++          );
+     }
+-    let text;
+-    try {
+-      text = await provider.getText(VAULT_FILE);
+-    } catch (error) {
+-      throw normalizeError(error, "remote-check-failed");
++    if (!targets.length) {
++      const failed = contexts.find(context => context.error);
++      throw normalizeError(
++        failed?.error || makeError("provider-not-connected"),
++        "provider-not-connected"
++      );
++    }
++    const vaults = [];
++    let firstError = null;
++    let emptyCount = 0;
++    for (const target of targets) {
++      let text;
++      try {
++        text = await target.provider.getText(VAULT_FILE);
++      } catch (error) {
++        const normalized = normalizeError(error, "remote-check-failed");
++        if (!firstError) {
++          firstError = normalized;
++        }
++        continue;
++      }
++      if (text === null) {
++        emptyCount++;
++        continue;
++      }
++      let remoteVault;
++      try {
++        remoteVault = JSON.parse(text);
++      } catch (error) {
++        const normalized = makeError("invalid-remote-vault");
++        if (!firstError) {
++          firstError = normalized;
++        }
++        continue;
++      }
++      if (!isValidRemoteVault(remoteVault)) {
++        const normalized = makeError("invalid-remote-vault");
++        if (!firstError) {
++          firstError = normalized;
++        }
++        continue;
++      }
++      vaults.push(remoteVault);
+     }
+-    if (text === null) {
+-      if (this.state?.vault) {
++    if (!vaults.length) {
++      if (firstError) {
++        throw firstError;
++      }
++      if (this.state?.vault && emptyCount === targets.length) {
+         const wasEnabled = getSyncPrefs().enabled;
+         await this.#clearLocalSyncState({ removeCloudAttrs: true });
+         if (wasEnabled) {
+@@ -1278,29 +1614,44 @@ export class PersonalSync {
+       }
+       return { exists: false };
+     }
+-    let remoteVault;
+-    try {
+-      remoteVault = JSON.parse(text);
+-    } catch (error) {
+-      throw makeError("invalid-remote-vault");
+-    }
+-    if (!isValidRemoteVault(remoteVault)) {
+-      throw makeError("invalid-remote-vault");
+-    }
+     const local = this.state?.vault || null;
+-    if (local && local.vaultId !== remoteVault.vaultId) {
++    if (local) {
++      const matching = vaults.filter(
++        remoteVault => remoteVault.vaultId === local.vaultId
++      );
++      if (!matching.length) {
++        return {
++          exists: true,
++          vaultId: vaults[0].vaultId,
++          conflict: true,
++        };
++      }
++      const chosen = chooseCanonicalVault(local, matching);
++      if (chosen.changed && chosen.vault) {
++        this.state.vault = chosen.vault;
++        await this.store.saveState();
++      }
++      this.#emit();
++      return { exists: true, vaultId: local.vaultId, conflict: false };
++    }
++    const ids = new Set(vaults.map(vault => vault.vaultId));
++    if (ids.size > 1) {
+       return {
+         exists: true,
+-        vaultId: remoteVault.vaultId,
++        vaultId: vaults[0].vaultId,
+         conflict: true,
+       };
+     }
+-    if (!local || JSON.stringify(local) !== JSON.stringify(remoteVault)) {
+-      this.state.vault = remoteVault;
+-      await this.store.saveState();
++    let chosen = vaults[0];
++    for (const candidate of vaults.slice(1)) {
++      if ((Number(candidate.updatedAt) || 0) > (Number(chosen.updatedAt) || 0)) {
++        chosen = candidate;
++      }
+     }
++    this.state.vault = chosen;
++    await this.store.saveState();
+     this.#emit();
+-    return { exists: true, vaultId: remoteVault.vaultId, conflict: false };
++    return { exists: true, vaultId: chosen.vaultId, conflict: false };
+   }
+ 
+   markGroupsCloudByDefault() {
+@@ -1399,20 +1750,39 @@ export class PersonalSync {
+     if (String(passphrase).length < MIN_PASSPHRASE_LENGTH) {
+       throw makeError("passphrase-too-short");
+     }
+-    let provider;
+-    try {
+-      provider = await this.#createProvider();
+-    } catch (error) {
+-      throw normalizeError(error, "provider-not-connected");
++    const contexts = await this.#getAccountContexts();
++    const connected = contexts.filter(context => context.provider);
++    if (!connected.length) {
++      const failed = contexts.find(context => context.error);
++      throw normalizeError(
++        failed?.error || makeError("provider-not-connected"),
++        "provider-not-connected"
++      );
+     }
+-    let existing;
+-    try {
+-      existing = await provider.getText(VAULT_FILE);
+-    } catch (error) {
+-      throw normalizeError(error, "remote-check-failed");
++    const reachable = [];
++    let firstCheckError = null;
++    for (const context of connected) {
++      let existing;
++      try {
++        existing = await context.provider.getText(VAULT_FILE);
++      } catch (error) {
++        const normalized = this.#setProviderError(
++          context.accountId,
++          error,
++          "remote-check-failed"
++        );
++        if (!firstCheckError) {
++          firstCheckError = normalized;
++        }
++        continue;
++      }
++      if (existing !== null) {
++        throw makeError("vault-already-exists");
++      }
++      reachable.push(context);
+     }
+-    if (existing !== null) {
+-      throw makeError("vault-already-exists");
++    if (!reachable.length) {
++      throw firstCheckError || makeError("provider-not-connected");
+     }
+     if (rememberKey !== null) {
+       setSyncPrefBool(SYNC_PREFS.rememberKey, Boolean(rememberKey));
+@@ -1426,10 +1796,34 @@ export class PersonalSync {
+       throw normalizeError(error, "vault-create-failed");
+     }
+     const vaultText = JSON.stringify(created.vault);
+-    try {
+-      await provider.putText(VAULT_FILE, vaultText);
+-    } catch (error) {
+-      throw normalizeError(error, "vault-upload-failed");
++    const vaultMd5 = md5Hex(vaultText);
++    const uploadedIds = new Set();
++    const uploadErrors = new Map();
++    await Promise.all(
++      reachable.map(async context => {
++        try {
++          await context.provider.putText(VAULT_FILE, vaultText);
++          uploadedIds.add(context.accountId);
++        } catch (error) {
++          const normalized = this.#setProviderError(
++            context.accountId,
++            error,
++            "vault-upload-failed"
++          );
++          uploadErrors.set(context.accountId, {
++            code: normalized.code,
++            message: normalized.details || normalized.message || "",
++            at: Date.now(),
++          });
++        }
++      })
++    );
++    if (!uploadedIds.size) {
++      const firstUploadError =
++        uploadErrors.values().next().value || null;
++      throw makeError(
++        firstUploadError?.code || "vault-upload-failed"
++      );
+     }
+     this.state.vault = created.vault;
+     this.state.groups = {};
+@@ -1446,11 +1840,33 @@ export class PersonalSync {
+       "shadow"
+     );
+     this._categoriesShadow = this.#emptyCategoriesShadow();
+-    this._categoriesShadow.vault = {
+-      md5: md5Hex(vaultText),
+-      modified: Date.now(),
+-      size: utf8ByteLength(vaultText),
+-    };
++    for (const context of connected) {
++      const uploaded = uploadedIds.has(context.accountId);
++      this._categoriesShadow.providers[context.accountId] = {
++        vault: uploaded
++          ? {
++              md5: vaultMd5,
++              modified: Date.now(),
++              size: utf8ByteLength(vaultText),
++            }
++          : null,
++        files: {},
++        groups: {},
++        containers: {},
++        lagging: !uploaded,
++        initialized: false,
++      };
++      if (!uploaded && !this._providerErrors.has(context.accountId)) {
++        this._providerErrors.set(
++          context.accountId,
++          uploadErrors.get(context.accountId) || {
++            code: "provider-not-connected",
++            message: "",
++            at: Date.now(),
++          }
++        );
++      }
++    }
+     this._categoriesLoaded = true;
+     this._categoryKeys.clear();
+     this._categoryErrors = {};
+@@ -1561,34 +1977,89 @@ export class PersonalSync {
+     if (String(newPassphrase).length < MIN_PASSPHRASE_LENGTH) {
+       throw makeError("passphrase-too-short");
+     }
+-    let provider;
+-    try {
+-      provider = await this.#createProvider();
+-    } catch (error) {
+-      throw normalizeError(error, "provider-not-connected");
+-    }
+-    let remoteText;
+-    try {
+-      remoteText = await provider.getText(VAULT_FILE);
+-    } catch (error) {
+-      throw normalizeError(error, "remote-check-failed");
+-    }
+-    if (remoteText === null) {
+-      await this.#disableAfterRemoteReset();
+-      throw makeError("cloud-reset");
+-    }
+-    let remoteVault;
+-    try {
+-      remoteVault = JSON.parse(remoteText);
+-    } catch (error) {
+-      throw makeError("invalid-remote-vault");
++    const contexts = await this.#getAccountContexts();
++    const connected = contexts.filter(context => context.provider);
++    if (!connected.length) {
++      const failed = contexts.find(context => context.error);
++      throw normalizeError(
++        failed?.error || makeError("provider-not-connected"),
++        "provider-not-connected"
++      );
+     }
+-    if (!isValidRemoteVault(remoteVault)) {
+-      throw makeError("invalid-remote-vault");
++    const matchingTargets = [];
++    const emptyTargets = [];
++    let firstError = null;
++    let sawMismatch = false;
++    let sawEmpty = false;
++    for (const context of connected) {
++      let remoteText;
++      try {
++        remoteText = await context.provider.getText(VAULT_FILE);
++      } catch (error) {
++        const normalized = this.#setProviderError(
++          context.accountId,
++          error,
++          "remote-check-failed"
++        );
++        if (!firstError) {
++          firstError = normalized;
++        }
++        continue;
++      }
++      if (remoteText === null) {
++        sawEmpty = true;
++        emptyTargets.push(context);
++        continue;
++      }
++      let remoteVault;
++      try {
++        remoteVault = JSON.parse(remoteText);
++      } catch (error) {
++        const normalized = this.#setProviderError(
++          context.accountId,
++          makeError("invalid-remote-vault"),
++          "invalid-remote-vault"
++        );
++        if (!firstError) {
++          firstError = normalized;
++        }
++        continue;
++      }
++      if (!isValidRemoteVault(remoteVault)) {
++        const normalized = this.#setProviderError(
++          context.accountId,
++          makeError("invalid-remote-vault"),
++          "invalid-remote-vault"
++        );
++        if (!firstError) {
++          firstError = normalized;
++        }
++        continue;
++      }
++      if (remoteVault.vaultId !== this.state.vault.vaultId) {
++        sawMismatch = true;
++        this.#setProviderError(
++          context.accountId,
++          makeError("vault-mismatch"),
++          "vault-mismatch"
++        );
++        continue;
++      }
++      matchingTargets.push(context);
+     }
+-    if (remoteVault.vaultId !== this.state.vault.vaultId) {
+-      throw makeError("vault-mismatch");
++    if (!matchingTargets.length) {
++      if (sawEmpty && !sawMismatch && !firstError) {
++        await this.#disableAfterRemoteReset();
++        throw makeError("cloud-reset");
++      }
++      throw (
++        firstError ||
++        (sawMismatch
++          ? makeError("vault-mismatch")
++          : makeError("provider-not-connected"))
++      );
+     }
++    const uploadTargets = [...matchingTargets, ...emptyTargets];
+     let newVault;
+     try {
+       newVault = await rewrapVaultPassphrase(
+@@ -1601,18 +2072,47 @@ export class PersonalSync {
+       throw normalizeError(error, "passphrase-change-failed");
+     }
+     const newVaultText = JSON.stringify(newVault);
+-    try {
+-      await provider.putText(VAULT_FILE, newVaultText);
+-    } catch (error) {
+-      throw normalizeError(error, "vault-upload-failed");
++    const newVaultMd5 = md5Hex(newVaultText);
++    let uploadedCount = 0;
++    let firstUploadError = null;
++    await Promise.all(
++      uploadTargets.map(async context => {
++        try {
++          await context.provider.putText(VAULT_FILE, newVaultText);
++          uploadedCount++;
++          const cache = this.#getProviderCache(context.accountId);
++          if (cache) {
++            cache.vault = {
++              md5: newVaultMd5,
++              modified: Date.now(),
++              size: utf8ByteLength(newVaultText),
++            };
++          }
++          this.#clearProviderError(context.accountId);
++        } catch (error) {
++          const normalized = this.#setProviderError(
++            context.accountId,
++            error,
++            "vault-upload-failed"
++          );
++          if (!firstUploadError) {
++            firstUploadError = normalized;
++          }
++          const cache = this.#getProviderCache(context.accountId);
++          if (cache) {
++            cache.lagging = true;
++          }
++        }
++      })
++    );
++    if (!uploadedCount) {
++      throw normalizeError(
++        firstUploadError || makeError("vault-upload-failed"),
++        "vault-upload-failed"
++      );
+     }
+     this.state.vault = newVault;
+     if (this._categoriesShadow) {
+-      this._categoriesShadow.vault = {
+-        md5: md5Hex(newVaultText),
+-        modified: Date.now(),
+-        size: utf8ByteLength(newVaultText),
+-      };
+       await this.#saveCategoriesShadow();
+     }
+     if (getSyncPrefs().rememberKey) {
+@@ -1685,6 +2185,7 @@ export class PersonalSync {
+     this._dirtyCategories.clear();
+     this._lastFullLocalScanAt = 0;
+     this._syncAddonMissing.clear();
++    this._providerErrors.clear();
+     await this.#removeCategoriesShadowFile();
+     this._forceSync = false;
+     this._dirty = false;
+@@ -1729,26 +2230,54 @@ export class PersonalSync {
+     }
+   }
+ 
+-  async resetCloud() {
++  async resetCloud(options = {}) {
+     if (!this.active) {
+       throw makeError("inactive");
+     }
+     if (!this.store) {
+       await this.ready;
+     }
++    const accountIds = Array.isArray(options)
++      ? options
++      : options?.accountIds ?? null;
+     this._resetting = true;
+     try {
+       await this.#waitForInFlightSync();
+-      let provider;
+-      try {
+-        provider = await this.#createProvider();
+-      } catch (error) {
+-        throw normalizeError(error, "provider-not-connected");
++      const selected = this.#resolveAccounts(accountIds);
++      if (!selected.length) {
++        throw makeError("provider-not-connected");
++      }
++      const contexts = await this.#getAccountContexts();
++      const selectedIds = new Set(selected.map(account => account.id));
++      const targets = contexts.filter(context =>
++        selectedIds.has(context.accountId)
++      );
++      for (const target of targets) {
++        if (!target.provider) {
++          throw normalizeError(
++            target.error || makeError("provider-not-connected"),
++            "provider-not-connected"
++          );
++        }
+       }
+-      try {
+-        await provider.reset();
+-      } catch (error) {
+-        throw normalizeError(error, "cloud-reset-failed");
++      if (!targets.length) {
++        throw makeError("provider-not-connected");
++      }
++      let firstError = null;
++      await Promise.all(
++        targets.map(async target => {
++          try {
++            await target.provider.reset();
++          } catch (error) {
++            const normalized = normalizeError(error, "cloud-reset-failed");
++            if (!firstError) {
++              firstError = normalized;
++            }
++          }
++        })
++      );
++      if (firstError) {
++        throw firstError;
+       }
+       this.#cancelAuthFlow({ notify: false });
+       this._oauthPending = null;
+@@ -1763,33 +2292,49 @@ export class PersonalSync {
+     }
+   }
+ 
+-  async fullResetSync() {
++  async fullResetSync(options = {}) {
+     if (!this.active) {
+       throw makeError("inactive");
+     }
+     if (!this.store) {
+       await this.ready;
+     }
++    const accountIds = Array.isArray(options)
++      ? options
++      : options?.accountIds ?? null;
+     this._resetting = true;
+     try {
+       await this.#waitForInFlightSync();
++      await this.#migrateLegacyAccounts();
++      const prefs = getSyncPrefs();
++      const allAccounts = getSyncAccounts();
++      const accountsToReset = accountIds === null ? allAccounts.slice() : this.#resolveAccounts(accountIds);
++      const contexts = await this.#getAccountContexts();
++      const resetIds = new Set(accountsToReset.map(account => account.id));
+       let cloudDeleted = false;
+-      let provider = null;
+-      try {
+-        provider = await this.#createProvider();
+-      } catch (error) {
+-        provider = null;
+-      }
+-      if (provider) {
+-        try {
+-          await provider.reset();
+-          cloudDeleted = true;
+-        } catch (error) {
+-          const normalized = normalizeError(error, "cloud-reset-failed");
+-          if (!this.#isIgnoredResetError(normalized.code)) {
+-            throw normalized;
+-          }
+-        }
++      let firstError = null;
++      await Promise.all(
++        contexts
++          .filter(context => resetIds.has(context.accountId))
++          .map(async context => {
++            if (!context.provider) {
++              return;
++            }
++            try {
++              await context.provider.reset();
++              cloudDeleted = true;
++            } catch (error) {
++              const normalized = normalizeError(error, "cloud-reset-failed");
++              if (!this.#isIgnoredResetErrorForKind(context.kind, normalized.code)) {
++                if (!firstError) {
++                  firstError = normalized;
++                }
++              }
++            }
++          })
++      );
++      if (firstError) {
++        throw firstError;
+       }
+       this.#cancelAuthFlow({ notify: false });
+       this._oauthPending = null;
+@@ -1798,13 +2343,29 @@ export class PersonalSync {
+         removeCloudAttrs: true,
+         newDeviceId: true,
+       });
+-      try {
+-        const prefs = getSyncPrefs();
+-        const provider = this.#getProviderDefinition(prefs);
+-        await provider.clearCredentials({ store: this.store });
+-      } catch (error) {
+-        console.error("PersonalSync: cannot clear provider credentials", error);
++      const credentialAccounts = allAccounts.length
++        ? allAccounts
++        : [
++            {
++              id: String(prefs.provider || "yandex"),
++              kind: String(prefs.provider || "yandex"),
++            },
++          ];
++      for (const account of credentialAccounts) {
++        try {
++          const definition = this.#getProviderDefinitionByKind(account.kind);
++          await definition.clearCredentials({
++            store: this.store,
++            account,
++            accountId: account.id,
++          });
++        } catch (error) {
++          console.error("PersonalSync: cannot clear provider credentials", error);
++        }
++        removeSyncAccount(account.id);
+       }
++      this._providerConnectedMap.clear();
++      this._providerErrors.clear();
+       this._providerConnected = false;
+       await this.#refreshProviderInfo();
+       this.manager.ui?.scheduleUpdate();
+@@ -2010,142 +2571,640 @@ export class PersonalSync {
+     return changedIds.length > 0;
+   }
+ 
+-  async #syncCategory(adapter, provider, dataEntries, dirtySet, timings = null) {
+-    const category = adapter.category;
+-    const catState = this.#ensureCategoryState(category);
+-    const startedAt = Date.now();
+-    const timing = timings ? (timings[category] ||= {}) : null;
++  #markTargetFailed(target, error, { lagging = true } = {}) {
++    const normalized = normalizeError(error, "sync-error");
++    target.failed = true;
++    target.error = normalized;
++    this._providerErrors.set(target.accountId, {
++      code: normalized.code,
++      message: normalized.details || normalized.message || "",
++      at: Date.now(),
++    });
++    target.cache.initialized = false;
++    target.cache.files = {};
++    target.cache.groups = {};
++    target.cache.containers = {};
++    target.cache.vault = null;
++    if (lagging) {
++      target.cache.lagging = true;
++    }
++    return normalized;
++  }
++
++  async #pullTarget(target, { groupsKey, containersEnabled }) {
++    const provider = target.provider;
++    const cache = target.cache;
+     try {
+-      const categoryKey = await this.#getCategoryKey(category);
+-      const remoteEntries = new Map();
+-      for (const entry of dataEntries) {
+-        if (!entry || entry.isDir || typeof entry.name !== "string") {
+-          continue;
++      let rootEntries;
++      try {
++        rootEntries = await provider.list("");
++      } catch (error) {
++        throw normalizeError(error, "remote-list-failed");
++      }
++      const vaultEntry =
++        (rootEntries || []).find(
++          entry => entry && !entry.isDir && entry.name === VAULT_FILE
++        ) || null;
++      if (!vaultEntry) {
++        target.status = "empty";
++        target.remoteVault = null;
++        cache.vault = null;
++        cache.files = {};
++        cache.groups = {};
++        cache.containers = {};
++        cache.initialized = false;
++        cache.lagging = false;
++        target.remoteGroups = new Map();
++        target.remoteContainers = new Map();
++        target.dataEntries = [];
++        return;
++      }
++      provider.markExistingDirectory?.("");
++      let remoteVault;
++      const cachedVault = cache.vault || null;
++      if (
++        cachedVault?.md5 &&
++        vaultEntry.md5 &&
++        cachedVault.md5 === vaultEntry.md5 &&
++        isValidRemoteVault(this.state.vault)
++      ) {
++        remoteVault = this.state.vault;
++        cache.vault = {
++          md5: vaultEntry.md5,
++          modified: vaultEntry.modified || 0,
++          size: Number(vaultEntry.size) || 0,
++        };
++      } else {
++        let remoteVaultText;
++        try {
++          remoteVaultText = await provider.getText(VAULT_FILE);
++        } catch (error) {
++          throw normalizeError(error, "remote-read-failed");
++        }
++        if (remoteVaultText === null) {
++          target.status = "empty";
++          target.remoteVault = null;
++          cache.vault = null;
++          cache.files = {};
++          cache.groups = {};
++          cache.containers = {};
++          cache.initialized = false;
++          cache.lagging = false;
++          target.remoteGroups = new Map();
++          target.remoteContainers = new Map();
++          target.dataEntries = [];
++          return;
++        }
++        try {
++          remoteVault = JSON.parse(remoteVaultText);
++        } catch (error) {
++          throw makeError("invalid-remote-vault");
++        }
++        if (!isValidRemoteVault(remoteVault)) {
++          throw makeError("invalid-remote-vault");
+         }
+-        const parsed = parseCategoryFileName(entry.name);
+-        if (parsed?.category === category) {
+-          remoteEntries.set(parsed.shard, entry);
++        if (remoteVault.vaultId !== this.state.vault.vaultId) {
++          target.status = "mismatch";
++          this.#markTargetFailed(target, makeError("vault-mismatch"), {
++            lagging: false,
++          });
++          target.cache.lagging = false;
++          return;
+         }
++        cache.vault = {
++          md5: vaultEntry.md5 || md5Hex(remoteVaultText),
++          modified: vaultEntry.modified || 0,
++          size: vaultEntry.size || utf8ByteLength(remoteVaultText),
++        };
+       }
++      target.remoteVault = remoteVault;
+ 
+-      const shadow = this._categoriesShadow;
+-      const cache = (shadow.remoteFiles ||= {});
+-      for (const key of Object.keys(cache)) {
+-        const parsed = parseCategoryFileName(key);
+-        if (
+-          parsed?.category === category &&
+-          !remoteEntries.has(parsed.shard)
+-        ) {
+-          delete cache[key];
++      const listDir = dir =>
++        provider.list(dir).then(
++          entries => ({ entries: entries || [] }),
++          error => ({ error })
++        );
++      const [containerListResult, groupListResult, dataListResult] =
++        await Promise.all([
++          containersEnabled
++            ? listDir(CONTAINERS_DIR)
++            : Promise.resolve({ entries: [] }),
++          listDir(GROUPS_DIR),
++          listDir(DATA_DIR),
++        ]);
++      if (containersEnabled && containerListResult.error) {
++        throw normalizeError(containerListResult.error, "remote-list-failed");
++      }
++      if (groupListResult.error) {
++        throw normalizeError(groupListResult.error, "remote-list-failed");
++      }
++      if (dataListResult.error) {
++        throw normalizeError(dataListResult.error, "remote-list-failed");
++      }
++      const dataEntries = dataListResult.entries;
++      if (dataEntries.length) {
++        provider.markExistingDirectory?.(DATA_DIR);
++      }
++      target.dataEntries = dataEntries;
++
++      const remoteContainers = new Map();
++      if (containersEnabled) {
++        const containerEntries = containerListResult.entries;
++        if (containerEntries.length) {
++          provider.markExistingDirectory?.(CONTAINERS_DIR);
++        }
++        const containerCache = cache.containers;
++        const validContainerEntries = new Map();
++        for (const entry of containerEntries) {
++          if (!entry || entry.isDir || typeof entry.name !== "string") {
++            continue;
++          }
++          if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
++            continue;
++          }
++          const syncId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
++          if (!isValidContainerSyncId(syncId)) {
++            continue;
++          }
++          validContainerEntries.set(syncId, entry);
++        }
++        for (const syncId of Object.keys(containerCache)) {
++          if (!validContainerEntries.has(syncId)) {
++            delete containerCache[syncId];
++          }
++        }
++        const needDownload = [];
++        for (const [syncId, entry] of validContainerEntries) {
++          const cached = containerCache[syncId];
++          const md5 = entry.md5 || null;
++          if (cached?.record && md5 && cached.md5 === md5) {
++            try {
++              remoteContainers.set(
++                syncId,
++                normalizeContainerRecord(cached.record, syncId)
++              );
++              continue;
++            } catch (error) {
++              delete containerCache[syncId];
++            }
++          }
++          needDownload.push({ syncId, entry });
++        }
++        const downloadedContainers = await runWithConcurrency(
++          needDownload,
++          SYNC_NETWORK_CONCURRENCY,
++          async ({ syncId, entry }) => {
++            let text;
++            try {
++              text = await provider.getText(`${CONTAINERS_DIR}/${entry.name}`);
++            } catch (error) {
++              throw normalizeError(error, "remote-read-failed");
++            }
++            if (text === null) {
++              return { syncId, record: null };
++            }
++            let decrypted;
++            try {
++              decrypted = await decryptJson(
++                text,
++                groupsKey,
++                `${CONTAINER_AAD_PREFIX}${syncId}`
++              );
++            } catch (error) {
++              const decryptError = makeError("decrypt-failed", error);
++              decryptError.containerId = syncId;
++              throw decryptError;
++            }
++            let record;
++            try {
++              record = normalizeContainerRecord(decrypted, syncId);
++            } catch (error) {
++              throw makeError("invalid-container-record", error);
++            }
++            return {
++              syncId,
++              record,
++              md5: entry.md5 || md5Hex(text),
++              modified: entry.modified || 0,
++              size: entry.size || 0,
++            };
++          }
++        );
++        for (const result of downloadedContainers) {
++          if (!result.record) {
++            delete containerCache[result.syncId];
++            continue;
++          }
++          remoteContainers.set(result.syncId, result.record);
++          containerCache[result.syncId] = {
++            md5: result.md5,
++            modified: result.modified,
++            size: result.size,
++            record: normalizeContainerRecord(result.record, result.syncId),
++          };
+         }
+       }
++      target.remoteContainers = remoteContainers;
+ 
+-      const needDownload = [];
+-      for (const [shard, entry] of remoteEntries) {
+-        const key = categoryFileName(category, shard);
+-        const cached = cache[key];
+-        const md5 = entry.md5 || null;
+-        if (catState.initialized && cached && md5 && cached.md5 === md5) {
++      const remoteRecords = new Map();
++      const groupEntries = groupListResult.entries;
++      if (groupEntries.length) {
++        provider.markExistingDirectory?.(GROUPS_DIR);
++      }
++      const groupCache = cache.groups;
++      const validGroupEntries = new Map();
++      for (const entry of groupEntries) {
++        if (!entry || entry.isDir || typeof entry.name !== "string") {
++          continue;
++        }
++        if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
++          continue;
++        }
++        const cloudId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
++        if (!cloudId || !VALID_CLOUD_IDS.test(cloudId)) {
+           continue;
+         }
+-        needDownload.push({ shard, entry, key });
++        validGroupEntries.set(cloudId, entry);
+       }
+-
+-      if (catState.initialized && !needDownload.length && !dirtySet.size) {
+-        if (timing) {
+-          timing.skipped = true;
++      for (const cloudId of Object.keys(groupCache)) {
++        if (!validGroupEntries.has(cloudId)) {
++          delete groupCache[cloudId];
+         }
+-        delete this._categoryErrors[category];
+-        return;
+       }
+-
+-      const downloadStartedAt = Date.now();
+-      const downloadedShards = new Map();
+-      const downloaded = await runWithConcurrency(
+-        needDownload,
++      const needDownloadGroups = [];
++      for (const [cloudId, entry] of validGroupEntries) {
++        const cached = groupCache[cloudId];
++        const md5 = entry.md5 || null;
++        if (cached?.record && md5 && cached.md5 === md5) {
++          try {
++            const record = normalizeRemoteRecord(cached.record, cloudId);
++            if (cloudId === "main" && record.group.deleted) {
++              delete groupCache[cloudId];
++              continue;
++            }
++            remoteRecords.set(cloudId, record);
++            continue;
++          } catch (error) {
++            delete groupCache[cloudId];
++          }
++        }
++        needDownloadGroups.push({ cloudId, entry });
++      }
++      const downloadedGroups = await runWithConcurrency(
++        needDownloadGroups,
+         SYNC_NETWORK_CONCURRENCY,
+-        async item => {
++        async ({ cloudId, entry }) => {
+           let text;
+           try {
+-            text = await provider.getText(`${DATA_DIR}/${item.key}`);
++            text = await provider.getText(`${GROUPS_DIR}/${entry.name}`);
+           } catch (error) {
+             throw normalizeError(error, "remote-read-failed");
+           }
+           if (text === null) {
+-            return null;
++            return { cloudId, record: null };
+           }
+           let decrypted;
+           try {
+             decrypted = await decryptJson(
+               text,
+-              categoryKey,
+-              `${CATEGORY_AAD_PREFIX}${category}/v1/${item.shard}`
++              groupsKey,
++              `${GROUP_AAD_PREFIX}${cloudId}`
+             );
+           } catch (error) {
+-            throw makeError("decrypt-failed", error);
++            const decryptError = makeError("decrypt-failed", error);
++            decryptError.cloudId = cloudId;
++            throw decryptError;
+           }
+-          let doc;
++          let record;
+           try {
+-            doc = normalizeCategoryDocument(decrypted, category, item.shard);
++            record = normalizeRemoteRecord(decrypted, cloudId);
+           } catch (error) {
+             throw makeError("invalid-remote-record", error);
+           }
++          if (cloudId === "main" && record.group.deleted) {
++            return { cloudId, record: null };
++          }
+           return {
+-            item,
+-            records: doc.records,
+-            md5: item.entry.md5 || md5Hex(text),
++            cloudId,
++            record,
++            md5: entry.md5 || md5Hex(text),
++            modified: entry.modified || 0,
++            size: entry.size || 0,
+           };
+         }
+       );
+-      for (const result of downloaded) {
+-        if (!result) {
++      for (const result of downloadedGroups) {
++        if (!result.record) {
++          delete groupCache[result.cloudId];
+           continue;
+         }
+-        const { item, records, md5 } = result;
+-        downloadedShards.set(item.shard, records);
+-        cache[item.key] = {
+-          md5,
+-          modified: item.entry.modified || 0,
+-          size: item.entry.size || 0,
++        remoteRecords.set(result.cloudId, result.record);
++        groupCache[result.cloudId] = {
++          md5: result.md5,
++          modified: result.modified,
++          size: result.size,
++          record: normalizeRemoteRecord(result.record, result.cloudId),
+         };
+       }
+-      if (timing) {
+-        timing.downloadMs = Date.now() - downloadStartedAt;
+-        timing.downloadedShards = downloadedShards.size;
+-      }
+-
+-      const remoteMerged = {};
+-      for (const records of downloadedShards.values()) {
+-        Object.assign(remoteMerged, records);
+-      }
+-      if (typeof adapter.normalizeRemoteRecords === "function") {
+-        const normalizedIds = adapter.normalizeRemoteRecords(remoteMerged);
+-        for (const id of normalizedIds || []) {
+-          dirtySet.add(shardForId(id, category));
+-        }
+-      }
++      target.remoteGroups = remoteRecords;
++    } catch (error) {
++      this.#markTargetFailed(target, normalizeError(error, "provider-sync-failed"));
++    }
++  }
+ 
+-      const collectStartedAt = Date.now();
+-      let localEntries;
+-      try {
+-        localEntries = await adapter.collect(
+-          catState.initialized
+-            ? {}
+-            : { initialJoin: true, remoteRecords: remoteMerged }
+-        );
+-      } catch (error) {
+-        throw normalizeError(error, "category-collect-failed");
++  async #pushGroupsToTarget(target, merged, groupsKey) {
++    if (target.failed) {
++      return;
++    }
++    const pendingGroupUploads = [];
++    for (const [cloudId, record] of Object.entries(merged)) {
++      if (cloudId === "main" && isMainGroupLocalOnly(this.manager)) {
++        continue;
+       }
+-      if (timing) {
+-        timing.collectMs = Date.now() - collectStartedAt;
+-        timing.localEntries = localEntries.length;
++      const remote = target.remoteGroups.get(cloudId) || null;
++      if (remote && sameGroupRecord(record, remote)) {
++        continue;
+       }
+-
+-      const changedIds = [];
+-      if (!catState.initialized) {
+-        const remoteIds = new Set(Object.keys(remoteMerged));
+-        collectCategoryLocalIntoShadow(catState.records, localEntries, {
+-          deviceId: this.state.deviceId,
++      pendingGroupUploads.push({ cloudId, record });
++    }
++    if (!pendingGroupUploads.length) {
++      return;
++    }
++    try {
++      await runWithConcurrency(
++        pendingGroupUploads,
++        SYNC_NETWORK_CONCURRENCY,
++        async ({ cloudId, record }) => {
++          let encrypted;
++          try {
++            encrypted = await encryptJson(
++              record,
++              groupsKey,
++              `${GROUP_AAD_PREFIX}${cloudId}`
++            );
++          } catch (error) {
++            throw makeError("encrypt-failed", error);
++          }
++          try {
++            await target.provider.putText(
++              `${GROUPS_DIR}/${cloudId}.json`,
++              encrypted
++            );
++          } catch (error) {
++            throw normalizeError(error, "remote-write-failed");
++          }
++          const normalized = normalizeRemoteRecord(record, cloudId);
++          target.remoteGroups.set(cloudId, normalized);
++          target.cache.groups[cloudId] = {
++            md5: md5Hex(encrypted),
++            modified: Date.now(),
++            size: utf8ByteLength(encrypted),
++            record: normalizeRemoteRecord(normalized, cloudId),
++          };
++        }
++      );
++    } catch (error) {
++      this.#markTargetFailed(target, normalizeError(error, "group-sync-failed"));
++    }
++  }
++
++  async #pushContainersToTarget(target, mergedContainers, groupsKey) {
++    if (target.failed) {
++      return;
++    }
++    const pendingContainerUploads = [];
++    for (const [syncId, record] of Object.entries(mergedContainers)) {
++      if (!isValidContainerSyncId(syncId)) {
++        continue;
++      }
++      const remote = target.remoteContainers.get(syncId) || null;
++      if (remote && sameContainerRecord(record, remote)) {
++        continue;
++      }
++      pendingContainerUploads.push({ syncId, record });
++    }
++    if (!pendingContainerUploads.length) {
++      return;
++    }
++    try {
++      await runWithConcurrency(
++        pendingContainerUploads,
++        SYNC_NETWORK_CONCURRENCY,
++        async ({ syncId, record }) => {
++          let encrypted;
++          try {
++            encrypted = await encryptJson(
++              record,
++              groupsKey,
++              `${CONTAINER_AAD_PREFIX}${syncId}`
++            );
++          } catch (error) {
++            throw makeError("encrypt-failed", error);
++          }
++          try {
++            await target.provider.putText(
++              `${CONTAINERS_DIR}/${syncId}.json`,
++              encrypted
++            );
++          } catch (error) {
++            throw normalizeError(error, "remote-write-failed");
++          }
++          const normalized = normalizeContainerRecord(record, syncId);
++          target.remoteContainers.set(syncId, normalized);
++          target.cache.containers[syncId] = {
++            md5: md5Hex(encrypted),
++            modified: Date.now(),
++            size: utf8ByteLength(encrypted),
++            record: normalizeContainerRecord(normalized, syncId),
++          };
++        }
++      );
++    } catch (error) {
++      this.#markTargetFailed(
++        target,
++        normalizeError(error, "container-sync-failed")
++      );
++    }
++  }
++
++  async #syncCategory(adapter, targets, dirtySet, timings = null) {
++    const category = adapter.category;
++    const catState = this.#ensureCategoryState(category);
++    const startedAt = Date.now();
++    const timing = timings ? (timings[category] ||= {}) : null;
++    try {
++      const categoryKey = await this.#getCategoryKey(category);
++      const mergeLiveFields = adapter.mergeLiveFields
++        ? adapter.mergeLiveFields.bind(adapter)
++        : undefined;
++      const mergeOptions = { mergeLiveFields };
++      const activeTargets = (targets || []).filter(target => !target.failed);
++      if (!activeTargets.length) {
++        throw makeError("provider-not-connected");
++      }
++      const targetStates = [];
++      for (const target of activeTargets) {
++        const remoteEntries = new Map();
++        for (const entry of target.dataEntries || []) {
++          if (!entry || entry.isDir || typeof entry.name !== "string") {
++            continue;
++          }
++          const parsed = parseCategoryFileName(entry.name);
++          if (parsed?.category === category) {
++            remoteEntries.set(parsed.shard, entry);
++          }
++        }
++        const cache = (target.cache.files ||= {});
++        for (const key of Object.keys(cache)) {
++          const parsed = parseCategoryFileName(key);
++          if (
++            parsed?.category === category &&
++            !remoteEntries.has(parsed.shard)
++          ) {
++            delete cache[key];
++          }
++        }
++        const needDownload = [];
++        for (const [shard, entry] of remoteEntries) {
++          const key = categoryFileName(category, shard);
++          const cached = cache[key];
++          const md5 = entry.md5 || null;
++          if (catState.initialized && cached && md5 && cached.md5 === md5) {
++            continue;
++          }
++          needDownload.push({ shard, entry, key });
++        }
++        targetStates.push({
++          target,
++          remoteEntries,
++          needDownload,
++          downloaded: new Map(),
++        });
++      }
++
++      const downloadStartedAt = Date.now();
++      await Promise.all(
++        targetStates.map(async state => {
++          if (!state.needDownload.length) {
++            return;
++          }
++          try {
++            const results = await runWithConcurrency(
++              state.needDownload,
++              SYNC_NETWORK_CONCURRENCY,
++              async item => {
++                let text;
++                try {
++                  text = await state.target.provider.getText(
++                    `${DATA_DIR}/${item.key}`
++                  );
++                } catch (error) {
++                  throw normalizeError(error, "remote-read-failed");
++                }
++                if (text === null) {
++                  return null;
++                }
++                let decrypted;
++                try {
++                  decrypted = await decryptJson(
++                    text,
++                    categoryKey,
++                    `${CATEGORY_AAD_PREFIX}${category}/v1/${item.shard}`
++                  );
++                } catch (error) {
++                  throw makeError("decrypt-failed", error);
++                }
++                let doc;
++                try {
++                  doc = normalizeCategoryDocument(
++                    decrypted,
++                    category,
++                    item.shard
++                  );
++                } catch (error) {
++                  throw makeError("invalid-remote-record", error);
++                }
++                return {
++                  item,
++                  records: doc.records,
++                  md5: item.entry.md5 || md5Hex(text),
++                  modified: item.entry.modified || 0,
++                  size: item.entry.size || 0,
++                };
++              }
++            );
++            for (const result of results) {
++              if (!result) {
++                continue;
++              }
++              state.downloaded.set(result.item.shard, result);
++              state.target.cache.files[result.item.key] = {
++                md5: result.md5,
++                modified: result.modified,
++                size: result.size,
++              };
++            }
++          } catch (error) {
++            this.#markTargetFailed(
++              state.target,
++              normalizeError(error, "category-sync-failed")
++            );
++          }
++        })
++      );
++      if (timing) {
++        timing.downloadMs = Date.now() - downloadStartedAt;
++        timing.downloadedShards = targetStates.reduce(
++          (sum, state) => sum + (state.target.failed ? 0 : state.downloaded.size),
++          0
++        );
++      }
++      const usableStates = targetStates.filter(state => !state.target.failed);
++      if (!usableStates.length) {
++        const failedState = targetStates.find(state => state.target.error);
++        throw normalizeError(
++          failedState?.target.error || makeError("category-sync-failed")
++        );
++      }
++
++      const remoteMerged = mergeRemoteCategoryRecords(
++        category,
++        usableStates.map(state => {
++          const combined = {};
++          for (const result of state.downloaded.values()) {
++            Object.assign(combined, result.records);
++          }
++          return combined;
++        }),
++        mergeOptions
++      );
++      if (typeof adapter.normalizeRemoteRecords === "function") {
++        const normalizedIds = adapter.normalizeRemoteRecords(remoteMerged) || [];
++        for (const id of normalizedIds || []) {
++          dirtySet.add(shardForId(id, category));
++        }
++      }
++
++      const collectStartedAt = Date.now();
++      let localEntries;
++      try {
++        localEntries = await adapter.collect(
++          catState.initialized
++            ? {}
++            : { initialJoin: true, remoteRecords: remoteMerged }
++        );
++      } catch (error) {
++        throw normalizeError(error, "category-collect-failed");
++      }
++      if (timing) {
++        timing.collectMs = Date.now() - collectStartedAt;
++        timing.localEntries = localEntries.length;
++      }
++      const changedIds = [];
++      if (!catState.initialized) {
++        const remoteIds = new Set(Object.keys(remoteMerged));
++        collectCategoryLocalIntoShadow(catState.records, localEntries, {
++          deviceId: this.state.deviceId,
+           remoteIds,
+           changedIds,
+         });
+@@ -2164,16 +3223,12 @@ export class PersonalSync {
+           dirtySet.add(shardForId(id, category));
+         }
+       }
+-
++      const localRecordsBeforeMerge = catState.records;
+       const merged = mergeCategoryRecords(
+         category,
+-        catState.records,
++        localRecordsBeforeMerge,
+         remoteMerged,
+-        {
+-          mergeLiveFields: adapter.mergeLiveFields
+-            ? adapter.mergeLiveFields.bind(adapter)
+-            : undefined,
+-        }
++        mergeOptions
+       );
+ 
+       const applyStartedAt = Date.now();
+@@ -2213,41 +3268,75 @@ export class PersonalSync {
+       catState.records = merged;
+ 
+       const mergedByShard = splitRecordsByShard(category, merged);
+-      const allShards = new Set([
+-        ...mergedByShard.keys(),
+-        ...remoteEntries.keys(),
+-        ...dirtySet,
+-        ...downloadedShards.keys(),
+-      ]);
+-      const pendingUploads = [];
+-      for (const shard of allShards) {
+-        const records = mergedByShard.get(shard) || {};
+-        const key = categoryFileName(category, shard);
+-        const remoteEntry = remoteEntries.get(shard) || null;
+-        let mustUpload = false;
+-        if (dirtySet.has(shard)) {
+-          mustUpload = true;
+-        } else if (downloadedShards.has(shard)) {
+-          if (!sameRecordMap(records, downloadedShards.get(shard) || {})) {
++      const mergedChangedShards = new Set();
++      for (const shard of mergedByShard.keys()) {
++        const before = recordsForShard(
++          category,
++          localRecordsBeforeMerge,
++          shard
++        );
++        const after = mergedByShard.get(shard) || {};
++        if (!sameRecordMap(after, before)) {
++          mergedChangedShards.add(shard);
++        }
++      }
++
++      const plans = [];
++      for (const state of usableStates) {
++        const target = state.target;
++        const pendingShards = [];
++        const shards = new Set([
++          ...mergedByShard.keys(),
++          ...dirtySet,
++          ...state.remoteEntries.keys(),
++          ...state.downloaded.keys(),
++        ]);
++        for (const shard of shards) {
++          const records = mergedByShard.get(shard) || {};
++          const remoteEntry = state.remoteEntries.get(shard) || null;
++          const downloaded = state.downloaded.get(shard)?.records || null;
++          let mustUpload = false;
++          if (dirtySet.has(shard)) {
++            mustUpload = true;
++          } else if (mergedChangedShards.has(shard)) {
++            mustUpload = true;
++          } else if (downloaded && !sameRecordMap(records, downloaded)) {
++            mustUpload = true;
++          } else if (!remoteEntry && Object.keys(records).length) {
+             mustUpload = true;
+           }
+-        } else if (!remoteEntry && Object.keys(records).length) {
+-          mustUpload = true;
+-        }
+-        if (!mustUpload) {
+-          continue;
++          if (mustUpload && downloaded && sameRecordMap(records, downloaded)) {
++            mustUpload = false;
++          }
++          if (!mustUpload) {
++            continue;
++          }
++          if (!Object.keys(records).length && !remoteEntry) {
++            dirtySet.delete(shard);
++            continue;
++          }
++          pendingShards.push({
++            shard,
++            key: categoryFileName(category, shard),
++            records,
++          });
+         }
+-        if (!Object.keys(records).length && !remoteEntry) {
+-          dirtySet.delete(shard);
+-          continue;
++        plans.push({ target, pendingShards });
++      }
++
++      const shardsToEncrypt = new Map();
++      for (const plan of plans) {
++        for (const item of plan.pendingShards) {
++          if (!shardsToEncrypt.has(item.shard)) {
++            shardsToEncrypt.set(item.shard, item.records);
++          }
+         }
+-        pendingUploads.push({ shard, key, records });
+       }
+-      const uploadStartedAt = Date.now();
++      const encryptedByShard = new Map();
+       await runWithConcurrency(
+-        pendingUploads,
++        [...shardsToEncrypt.entries()],
+         SYNC_NETWORK_CONCURRENCY,
+-        async ({ shard, key, records }) => {
++        async ([shard, records]) => {
+           let encrypted;
+           try {
+             encrypted = await encryptJson(
+@@ -2258,22 +3347,87 @@ export class PersonalSync {
+           } catch (error) {
+             throw makeError("encrypt-failed", error);
+           }
++          encryptedByShard.set(shard, {
++            encrypted,
++            md5: md5Hex(encrypted),
++            size: utf8ByteLength(encrypted),
++          });
++        }
++      );
++      const uploadStartedAt = Date.now();
++      const neededByShard = new Map();
++      const succeededByShard = new Map();
++      for (const plan of plans) {
++        for (const item of plan.pendingShards) {
++          if (!neededByShard.has(item.shard)) {
++            neededByShard.set(item.shard, new Set());
++          }
++          neededByShard.get(item.shard).add(plan.target.accountId);
++        }
++      }
++      await Promise.all(
++        plans.map(async plan => {
++          if (!plan.pendingShards.length) {
++            return;
++          }
+           try {
+-            await provider.putText(`${DATA_DIR}/${key}`, encrypted);
++            await runWithConcurrency(
++              plan.pendingShards,
++              SYNC_NETWORK_CONCURRENCY,
++              async item => {
++                const pack = encryptedByShard.get(item.shard);
++                try {
++                  await plan.target.provider.putText(
++                    `${DATA_DIR}/${item.key}`,
++                    pack.encrypted
++                  );
++                } catch (error) {
++                  throw normalizeError(error, "remote-write-failed");
++                }
++                plan.target.cache.files[item.key] = {
++                  md5: pack.md5,
++                  modified: Date.now(),
++                  size: pack.size,
++                };
++                if (!succeededByShard.has(item.shard)) {
++                  succeededByShard.set(item.shard, new Set());
++                }
++                succeededByShard.get(item.shard).add(plan.target.accountId);
++              }
++            );
+           } catch (error) {
+-            throw normalizeError(error, "remote-write-failed");
++            this.#markTargetFailed(
++              plan.target,
++              normalizeError(error, "category-sync-failed")
++            );
+           }
++        })
++      );
++      for (const [shard, needed] of neededByShard) {
++        const succeeded = succeededByShard.get(shard) || new Set();
++        let allDone = true;
++        for (const accountId of needed) {
++          if (!succeeded.has(accountId)) {
++            allDone = false;
++            break;
++          }
++        }
++        if (allDone) {
+           dirtySet.delete(shard);
+-          cache[key] = {
+-            md5: md5Hex(encrypted),
+-            modified: Date.now(),
+-            size: utf8ByteLength(encrypted),
+-          };
+         }
+-      );
++      }
+       if (timing) {
+         timing.uploadMs = Date.now() - uploadStartedAt;
+-        timing.uploadedShards = pendingUploads.length;
++        timing.uploadedShards = plans.reduce(
++          (sum, plan) => sum + plan.pendingShards.length,
++          0
++        );
++      }
++      if (usableStates.every(state => state.target.failed)) {
++        const failedPlan = plans.find(plan => plan.target.error);
++        throw normalizeError(
++          failedPlan?.target.error || makeError("category-sync-failed")
++        );
+       }
+       delete this._categoryErrors[category];
+     } finally {
+@@ -2301,405 +3455,232 @@ export class PersonalSync {
+     if (!this.store?.state?.deviceId) {
+       return { ok: false, code: "not-ready" };
+     }
+-    this.markGroupsCloudByDefault();
+-    const containersEnabled = isContainersEnabled();
+-    let containersLocalChanged = false;
+-    let localChanged = false;
+-    try {
+-      if (containersEnabled) {
+-        if (
+-          !this.state.containers ||
+-          typeof this.state.containers !== "object"
+-        ) {
+-          this.state.containers = {};
+-        }
+-        containersLocalChanged = collectLocalContainersIntoShadow(
+-          this.state.containers,
+-          collectLocalContainers(),
+-          this.state.deviceId
+-        );
+-      }
+-      localChanged = collectLocalIntoShadow(
+-        this.state.groups,
+-        collectLocalSnapshot(this.manager),
+-        this.state.deviceId
+-      );
+-    } catch (error) {
+-      const normalized = normalizeError(error);
+-      this._lastError = {
+-        code: normalized.code,
+-        message: normalized.details || normalized.message || "",
+-        at: Date.now(),
+-      };
+-      this.#emit();
+-      return { ok: false, code: normalized.code, error: this._lastError };
+-    }
+-    if (!this.masterKeyBytes) {
+-      if (localChanged || containersLocalChanged) {
+-        try {
+-          await this.store.saveState();
+-        } catch (error) {
+-          // Ignore state save failure here; the next sync retries.
+-        }
+-      }
+-      return { ok: false, code: "locked" };
+-    }
+-
+-    let categoryLocalChanged = false;
+-    let hasUninitializedCategories = false;
+-    const categoryDirtySets = new Map();
+-    const syncTimings = { categories: {} };
+-    const forceFullScan = Boolean(this._forceSync);
+-    if (await this.#ensureCategoriesLoaded()) {
+-      const fullLocalScan =
+-        forceFullScan ||
+-        Date.now() - this._lastFullLocalScanAt >= FULL_LOCAL_SCAN_INTERVAL_MS;
+-      const categoriesCollectStartedAt = Date.now();
+-      for (const adapter of this.#getAdapters()) {
+-        const category = adapter.category;
+-        if (!getSyncCategoryEnabled(category)) {
+-          continue;
+-        }
+-        const catState = this.#ensureCategoryState(category);
+-        if (!catState.initialized) {
+-          hasUninitializedCategories = true;
+-          continue;
+-        }
+-        const dirtySet = new Set(catState.dirtyShards || []);
+-        categoryDirtySets.set(category, dirtySet);
+-        if (!fullLocalScan && !this._dirtyCategories.has(category)) {
+-          continue;
+-        }
+-        this._dirtyCategories.delete(category);
+-        try {
+-          const changed = await this.#collectCategoryLocal(
+-            adapter,
+-            catState,
+-            { dirtySet }
+-          );
+-          categoryLocalChanged = categoryLocalChanged || changed;
+-        } catch (error) {
+-          this._dirtyCategories.add(category);
+-          const normalized = normalizeError(error, "category-collect-failed");
+-          this._categoryErrors[category] = normalized.code;
+-        }
+-        catState.dirtyShards = [...dirtySet];
+-      }
+-      if (fullLocalScan) {
+-        this._lastFullLocalScanAt = Date.now();
+-      }
+-      syncTimings.categoriesCollectMs = Date.now() - categoriesCollectStartedAt;
+-      await this.#saveCategoriesShadow();
+-    }
+-
+-    if (
+-      onlyIfLocalChanges &&
+-      !localChanged &&
+-      !containersLocalChanged &&
+-      !categoryLocalChanged &&
+-      !this._forceSync &&
+-      !hasUninitializedCategories
+-    ) {
+-      return { ok: true, skipped: true };
+-    }
+-    this._forceSync = false;
+-    this._syncRunning = true;
+-    const syncStartedAt = Date.now();
+-    this.#emit();
+-    try {
+-      if (!this.groupsKey) {
+-        this.groupsKey = await deriveGroupsKey(this.masterKeyBytes);
+-      }
+-      const provider = await this.#createProvider();
+-      const shadow = this._categoriesShadow;
+-
+-      let rootEntries;
+-      try {
+-        rootEntries = await provider.list("");
+-      } catch (error) {
+-        throw normalizeError(error, "remote-list-failed");
+-      }
+-      const vaultEntry =
+-        (rootEntries || []).find(
+-          entry => entry && !entry.isDir && entry.name === VAULT_FILE
+-        ) || null;
+-      if (!vaultEntry) {
+-        await this.#disableAfterRemoteReset();
+-        return { ok: false, code: "cloud-reset", error: this._lastError };
+-      }
+-      provider.markExistingDirectory?.("");
+-      let remoteVault;
+-      const cachedVault = shadow?.vault || null;
+-      if (
+-        cachedVault?.md5 &&
+-        vaultEntry.md5 &&
+-        cachedVault.md5 === vaultEntry.md5 &&
+-        isValidRemoteVault(this.state.vault)
+-      ) {
+-        remoteVault = this.state.vault;
+-      } else {
+-        let remoteVaultText;
+-        try {
+-          remoteVaultText = await provider.getText(VAULT_FILE);
+-        } catch (error) {
+-          throw normalizeError(error, "remote-read-failed");
+-        }
+-        if (remoteVaultText === null) {
+-          await this.#disableAfterRemoteReset();
+-          return { ok: false, code: "cloud-reset", error: this._lastError };
+-        }
+-        try {
+-          remoteVault = JSON.parse(remoteVaultText);
+-        } catch (error) {
+-          throw makeError("invalid-remote-vault");
+-        }
+-        if (!isValidRemoteVault(remoteVault)) {
+-          throw makeError("invalid-remote-vault");
+-        }
+-        if (remoteVault.vaultId !== this.state.vault.vaultId) {
+-          throw makeError("vault-mismatch");
+-        }
+-        if (shadow) {
+-          shadow.vault = {
+-            md5: vaultEntry.md5 || md5Hex(remoteVaultText),
+-            modified: vaultEntry.modified || 0,
+-            size: vaultEntry.size || utf8ByteLength(remoteVaultText),
+-          };
+-        }
+-        if (JSON.stringify(remoteVault) !== JSON.stringify(this.state.vault)) {
+-          this.state.vault = remoteVault;
+-        }
+-      }
+-
+-      const groupsKey = this.groupsKey;
+-      const listDir = dir =>
+-        provider.list(dir).then(
+-          entries => ({ entries: entries || [] }),
+-          error => ({ error })
+-        );
+-      const [containerListResult, groupListResult] = await Promise.all([
+-        containersEnabled
+-          ? listDir(CONTAINERS_DIR)
+-          : Promise.resolve({ entries: [] }),
+-        listDir(GROUPS_DIR),
+-      ]);
+-      if (containersEnabled && containerListResult.error) {
+-        throw normalizeError(containerListResult.error, "remote-list-failed");
+-      }
+-      if (groupListResult.error) {
+-        throw normalizeError(groupListResult.error, "remote-list-failed");
+-      }
+-
+-      const remoteContainers = new Map();
+-      if (containersEnabled) {
+-        const containerEntries = containerListResult.entries;
+-        if (containerEntries.length) {
+-          provider.markExistingDirectory?.(CONTAINERS_DIR);
+-        }
+-        const containerCache = shadow?.remoteContainers || null;
+-        const validContainerEntries = new Map();
+-        for (const entry of containerEntries) {
+-          if (!entry || entry.isDir || typeof entry.name !== "string") {
+-            continue;
+-          }
+-          if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
+-            continue;
+-          }
+-          const syncId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
+-          if (!isValidContainerSyncId(syncId)) {
+-            continue;
+-          }
+-          validContainerEntries.set(syncId, entry);
+-        }
+-        if (containerCache) {
+-          for (const syncId of Object.keys(containerCache)) {
+-            if (!validContainerEntries.has(syncId)) {
+-              delete containerCache[syncId];
+-            }
+-          }
+-        }
+-        const needDownload = [];
+-        for (const [syncId, entry] of validContainerEntries) {
+-          const cached = containerCache?.[syncId];
+-          const md5 = entry.md5 || null;
+-          if (cached?.record && md5 && cached.md5 === md5) {
+-            try {
+-              remoteContainers.set(
+-                syncId,
+-                normalizeContainerRecord(cached.record, syncId)
+-              );
+-              continue;
+-            } catch (error) {
+-              delete containerCache[syncId];
+-            }
+-          }
+-          needDownload.push({ syncId, entry });
+-        }
+-        const downloadedContainers = await runWithConcurrency(
+-          needDownload,
+-          SYNC_NETWORK_CONCURRENCY,
+-          async ({ syncId, entry }) => {
+-            let text;
+-            try {
+-              text = await provider.getText(`${CONTAINERS_DIR}/${entry.name}`);
+-            } catch (error) {
+-              throw normalizeError(error, "remote-read-failed");
+-            }
+-            if (text === null) {
+-              return { syncId, record: null };
+-            }
+-            let decrypted;
+-            try {
+-              decrypted = await decryptJson(
+-                text,
+-                groupsKey,
+-                `${CONTAINER_AAD_PREFIX}${syncId}`
+-              );
+-            } catch (error) {
+-              const decryptError = makeError("decrypt-failed", error);
+-              decryptError.containerId = syncId;
+-              throw decryptError;
+-            }
+-            let record;
+-            try {
+-              record = normalizeContainerRecord(decrypted, syncId);
+-            } catch (error) {
+-              throw makeError("invalid-container-record", error);
+-            }
+-            return {
+-              syncId,
+-              record,
+-              md5: entry.md5 || md5Hex(text),
+-              modified: entry.modified || 0,
+-              size: entry.size || 0,
+-            };
+-          }
++    this.markGroupsCloudByDefault();
++    const containersEnabled = isContainersEnabled();
++    let containersLocalChanged = false;
++    let localChanged = false;
++    try {
++      if (containersEnabled) {
++        if (
++          !this.state.containers ||
++          typeof this.state.containers !== "object"
++        ) {
++          this.state.containers = {};
++        }
++        containersLocalChanged = collectLocalContainersIntoShadow(
++          this.state.containers,
++          collectLocalContainers(),
++          this.state.deviceId
+         );
+-        for (const result of downloadedContainers) {
+-          if (!result.record) {
+-            if (containerCache) {
+-              delete containerCache[result.syncId];
+-            }
+-            continue;
+-          }
+-          remoteContainers.set(result.syncId, result.record);
+-          if (containerCache) {
+-            containerCache[result.syncId] = {
+-              md5: result.md5,
+-              modified: result.modified,
+-              size: result.size,
+-              record: normalizeContainerRecord(result.record, result.syncId),
+-            };
+-          }
++      }
++      localChanged = collectLocalIntoShadow(
++        this.state.groups,
++        collectLocalSnapshot(this.manager),
++        this.state.deviceId
++      );
++    } catch (error) {
++      const normalized = normalizeError(error);
++      this._lastError = {
++        code: normalized.code,
++        message: normalized.details || normalized.message || "",
++        at: Date.now(),
++      };
++      this.#emit();
++      return { ok: false, code: normalized.code, error: this._lastError };
++    }
++    if (!this.masterKeyBytes) {
++      if (localChanged || containersLocalChanged) {
++        try {
++          await this.store.saveState();
++        } catch (error) {
++          // Ignore state save failure here; the next sync retries.
+         }
+       }
++      return { ok: false, code: "locked" };
++    }
+ 
+-      const groupEntries = groupListResult.entries;
+-      if (groupEntries.length) {
+-        provider.markExistingDirectory?.(GROUPS_DIR);
+-      }
+-      const remoteRecords = new Map();
+-      const groupCache = shadow?.remoteGroups || null;
+-      const validGroupEntries = new Map();
+-      for (const entry of groupEntries) {
+-        if (!entry || entry.isDir || typeof entry.name !== "string") {
++    let categoryLocalChanged = false;
++    let hasUninitializedCategories = false;
++    const categoryDirtySets = new Map();
++    const syncTimings = { categories: {} };
++    const forceFullScan = Boolean(this._forceSync);
++    if (await this.#ensureCategoriesLoaded()) {
++      const fullLocalScan =
++        forceFullScan ||
++        Date.now() - this._lastFullLocalScanAt >= FULL_LOCAL_SCAN_INTERVAL_MS;
++      const categoriesCollectStartedAt = Date.now();
++      for (const adapter of this.#getAdapters()) {
++        const category = adapter.category;
++        if (!getSyncCategoryEnabled(category)) {
+           continue;
+         }
+-        if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
++        const catState = this.#ensureCategoryState(category);
++        if (!catState.initialized) {
++          hasUninitializedCategories = true;
+           continue;
+         }
+-        const cloudId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
+-        if (!cloudId || !VALID_CLOUD_IDS.test(cloudId)) {
++        const dirtySet = new Set(catState.dirtyShards || []);
++        categoryDirtySets.set(category, dirtySet);
++        if (!fullLocalScan && !this._dirtyCategories.has(category)) {
+           continue;
+         }
+-        validGroupEntries.set(cloudId, entry);
++        this._dirtyCategories.delete(category);
++        try {
++          const changed = await this.#collectCategoryLocal(adapter, catState, {
++            dirtySet,
++          });
++          categoryLocalChanged = categoryLocalChanged || changed;
++        } catch (error) {
++          this._dirtyCategories.add(category);
++          const normalized = normalizeError(error, "category-collect-failed");
++          this._categoryErrors[category] = normalized.code;
++        }
++        catState.dirtyShards = [...dirtySet];
+       }
+-      if (groupCache) {
+-        for (const cloudId of Object.keys(groupCache)) {
+-          if (!validGroupEntries.has(cloudId)) {
+-            delete groupCache[cloudId];
++      if (fullLocalScan) {
++        this._lastFullLocalScanAt = Date.now();
++      }
++      syncTimings.categoriesCollectMs = Date.now() - categoriesCollectStartedAt;
++      await this.#saveCategoriesShadow();
++    }
++
++    if (
++      onlyIfLocalChanges &&
++      !localChanged &&
++      !containersLocalChanged &&
++      !categoryLocalChanged &&
++      !this._forceSync &&
++      !hasUninitializedCategories
++    ) {
++      return { ok: true, skipped: true };
++    }
++    this._forceSync = false;
++    this._syncRunning = true;
++    const syncStartedAt = Date.now();
++    this.#emit();
++    try {
++      if (!this.groupsKey) {
++        this.groupsKey = await deriveGroupsKey(this.masterKeyBytes);
++      }
++      const shadow = this._categoriesShadow;
++      if (!shadow) {
++        throw makeError("sync-error");
++      }
++      const contexts = await this.#getAccountContexts();
++      if (!contexts.length) {
++        throw makeError("provider-not-connected");
++      }
++      const targets = [];
++      let firstContextError = null;
++      for (const context of contexts) {
++        if (!context.provider) {
++          const normalized = this.#setProviderError(
++            context.accountId,
++            context.error || makeError("provider-not-connected"),
++            "provider-not-connected"
++          );
++          this._providerConnectedMap.set(context.accountId, false);
++          if (!firstContextError) {
++            firstContextError = normalized;
+           }
++          continue;
+         }
++        const cache = this.#getProviderCache(context.accountId);
++        this._providerConnectedMap.set(context.accountId, true);
++        targets.push({
++          accountId: context.accountId,
++          kind: context.kind,
++          provider: context.provider,
++          cache: cache || {
++            vault: null,
++            files: {},
++            groups: {},
++            containers: {},
++            lagging: false,
++            initialized: false,
++          },
++          status: "pending",
++          failed: false,
++          error: null,
++          remoteVault: null,
++          remoteGroups: new Map(),
++          remoteContainers: new Map(),
++          dataEntries: [],
++        });
+       }
+-      const needDownload = [];
+-      for (const [cloudId, entry] of validGroupEntries) {
+-        const cached = groupCache?.[cloudId];
+-        const md5 = entry.md5 || null;
+-        if (cached?.record && md5 && cached.md5 === md5) {
+-          try {
+-            const record = normalizeRemoteRecord(cached.record, cloudId);
+-            if (cloudId === "main" && record.group.deleted) {
+-              delete groupCache[cloudId];
+-              continue;
++      this._providerConnected = Array.from(
++        this._providerConnectedMap.values()
++      ).some(Boolean);
++      if (!targets.length) {
++        throw firstContextError || makeError("provider-not-connected");
++      }
++
++      const groupsKey = this.groupsKey;
++      await Promise.all(
++        targets.map(target =>
++          this.#pullTarget(target, { groupsKey, containersEnabled })
++        )
++      );
++      let activeTargets = targets.filter(target => !target.failed);
++      if (!activeTargets.length) {
++        const first = targets.find(target => target.error);
++        throw normalizeError(first?.error || makeError("sync-failed"));
++      }
++      if (targets.every(target => target.status === "empty")) {
++        await this.#disableAfterRemoteReset();
++        return { ok: false, code: "cloud-reset", error: this._lastError };
++      }
++
++      const matchingVaults = [];
++      for (const target of activeTargets) {
++        if (
++          target.remoteVault &&
++          target.remoteVault.vaultId === this.state.vault.vaultId
++        ) {
++          matchingVaults.push(target.remoteVault);
++        }
++      }
++      const chosenVault = chooseCanonicalVault(this.state.vault, matchingVaults);
++      if (chosenVault.changed && chosenVault.vault) {
++        this.state.vault = chosenVault.vault;
++      }
++      const vaultText = JSON.stringify(this.state.vault);
++      const vaultMd5 = md5Hex(vaultText);
++      const vaultSize = utf8ByteLength(vaultText);
++      await Promise.all(
++        activeTargets.map(async target => {
++          const upToDate =
++            target.status !== "empty" &&
++            target.remoteVault &&
++            JSON.stringify(target.remoteVault) === vaultText;
++          if (upToDate) {
++            if (target.cache.vault && !target.cache.vault.md5) {
++              target.cache.vault.md5 = vaultMd5;
+             }
+-            remoteRecords.set(cloudId, record);
+-            continue;
+-          } catch (error) {
+-            delete groupCache[cloudId];
++            return;
+           }
+-        }
+-        needDownload.push({ cloudId, entry });
+-      }
+-      const downloadedGroups = await runWithConcurrency(
+-        needDownload,
+-        SYNC_NETWORK_CONCURRENCY,
+-        async ({ cloudId, entry }) => {
+-          let text;
+           try {
+-            text = await provider.getText(`${GROUPS_DIR}/${entry.name}`);
++            await target.provider.putText(VAULT_FILE, vaultText);
++            target.remoteVault = this.state.vault;
++            target.status = "ok";
++            target.cache.vault = {
++              md5: vaultMd5,
++              modified: Date.now(),
++              size: vaultSize,
++            };
++            target.provider.markExistingDirectory?.("");
+           } catch (error) {
+-            throw normalizeError(error, "remote-read-failed");
+-          }
+-          if (text === null) {
+-            return { cloudId, record: null };
+-          }
+-          let decrypted;
+-          try {
+-            decrypted = await decryptJson(
+-              text,
+-              groupsKey,
+-              `${GROUP_AAD_PREFIX}${cloudId}`
++            this.#markTargetFailed(
++              target,
++              normalizeError(error, "vault-upload-failed")
+             );
+-          } catch (error) {
+-            const decryptError = makeError("decrypt-failed", error);
+-            decryptError.cloudId = cloudId;
+-            throw decryptError;
+-          }
+-          let record;
+-          try {
+-            record = normalizeRemoteRecord(decrypted, cloudId);
+-          } catch (error) {
+-            throw makeError("invalid-remote-record", error);
+           }
+-          if (cloudId === "main" && record.group.deleted) {
+-            // The main group cannot be removed; ignore stale remote tombstones.
+-            return { cloudId, record: null };
+-          }
+-          return {
+-            cloudId,
+-            record,
+-            md5: entry.md5 || md5Hex(text),
+-            modified: entry.modified || 0,
+-            size: entry.size || 0,
+-          };
+-        }
++        })
+       );
+-      for (const result of downloadedGroups) {
+-        if (!result.record) {
+-          if (groupCache) {
+-            delete groupCache[result.cloudId];
+-          }
+-          continue;
+-        }
+-        remoteRecords.set(result.cloudId, result.record);
+-        if (groupCache) {
+-          groupCache[result.cloudId] = {
+-            md5: result.md5,
+-            modified: result.modified,
+-            size: result.size,
+-            record: normalizeRemoteRecord(result.record, result.cloudId),
+-          };
+-        }
++      activeTargets = activeTargets.filter(target => !target.failed);
++      if (!activeTargets.length) {
++        const first = targets.find(target => target.error);
++        throw normalizeError(first?.error || makeError("vault-upload-failed"));
+       }
+ 
+       // Pick up any local edits that happened while waiting for the network.
+@@ -2724,9 +3705,12 @@ export class PersonalSync {
+ 
+       let mergedContainers = null;
+       if (containersEnabled) {
++        const combinedRemoteContainers = mergeRemoteContainerMaps(
++          activeTargets.map(target => target.remoteContainers)
++        );
+         mergedContainers = mergeContainerWorld(
+           this.state.containers,
+-          remoteContainers
++          combinedRemoteContainers
+         );
+         this._applying = true;
+         try {
+@@ -2738,7 +3722,10 @@ export class PersonalSync {
+         }
+       }
+ 
+-      const merged = mergeWorld(this.state.groups, remoteRecords);
++      const combinedRemoteGroups = mergeRemoteGroupMaps(
++        activeTargets.map(target => target.remoteGroups)
++      );
++      const merged = mergeWorld(this.state.groups, combinedRemoteGroups);
+       this._applying = true;
+       try {
+         await applyMergedWorld({
+@@ -2750,116 +3737,31 @@ export class PersonalSync {
+         this._applying = false;
+       }
+       try {
+-        // A synced selection inside a collapsed folder expands it again; this
+-        // schedules a follow-up push so the new state reaches other devices.
+         this.manager.ensureSelectedStackExpanded?.();
+       } catch (error) {
+         console.error("PersonalSync: cannot expand selected folder", error);
+       }
+ 
+-      const pendingGroupUploads = [];
+-      for (const [cloudId, record] of Object.entries(merged)) {
+-        if (cloudId === "main" && isMainGroupLocalOnly(this.manager)) {
+-          // Keep the remote main record untouched while the local main group
+-          // is disabled on this device.
+-          continue;
+-        }
+-        const remote = remoteRecords.get(cloudId) || null;
+-        if (remote && sameGroupRecord(record, remote)) {
+-          continue;
+-        }
+-        pendingGroupUploads.push({ cloudId, record });
+-      }
+-      await runWithConcurrency(
+-        pendingGroupUploads,
+-        SYNC_NETWORK_CONCURRENCY,
+-        async ({ cloudId, record }) => {
+-          let encrypted;
+-          try {
+-            encrypted = await encryptJson(
+-              record,
+-              groupsKey,
+-              `${GROUP_AAD_PREFIX}${cloudId}`
+-            );
+-          } catch (error) {
+-            throw makeError("encrypt-failed", error);
+-          }
+-          try {
+-            await provider.putText(`${GROUPS_DIR}/${cloudId}.json`, encrypted);
+-          } catch (error) {
+-            throw normalizeError(error, "remote-write-failed");
+-          }
+-          const normalized = normalizeRemoteRecord(record, cloudId);
+-          remoteRecords.set(cloudId, normalized);
+-          if (shadow) {
+-            shadow.remoteGroups[cloudId] = {
+-              md5: md5Hex(encrypted),
+-              modified: Date.now(),
+-              size: utf8ByteLength(encrypted),
+-              record: normalizeRemoteRecord(normalized, cloudId),
+-            };
+-          }
+-        }
++      await Promise.all(
++        activeTargets.map(target =>
++          this.#pushGroupsToTarget(target, merged, groupsKey)
++        )
+       );
+-
++      activeTargets = activeTargets.filter(target => !target.failed);
+       if (containersEnabled && mergedContainers) {
+-        const pendingContainerUploads = [];
+-        for (const [syncId, record] of Object.entries(mergedContainers)) {
+-          if (!isValidContainerSyncId(syncId)) {
+-            continue;
+-          }
+-          const remote = remoteContainers.get(syncId) || null;
+-          if (remote && sameContainerRecord(record, remote)) {
+-            continue;
+-          }
+-          pendingContainerUploads.push({ syncId, record });
+-        }
+-        await runWithConcurrency(
+-          pendingContainerUploads,
+-          SYNC_NETWORK_CONCURRENCY,
+-          async ({ syncId, record }) => {
+-            let encrypted;
+-            try {
+-              encrypted = await encryptJson(
+-                record,
+-                groupsKey,
+-                `${CONTAINER_AAD_PREFIX}${syncId}`
+-              );
+-            } catch (error) {
+-              throw makeError("encrypt-failed", error);
+-            }
+-            try {
+-              await provider.putText(
+-                `${CONTAINERS_DIR}/${syncId}.json`,
+-                encrypted
+-              );
+-            } catch (error) {
+-              throw normalizeError(error, "remote-write-failed");
+-            }
+-            const normalized = normalizeContainerRecord(record, syncId);
+-            remoteContainers.set(syncId, normalized);
+-            if (shadow) {
+-              shadow.remoteContainers[syncId] = {
+-                md5: md5Hex(encrypted),
+-                modified: Date.now(),
+-                size: utf8ByteLength(encrypted),
+-                record: normalizeContainerRecord(normalized, syncId),
+-              };
+-            }
+-          }
++        await Promise.all(
++          activeTargets.map(target =>
++            this.#pushContainersToTarget(target, mergedContainers, groupsKey)
++          )
+         );
++        activeTargets = activeTargets.filter(target => !target.failed);
++      }
++      if (!activeTargets.length) {
++        const first = targets.find(target => target.error);
++        throw normalizeError(first?.error || makeError("sync-failed"));
+       }
+ 
+       if (this._categoriesShadow) {
+-        let dataEntries;
+-        try {
+-          dataEntries = await provider.list(DATA_DIR);
+-        } catch (error) {
+-          throw normalizeError(error, "remote-list-failed");
+-        }
+-        if (dataEntries?.length) {
+-          provider.markExistingDirectory?.(DATA_DIR);
+-        }
+         for (const adapter of this.#getAdapters()) {
+           const category = adapter.category;
+           if (!getSyncCategoryEnabled(category)) {
+@@ -2872,8 +3774,7 @@ export class PersonalSync {
+           try {
+             await this.#syncCategory(
+               adapter,
+-              provider,
+-              dataEntries,
++              activeTargets,
+               dirtySet,
+               syncTimings.categories
+             );
+@@ -2882,14 +3783,32 @@ export class PersonalSync {
+             this._categoryErrors[category] = normalized.code;
+             catState.dirtyShards = [...dirtySet];
+           }
++          activeTargets = activeTargets.filter(target => !target.failed);
+         }
+         await this.#saveCategoriesShadow();
+       }
+ 
++      const successfulTargets = targets.filter(target => !target.failed);
++      if (!successfulTargets.length) {
++        const first = targets.find(target => target.error);
++        throw normalizeError(first?.error || makeError("sync-failed"));
++      }
++      for (const target of successfulTargets) {
++        target.cache.lagging = false;
++        target.cache.initialized = true;
++        this.#clearProviderError(target.accountId);
++      }
++      for (const target of targets) {
++        if (target.failed && target.status !== "mismatch") {
++          target.cache.lagging = true;
++        }
++      }
++
+       this.state.lastSyncAt = Date.now();
+       this.state.lastError = null;
+       this._lastError = null;
+       syncTimings.totalMs = Date.now() - syncStartedAt;
++      await this.#saveCategoriesShadow();
+       await this.store.saveState();
+       this.#emit();
+       return {
+@@ -2897,6 +3816,7 @@ export class PersonalSync {
+         localChanged: localChanged || containersLocalChanged,
+         categoryErrors: { ...this._categoryErrors },
+         timings: syncTimings,
++        providers: this.#getProviderStatuses(),
+       };
+     } catch (error) {
+       const normalized = normalizeError(error);
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 529a3e8c1c76..c02ef82452d5 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -44,6 +44,7 @@ browser.jar:
+   content/browser/personal/personal-sync-groups.mjs      (content/personal-sync-groups.mjs)
+   content/browser/personal/personal-sync-containers.mjs  (content/personal-sync-containers.mjs)
+   content/browser/personal/personal-sync-records.mjs     (content/personal-sync-records.mjs)
++  content/browser/personal/personal-sync-multi.mjs       (content/personal-sync-multi.mjs)
+   content/browser/personal/personal-sync-bookmarks.mjs   (content/personal-sync-bookmarks.mjs)
+   content/browser/personal/personal-sync-history.mjs     (content/personal-sync-history.mjs)
+   content/browser/personal/personal-sync-passwords.mjs   (content/personal-sync-passwords.mjs)
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index a70e1ed750a3..160d0021dc2b 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -455,7 +455,7 @@ personal-sync-settings-header =
+     .heading = Sync
+ personal-sync-unavailable = Sync is not ready yet. Open this page in the main browser window or wait a moment.
+ personal-sync-other-window-hint = Sync runs in the main browser window. Groups and tabs in this window stay local.
+-personal-sync-notice-sync-required = Connect Yandex.Disk and set up a vault first.
++personal-sync-notice-sync-required = Connect a cloud drive and set up a vault first.
+ personal-sync-notice-sync-paused = Sync is paused. Turn it on in Settings to manage group sync.
+ personal-sync-status-title = Status
+ personal-sync-status-disabled = Sync is not configured
+@@ -485,7 +485,11 @@ personal-sync-category-creditcards = Payment cards
+ personal-sync-category-prefs = Settings
+ personal-sync-category-addons = Extensions and themes
+ personal-sync-category-error = Sync error
+-personal-sync-provider-title = Yandex.Disk
++personal-sync-provider-title = Cloud drives
++personal-sync-providers-hint = Connect one or more cloud drives. All connected drives mirror the same end-to-end encrypted vault, and sync continues through the remaining drives if one is unavailable.
++personal-sync-providers-label = Cloud drives
++personal-sync-providers-status-count = { $connected } of { $total } cloud drives connected
++personal-sync-provider-lagging = catching up
+ personal-sync-provider-yandex = Yandex.Disk
+ personal-sync-provider-connected = connected
+ personal-sync-provider-disconnected = not connected
+@@ -504,7 +508,7 @@ personal-sync-yandex-disconnected-notice = Yandex.Disk disconnected.
+ personal-sync-yandex-popup-title = Sign in to Yandex.Disk
+ personal-sync-yandex-popup-hint = Sign in to your Yandex account. The window will close automatically after access is granted.
+ personal-sync-success-provider = Connection checked successfully.
+-personal-sync-provider-connect-first = Connect Yandex.Disk to create or join an encrypted vault.
++personal-sync-provider-connect-first = Connect a cloud drive to create or join an encrypted vault.
+ personal-sync-checking-remote = Checking cloud data…
+ personal-sync-vault-title = Encryption and access
+ personal-sync-vault-found = An encrypted vault was found. Enter your passphrase to unlock it.
+@@ -515,7 +519,7 @@ personal-sync-recovery-toggle = Recover with recovery code
+ personal-sync-recovery-hint = Use the recovery code shown when the vault was created.
+ personal-sync-recovery-code-label = Recovery code
+ personal-sync-recovery-submit = Recover access
+-personal-sync-create-hint = Cloud files are end-to-end encrypted. Yandex.Disk sees only ciphertext. Use a passphrase of at least 8 characters. If you lose both the passphrase and recovery code and have no unlocked device, the data cannot be recovered.
++personal-sync-create-hint = Cloud files are end-to-end encrypted. Cloud drives see only ciphertext. Use a passphrase of at least 8 characters. If you lose both the passphrase and recovery code and have no unlocked device, the data cannot be recovered.
+ personal-sync-create-submit = Create vault
+ personal-sync-success-vault-created = Vault created. Sync started.
+ personal-sync-remember-key = Remember key on this device
+@@ -526,7 +530,7 @@ personal-sync-passphrase-change-label = New passphrase
+ personal-sync-passphrase-change-submit = Change passphrase
+ personal-sync-passphrase-changed = Passphrase changed. Recovery code is unchanged.
+ personal-sync-forgot-hint = If you lost both the passphrase and recovery code, you can delete the cloud data below and start over. Local groups and tabs will stay.
+-personal-sync-conflict = The cloud contains a different vault. Delete cloud data to start over, or use the device that created that vault.
++personal-sync-conflict = One of the clouds contains a different vault. Delete cloud data on that drive to start over, or use the device that created that vault.
+ personal-sync-recovery-title = Recovery code
+ personal-sync-recovery-warning = Save this code in a safe place. It is shown only once and can recover access if you forget your passphrase.
+ personal-sync-recovery-copy = Copy
+@@ -536,17 +540,19 @@ personal-sync-recovery-reveal = Show code
+ personal-sync-recovery-conceal = Hide
+ personal-sync-recovery-copied = Copied to clipboard.
+ personal-sync-reset-title = Danger zone
+-personal-sync-reset-hint = Deletes cloud data or resets sync completely. Local groups and tabs stay untouched in both cases.
++personal-sync-reset-hint = Deletes cloud data on the selected drives or resets sync completely. Local groups and tabs stay untouched in both cases.
+ personal-sync-reset-cloud-button = Delete cloud data
+ personal-sync-reset-full-button = Full sync reset
+-personal-sync-reset-cloud-confirm-message = Delete the encrypted files from the Yandex.Disk app folder (app:/personal-browser/sync/v1/) for good? No passphrase is needed. Local groups and tabs will stay, and Yandex.Disk will stay connected.
++personal-sync-reset-drives-title = Drives to clean
++personal-sync-reset-select-all = Select all
++personal-sync-reset-cloud-confirm-message = Delete the encrypted sync files from the selected cloud drives for good? No passphrase is needed. Local groups and tabs will stay, and cloud drives will stay connected.
+ personal-sync-reset-cloud-confirm = Delete cloud data
+-personal-sync-reset-full-confirm-message = Reset sync completely? Cloud data will be deleted if Yandex.Disk is connected, the remembered key will be forgotten, Yandex.Disk will be disconnected and sync will be turned off. Local groups and tabs will stay.
++personal-sync-reset-full-confirm-message = Reset sync completely? Cloud data will be deleted on the selected drives, the remembered key will be forgotten, all cloud drives will be disconnected and sync will be turned off. Local groups and tabs will stay.
+ personal-sync-reset-full-confirm = Reset sync completely
+ personal-sync-reset-cancel = Cancel
+-personal-sync-reset-done = Cloud data deleted. Local groups and tabs were not changed. Yandex.Disk is still connected.
+-personal-sync-full-reset-cloud-done = Sync reset completely. Cloud data deleted, Yandex.Disk disconnected. Local groups and tabs were not changed.
+-personal-sync-full-reset-local-done = Local sync data reset and Yandex.Disk disconnected. Cloud data was not deleted because Yandex.Disk was not connected. Local groups and tabs were not changed.
++personal-sync-reset-done = Cloud data deleted on the selected drives. Local groups and tabs were not changed. Cloud drives stay connected.
++personal-sync-full-reset-cloud-done = Sync reset completely. Cloud data deleted on the selected drives and all cloud drives disconnected. Local groups and tabs were not changed.
++personal-sync-full-reset-local-done = Local sync data reset and all cloud drives disconnected. Cloud data was not deleted. Local groups and tabs were not changed.
+ personal-sync-error-general = Sync error. Check your connection and try again.
+ personal-sync-error-invalid-passphrase = Wrong passphrase.
+ personal-sync-error-invalid-recovery-code = Invalid recovery code.
+@@ -555,10 +561,10 @@ personal-sync-error-passphrase-mismatch = Passphrases do not match.
+ personal-sync-error-passphrase-too-short = Passphrase is too short. Use at least 8 characters.
+ personal-sync-error-vault-already-exists = The cloud already has a vault. Unlock it or delete the cloud data first.
+ personal-sync-error-vault-mismatch = The cloud vault is different from this device’s vault.
+-personal-sync-error-provider-not-connected = Connect Yandex.Disk first.
++personal-sync-error-provider-not-connected = Connect a cloud drive first.
+ personal-sync-error-yandex-client-id-required = Yandex OAuth Client ID is missing.
+ personal-sync-error-yandex-code-required = Paste the confirmation code from Yandex.
+-personal-sync-error-oauth-not-started = Start Yandex sign-in first.
++personal-sync-error-oauth-not-started = Start cloud drive sign-in first.
+ personal-sync-error-yandex-token-failed = Yandex rejected the confirmation code. Try signing in again.
+ personal-sync-error-yandex-denied = Yandex did not grant access. Try signing in again.
+ personal-sync-error-yandex-timeout = Sign-in timed out. Try again.
+@@ -572,7 +578,7 @@ personal-sync-error-remember-key = Cannot save the key in the Password Manager.
+ personal-sync-error-cloud-reset = Cloud data was deleted elsewhere. Sync is disabled on this device; local groups and tabs were not changed.
+ personal-sync-error-locked = Unlock the vault first.
+ personal-sync-error-inactive = Sync is not active in this window.
+-personal-sync-error-no-vault = Vault not found. Check the Yandex.Disk connection.
++personal-sync-error-no-vault = Vault not found. Check the cloud drive connection.
+ personal-sync-error-not-ready = Sync is still starting.
+ 
+ ## Personal browser: private tabs

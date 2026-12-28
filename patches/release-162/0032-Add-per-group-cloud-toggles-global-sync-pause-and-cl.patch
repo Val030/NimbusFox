@@ -1,0 +1,1301 @@
+From a86f847fcadb2bdcd420b429f995a80e459f1d9f Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 18 Dec 2026 02:22:34 +0300
+Subject: [PATCH 032/158] Add per-group cloud toggles, global sync pause and
+ cloud cleanup
+
+---
+ .../personal/content/personal-cloud-off.svg   |   9 +
+ .../personal/content/personal-cloud.svg       |   7 +
+ .../personal/content/personal-groups-ui.mjs   | 220 +++++++++++++----
+ .../personal/content/personal-groups.css      |  43 +++-
+ .../personal/content/personal-sync-groups.mjs |  25 +-
+ .../content/personal-sync-settings.css        |  10 +
+ .../content/personal-sync-settings.mjs        | 223 ++++++++++++++++--
+ .../personal/content/personal-sync-store.mjs  |   2 +
+ .../personal/content/personal-sync.mjs        | 173 ++++++++++++--
+ .../personal/content/personal-tab-groups.mjs  |  21 +-
+ browser/components/personal/jar.mn            |   2 +
+ browser/locales/en-US/browser/personal.ftl    |  50 +++-
+ 12 files changed, 690 insertions(+), 95 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-cloud-off.svg
+ create mode 100644 browser/components/personal/content/personal-cloud.svg
+
+diff --git a/browser/components/personal/content/personal-cloud-off.svg b/browser/components/personal/content/personal-cloud-off.svg
+new file mode 100644
+index 000000000000..83d2227f7dd3
+--- /dev/null
++++ b/browser/components/personal/content/personal-cloud-off.svg
+@@ -0,0 +1,9 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
++  <path fill="none" stroke="context-stroke" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"
++        d="M4.75 12.4h6.35a2.75 2.75 0 0 0 .5-5.46 4 4 0 0 0-7.66-.66A3 3 0 0 0 4.75 12.4Z"/>
++  <path fill="none" stroke="context-stroke" stroke-width="1.35" stroke-linecap="round"
++        d="M2.4 2.4 13.6 13.6"/>
++</svg>
+diff --git a/browser/components/personal/content/personal-cloud.svg b/browser/components/personal/content/personal-cloud.svg
+new file mode 100644
+index 000000000000..b52d03faaf6a
+--- /dev/null
++++ b/browser/components/personal/content/personal-cloud.svg
+@@ -0,0 +1,7 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
++  <path fill="none" stroke="context-stroke" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"
++        d="M4.75 12.4h6.35a2.75 2.75 0 0 0 .5-5.46 4 4 0 0 0-7.66-.66A3 3 0 0 0 4.75 12.4Z"/>
++</svg>
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 5c451c144dc0..2f1a8199d5c9 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -1368,12 +1368,24 @@ export class PersonalGroupsUI {
+         ])
+       );
+     }
+-    if (this.manager.isCloudGroup(group)) {
++    const cloudVisual = this.manager.getGroupCloudVisualState(group);
++    if (
++      cloudVisual === "on" ||
++      cloudVisual === "off" ||
++      cloudVisual === "paused" ||
++      (cloudVisual === "inactive" && this.manager.isCloudGroup(group))
++    ) {
++      const cloudOn = cloudVisual === "on" || cloudVisual === "inactive";
+       chip.append(
+         h("img", {
+-          class: "personal-group-chip-cloud",
+-          src: "chrome://browser/skin/sync.svg",
++          class: `personal-group-chip-cloud${
++            cloudOn ? "" : " personal-group-chip-cloud-off"
++          }`,
++          src: cloudOn
++            ? "chrome://browser/content/personal/personal-cloud.svg"
++            : "chrome://browser/content/personal/personal-cloud-off.svg",
+           alt: "",
++          "aria-hidden": "true",
+         })
+       );
+     }
+@@ -1544,19 +1556,6 @@ export class PersonalGroupsUI {
+         text: String(count),
+       })
+     );
+-    if (this.manager.isCloudGroup(group)) {
+-      row.append(
+-        l10nAttrs(
+-          h("img", {
+-            class: "personal-row-icon personal-row-cloud",
+-            src: "chrome://browser/skin/sync.svg",
+-            alt: "",
+-            title: "Cloud group",
+-          }),
+-          "personal-groups-cloud-badge"
+-        )
+-      );
+-    }
+     const pinned = this.manager.isPinnedToPanel(group);
+     const pinButton = h("button", {
+       type: "button",
+@@ -1584,6 +1583,47 @@ export class PersonalGroupsUI {
+       this.#refreshDropdown();
+     });
+     row.append(pinButton);
++    const cloudVisual = this.manager.getGroupCloudVisualState(group);
++    if (cloudVisual !== "inactive") {
++      const cloudButton = h("button", {
++        type: "button",
++        class: `personal-row-icon-button personal-row-action personal-row-cloud-toggle personal-row-cloud-toggle-${cloudVisual} personal-row-cloud`,
++        "data-group-id": group.id,
++        "data-cloud-state": cloudVisual,
++        title: this.#cloudTooltipFallback(cloudVisual),
++        "aria-label": this.#cloudTooltipFallback(cloudVisual),
++      });
++      l10nAttrs(cloudButton, this.#cloudTooltipId(cloudVisual));
++      cloudButton.append(
++        h("img", {
++          class: "personal-row-icon personal-row-cloud-icon",
++          src:
++            cloudVisual === "on"
++              ? "chrome://browser/content/personal/personal-cloud.svg"
++              : "chrome://browser/content/personal/personal-cloud-off.svg",
++          alt: "",
++          "aria-hidden": "true",
++        })
++      );
++      cloudButton.addEventListener("click", event => {
++        event.preventDefault();
++        event.stopPropagation();
++        this.#requestCloudToggle(group);
++      });
++      row.append(cloudButton);
++    } else if (this.manager.isCloudGroup(group)) {
++      row.append(
++        l10nAttrs(
++          h("img", {
++            class: "personal-row-icon personal-row-cloud personal-row-cloud-icon",
++            src: "chrome://browser/content/personal/personal-cloud.svg",
++            alt: "",
++            title: "Cloud group",
++          }),
++          "personal-groups-cloud-badge"
++        )
++      );
++    }
+     const menuButton = h("button", {
+       type: "button",
+       class: "personal-row-icon-button personal-row-action",
+@@ -1754,31 +1794,18 @@ export class PersonalGroupsUI {
+         this.#positionGroupMenu();
+       })
+     );
+-    if (
+-      this.manager.isCloudGroup(group) &&
+-      !this.manager.isDefaultGroup(group)
+-    ) {
+-      popup.append(
+-        this.#createMenuItem(
+-          "personal-groups-menu-cloud-remove",
+-          "Remove from cloud",
+-          () => {
+-            this.closePopups();
+-            this.manager.removeFromCloud(group);
+-          }
+-        )
+-      );
+-    } else if (
+-      !this.manager.isCloudGroup(group) &&
+-      !this.manager.isDefaultGroup(group)
+-    ) {
++    const cloudVisual = this.manager.getGroupCloudVisualState(group);
++    if (cloudVisual !== "inactive") {
++      const cloudOn = cloudVisual === "on";
+       popup.append(
+         this.#createMenuItem(
+-          "personal-groups-menu-cloud-save",
+-          "Save to cloud",
++          cloudOn
++            ? "personal-groups-menu-cloud-remove"
++            : "personal-groups-menu-cloud-save",
++          cloudOn ? "Remove from cloud" : "Save to cloud",
+           () => {
+             this.closePopups();
+-            this.manager.saveToCloud(group);
++            this.#requestCloudToggle(group);
+           }
+         )
+       );
+@@ -1932,7 +1959,111 @@ export class PersonalGroupsUI {
+     };
+   }
+ 
+-  #createDialog(titleId, titleFallback) {
++  #cloudTooltipId(state) {
++    switch (state) {
++      case "on":
++        return "personal-groups-cloud-toggle-on-tooltip";
++      case "off":
++        return "personal-groups-cloud-toggle-off-tooltip";
++      case "paused":
++        return "personal-groups-cloud-toggle-paused-tooltip";
++      default:
++        return "personal-groups-cloud-toggle-setup-tooltip";
++    }
++  }
++
++  #cloudTooltipFallback(state) {
++    switch (state) {
++      case "on":
++        return "Group sync is on. Click to turn it off";
++      case "off":
++        return "Group sync is off. Click to turn it on";
++      case "paused":
++        return "Sync is paused. Open sync settings";
++      default:
++        return "Sync is not set up. Open sync settings";
++    }
++  }
++
++  #requestCloudToggle(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    this.closePopups();
++    const state = this.manager.getGroupCloudVisualState(group);
++    if (state === "paused" || state === "unavailable") {
++      this.manager.openSyncSettings(
++        state === "paused" ? "sync-paused" : "sync-required"
++      );
++      return;
++    }
++    if (state === "on") {
++      this.#confirmRemoveFromCloud(group);
++    } else if (state === "off") {
++      this.#confirmSaveToCloud(group);
++    }
++  }
++
++  #confirmRemoveFromCloud(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const isMain = this.manager.isDefaultGroup(group);
++    const name = this.manager.getGroupLabel(group) || "Group";
++    this.openConfirmDialog({
++      titleId: isMain
++        ? "personal-groups-dialog-cloud-main-remove-title"
++        : "personal-groups-dialog-cloud-remove-title",
++      titleFallback: isMain
++        ? "Disable sync for the main group?"
++        : `Remove group “${name}” from cloud?`,
++      titleArgs: isMain ? null : { name },
++      messageId: isMain
++        ? "personal-groups-dialog-cloud-main-remove-message"
++        : "personal-groups-dialog-cloud-remove-message",
++      messageFallback: isMain
++        ? "The main group will stay only on this device. The cloud main group on other devices will not change."
++        : "It will stay only on this device and will be removed on all other devices.",
++      messageArgs: isMain ? null : { name },
++      confirmId: isMain
++        ? "personal-groups-dialog-cloud-main-remove-confirm"
++        : "personal-groups-dialog-cloud-remove-confirm",
++      confirmFallback: isMain ? "Disable sync" : "Remove from cloud",
++      confirmStyle: "primary",
++      onConfirm: () => this.manager.removeFromCloud(group),
++    });
++  }
++
++  #confirmSaveToCloud(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const isMain = this.manager.isDefaultGroup(group);
++    const name = this.manager.getGroupLabel(group) || "Group";
++    this.openConfirmDialog({
++      titleId: isMain
++        ? "personal-groups-dialog-cloud-main-save-title"
++        : "personal-groups-dialog-cloud-save-title",
++      titleFallback: isMain
++        ? "Enable sync for the main group?"
++        : `Make group “${name}” a cloud group?`,
++      titleArgs: isMain ? null : { name },
++      messageId: isMain
++        ? "personal-groups-dialog-cloud-main-save-message"
++        : "personal-groups-dialog-cloud-save-message",
++      messageFallback: isMain
++        ? "Tabs in the main group will be synced with the cloud. The local main group will become a cloud group."
++        : "It will be available on all your devices with sync enabled.",
++      confirmId: isMain
++        ? "personal-groups-dialog-cloud-main-save-confirm"
++        : "personal-groups-dialog-cloud-save-confirm",
++      confirmFallback: isMain ? "Enable sync" : "Make cloud group",
++      confirmStyle: "primary",
++      onConfirm: () => this.manager.saveToCloud(group),
++    });
++  }
++
++  #createDialog(titleId, titleFallback, titleArgs = null) {
+     this.closeDialogs();
+     const backdrop = h("div", {
+       class: "personal-groups-dialog-backdrop",
+@@ -1947,7 +2078,8 @@ export class PersonalGroupsUI {
+     const title = l10n(
+       h("h2", { class: "personal-dialog-title" }),
+       titleId,
+-      titleFallback
++      titleFallback,
++      titleArgs
+     );
+     dialog.append(title);
+     this.#mountLayer(backdrop);
+@@ -1957,14 +2089,16 @@ export class PersonalGroupsUI {
+   openConfirmDialog({
+     titleId,
+     titleFallback,
++    titleArgs = null,
+     messageId,
+     messageFallback,
+     messageArgs = null,
+     confirmId,
+     confirmFallback,
++    confirmStyle = "danger",
+     onConfirm,
+   }) {
+-    const dialog = this.#createDialog(titleId, titleFallback);
++    const dialog = this.#createDialog(titleId, titleFallback, titleArgs);
+     const message = l10n(
+       h("p", { class: "personal-dialog-message" }),
+       messageId,
+@@ -1975,7 +2109,11 @@ export class PersonalGroupsUI {
+     const confirmButton = l10n(
+       h("button", {
+         type: "button",
+-        class: "personal-dialog-button personal-dialog-button-danger",
++        class: `personal-dialog-button${
++          confirmStyle === "primary"
++            ? " personal-dialog-button-primary"
++            : " personal-dialog-button-danger"
++        }`,
+       }),
+       confirmId,
+       confirmFallback
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index f0c13d23bc0f..5e1c29bf0dce 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -564,10 +564,17 @@
+ 
+ .personal-group-chip-cloud {
+   flex: 0 0 auto;
+-  width: 13px;
+-  height: 13px;
+-  -moz-context-properties: fill;
+-  fill: currentColor;
++  width: 14px;
++  height: 14px;
++  -moz-context-properties: fill, stroke;
++  fill: none;
++  stroke: currentColor;
++  color: light-dark(#168239, #70e08b);
++}
++
++.personal-group-chip-cloud-off {
++  color: var(--personal-text-muted);
++  opacity: 0.7;
+ }
+ 
+ .personal-group-chip-home {
+@@ -938,6 +945,34 @@ tab-group[personal-inactive] {
+   opacity: 0.75;
+ }
+ 
++.personal-row-icon.personal-row-cloud-icon {
++  width: calc(var(--personal-row-icon-size) + 2px);
++  height: calc(var(--personal-row-icon-size) + 2px);
++  -moz-context-properties: fill, stroke;
++  fill: none;
++  stroke: currentColor;
++  opacity: 1;
++}
++
++.personal-row-cloud-toggle {
++  color: var(--personal-text-muted);
++}
++
++.personal-row-cloud-toggle[data-cloud-state="on"] {
++  color: light-dark(#168239, #70e08b);
++}
++
++.personal-row-cloud-toggle[data-cloud-state="off"] {
++  color: var(--personal-text-muted);
++  opacity: 0.72;
++}
++
++.personal-row-cloud-toggle[data-cloud-state="paused"],
++.personal-row-cloud-toggle[data-cloud-state="unavailable"] {
++  color: var(--personal-text-muted);
++  opacity: 0.5;
++}
++
+ .personal-popup-menu-item {
+   display: flex;
+   align-items: center;
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index cbe6f50e9dc5..3a46f4465a76 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -119,6 +119,13 @@ export function markAllGroupsCloudByDefault(manager, shouldSync) {
+   return changed;
+ }
+ 
++export function isMainGroupLocalOnly(manager) {
++  const mainGroup = Array.from(manager.groups || []).find(
++    group => group?.isConnected && manager.isDefaultGroup(group)
++  );
++  return Boolean(mainGroup?.hasAttribute(ATTR_LOCAL_ONLY));
++}
++
+ export function collectLocalSnapshot(manager) {
+   const groups = [];
+   for (const group of Array.from(manager.groups || [])) {
+@@ -441,6 +448,11 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+         domGroups.set(cloudId, group);
+       }
+     }
++    const mainGroup =
++      Array.from(manager.groups || []).find(
++        item => item?.isConnected && manager.isDefaultGroup(item)
++      ) || null;
++    const mainLocalOnly = Boolean(mainGroup?.hasAttribute(ATTR_LOCAL_ONLY));
+ 
+     const entries = Object.entries(mergedGroups || {}).sort(([a], [b]) => {
+       if (a === "main") {
+@@ -453,6 +465,11 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+     });
+ 
+     for (const [cloudId, record] of entries) {
++      if (cloudId === "main" && mainLocalOnly) {
++        // The main group is local-only on this device; keep the remote main
++        // record for other devices without applying it here.
++        continue;
++      }
+       let group = domGroups.get(cloudId) || null;
+       if (record.group.deleted) {
+         if (group?.isConnected) {
+@@ -463,10 +480,7 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+       }
+       if (!group?.isConnected) {
+         if (cloudId === "main") {
+-          group =
+-            Array.from(manager.groups || []).find(item =>
+-              manager.isDefaultGroup(item)
+-            ) || null;
++          group = mainGroup;
+         }
+         if (!group?.isConnected) {
+           group = createCloudGroup(manager, cloudId, record.group);
+@@ -501,6 +515,9 @@ export function stripCloudAttributes(manager) {
+     group.removeAttribute(ATTR_CLOUD);
+     group.removeAttribute(ATTR_CLOUD_ID);
+     group.removeAttribute(ATTR_LOCAL_ONLY);
++    for (const tab of group.tabs || []) {
++      tab.removeAttribute(ATTR_SYNC_ID);
++    }
+   }
+   manager.ui?.scheduleUpdate();
+ }
+diff --git a/browser/components/personal/content/personal-sync-settings.css b/browser/components/personal/content/personal-sync-settings.css
+index deecf892a14a..47265fa36d6d 100644
+--- a/browser/components/personal/content/personal-sync-settings.css
++++ b/browser/components/personal/content/personal-sync-settings.css
+@@ -134,6 +134,16 @@ input[type="password"]:focus-visible {
+   margin: 0;
+ }
+ 
++.sync-toggle-row {
++  padding-top: 2px;
++  font-weight: var(--font-weight-semibold, 600);
++}
++
++.sync-toggle-row input[type="checkbox"] {
++  width: 18px;
++  height: 18px;
++}
++
+ .sync-actions {
+   display: flex;
+   flex-wrap: wrap;
+diff --git a/browser/components/personal/content/personal-sync-settings.mjs b/browser/components/personal/content/personal-sync-settings.mjs
+index cad566b30b23..cc48d8103e10 100644
+--- a/browser/components/personal/content/personal-sync-settings.mjs
++++ b/browser/components/personal/content/personal-sync-settings.mjs
+@@ -101,6 +101,7 @@ const ERROR_FALLBACKS = {
+ 
+ const PHASE_MAP = {
+   disabled: ["personal-sync-status-disabled", "Sync is not configured"],
++  paused: ["personal-sync-status-paused", "Sync is paused"],
+   locked: [
+     "personal-sync-status-locked",
+     "Vault is locked — enter your passphrase",
+@@ -135,7 +136,8 @@ export class PersonalSyncSettings extends MozLitElement {
+     _error: { state: true },
+     _notice: { state: true },
+     _recoveryCode: { state: true },
+-    _confirmReset: { state: true },
++    _resetMode: { state: true },
++    _confirmSyncToggle: { state: true },
+     _showRecovery: { state: true },
+     _syncAvailable: { state: true },
+     _otherWindow: { state: true },
+@@ -152,7 +154,8 @@ export class PersonalSyncSettings extends MozLitElement {
+     this._error = null;
+     this._notice = null;
+     this._recoveryCode = null;
+-    this._confirmReset = false;
++    this._resetMode = null;
++    this._confirmSyncToggle = null;
+     this._showRecovery = false;
+     this._syncAvailable = false;
+     this._otherWindow = false;
+@@ -211,7 +214,8 @@ export class PersonalSyncSettings extends MozLitElement {
+     this._notice = null;
+     this._remote = null;
+     this._recoveryCode = null;
+-    this._confirmReset = false;
++    this._resetMode = null;
++    this._confirmSyncToggle = null;
+     this._showRecovery = false;
+     if (!sync) {
+       this._status = null;
+@@ -256,6 +260,11 @@ export class PersonalSyncSettings extends MozLitElement {
+         id: "personal-sync-notice-sync-required",
+         fallback: "Connect Yandex.Disk and set up a vault first.",
+       };
++    } else if (notice === "sync-paused") {
++      this._notice = {
++        id: "personal-sync-notice-sync-paused",
++        fallback: "Sync is paused. Turn it on in Settings to manage group sync.",
++      };
+     }
+   }
+ 
+@@ -271,6 +280,9 @@ export class PersonalSyncSettings extends MozLitElement {
+       this._remote = null;
+       return;
+     }
++    if (status.paused) {
++      return;
++    }
+     if (prev && !prev.providerConnected && status.providerConnected) {
+       this._error = null;
+       this._notice = {
+@@ -400,7 +412,8 @@ export class PersonalSyncSettings extends MozLitElement {
+       this._remote = null;
+       this._recoveryCode = null;
+       this._showRecovery = false;
+-      this._confirmReset = false;
++      this._resetMode = null;
++      this._confirmSyncToggle = null;
+       this._notice = {
+         id: "personal-sync-yandex-disconnected-notice",
+         fallback: "Yandex.Disk disconnected.",
+@@ -484,29 +497,106 @@ export class PersonalSyncSettings extends MozLitElement {
+     });
+   };
+ 
+-  _onResetRequest = () => {
+-    this._confirmReset = true;
++  _onSyncEnabledChange = event => {
++    const target = Boolean(event.target.checked);
++    const status = this._status;
++    if (!status || !status.hasVault) {
++      return;
++    }
++    // Revert the native checkbox until the user confirms the change.
++    event.target.checked = Boolean(status.enabled);
++    if (target === Boolean(status.enabled)) {
++      return;
++    }
++    this._confirmSyncToggle = target ? "enable" : "disable";
++    this._resetMode = null;
++    this._error = null;
++    this._notice = null;
++  };
++
++  _onSyncToggleCancel = () => {
++    this._confirmSyncToggle = null;
++  };
++
++  _onSyncToggleConfirm = () => {
++    const target = this._confirmSyncToggle === "enable";
++    this._run(async () => {
++      await this._sync.setSyncEnabled(target);
++      this._confirmSyncToggle = null;
++      if (target) {
++        this._notice = {
++          id: "personal-sync-resume-done",
++          fallback: "Sync turned on.",
++        };
++      } else {
++        this._recoveryCode = null;
++        this._showRecovery = false;
++        this._resetMode = null;
++        this._notice = {
++          id: "personal-sync-pause-done",
++          fallback: "Sync turned off. Cloud data and keys are kept.",
++        };
++      }
++    });
++  };
++
++  _onResetCloudRequest = () => {
++    this._resetMode = "cloud";
++    this._confirmSyncToggle = null;
++    this._error = null;
++    this._notice = null;
++  };
++
++  _onResetFullRequest = () => {
++    this._resetMode = "full";
++    this._confirmSyncToggle = null;
++    this._error = null;
++    this._notice = null;
+   };
+ 
+   _onResetCancel = () => {
+-    this._confirmReset = false;
++    this._resetMode = null;
+   };
+ 
+-  _onResetConfirm = () => {
++  _onResetCloudConfirm = () => {
+     this._run(async () => {
+       await this._sync.resetCloud();
+       this._recoveryCode = null;
+-      this._confirmReset = false;
++      this._resetMode = null;
+       this._showRecovery = false;
+       this._remote = { exists: false };
+       this._error = null;
+       this._notice = {
+         id: "personal-sync-reset-done",
+-        fallback: "Cloud data deleted. Local groups and tabs were not changed.",
++        fallback:
++          "Cloud data deleted. Local groups and tabs were not changed. Yandex.Disk is still connected.",
+       };
+     });
+   };
+ 
++  _onResetFullConfirm = () => {
++    this._run(async () => {
++      const result = await this._sync.fullResetSync();
++      this._recoveryCode = null;
++      this._resetMode = null;
++      this._confirmSyncToggle = null;
++      this._showRecovery = false;
++      this._remote = null;
++      this._error = null;
++      this._notice = result?.cloudDeleted
++        ? {
++            id: "personal-sync-full-reset-cloud-done",
++            fallback:
++              "Sync reset completely. Cloud data deleted, Yandex.Disk disconnected. Local groups and tabs were not changed.",
++          }
++        : {
++            id: "personal-sync-full-reset-local-done",
++            fallback:
++              "Local sync data reset and Yandex.Disk disconnected. Cloud data was not deleted because Yandex.Disk was not connected. Local groups and tabs were not changed.",
++          };
++    });
++  };
++
+   _onRecoveryCopy = () => {
+     const code = this._recoveryCode;
+     this._run(async () => {
+@@ -612,6 +702,55 @@ export class PersonalSyncSettings extends MozLitElement {
+               data-l10n-args=${JSON.stringify({ count: status.cloudGroups })}
+             ></div>`
+           : nothing}
++        ${status.hasVault && (status.enabled || status.paused)
++          ? html`
++              <label class="sync-checkbox-row sync-toggle-row">
++                <input
++                  type="checkbox"
++                  data-sync-field="sync-enabled"
++                  .checked=${Boolean(status.enabled)}
++                  ?disabled=${this._busy}
++                  @change=${this._onSyncEnabledChange}
++                />
++                <span data-l10n-id="personal-sync-toggle-label">Sync enabled</span>
++              </label>
++              ${this._confirmSyncToggle
++                ? html`
++                    <div
++                      class="sync-banner sync-banner-info"
++                      role="status"
++                      data-sync-banner="info"
++                      data-l10n-id=${this._confirmSyncToggle === "disable"
++                        ? "personal-sync-pause-confirm-message"
++                        : "personal-sync-resume-confirm-message"}
++                    ></div>
++                    <div class="sync-actions">
++                      <button
++                        type="button"
++                        class="sync-button ${this._confirmSyncToggle === "disable"
++                          ? "danger"
++                          : "primary"}"
++                        data-sync-action=${this._confirmSyncToggle === "disable"
++                          ? "sync-toggle-confirm-off"
++                          : "sync-toggle-confirm-on"}
++                        data-l10n-id=${this._confirmSyncToggle === "disable"
++                          ? "personal-sync-pause-confirm"
++                          : "personal-sync-resume-confirm"}
++                        ?disabled=${this._busy}
++                        @click=${this._onSyncToggleConfirm}
++                      ></button>
++                      <button
++                        type="button"
++                        class="sync-button"
++                        data-sync-action="sync-toggle-cancel"
++                        data-l10n-id="personal-sync-toggle-cancel"
++                        @click=${this._onSyncToggleCancel}
++                      >Cancel</button>
++                    </div>
++                  `
++                : nothing}
++            `
++          : nothing}
+         ${status.lastError && !this._error ? this._banner(status.lastError, { compact: true }) : nothing}
+       </section>
+     `;
+@@ -741,6 +880,7 @@ export class PersonalSyncSettings extends MozLitElement {
+     const remoteExists = this._remote?.exists === true;
+     const remoteEmpty = this._remote?.exists === false;
+     const checkingRemote = this._remote === null || this._remote === undefined;
++    const paused = status.phase === "paused";
+     return html`
+       <section class="sync-section" data-sync-section="vault">
+         <h2 data-l10n-id="personal-sync-vault-title">Encryption and access</h2>
+@@ -750,7 +890,11 @@ export class PersonalSyncSettings extends MozLitElement {
+               The cloud contains a different vault. Delete cloud data to start over, or use the device that created that vault.
+             </div>`
+           : nothing}
+-        ${status.unlocked
++        ${paused
++          ? html`<p class="sync-hint" data-l10n-id="personal-sync-paused-vault-hint">
++              Sync is paused. Turn it on above to unlock or manage the vault.
++            </p>`
++          : status.unlocked
+           ? html`
+               <div class="sync-actions sync-actions-row">
+                 <div class="sync-ok" data-l10n-id="personal-sync-unlocked-title">Vault unlocked</div>
+@@ -911,29 +1055,46 @@ export class PersonalSyncSettings extends MozLitElement {
+   }
+ 
+   _renderReset(status) {
+-    if (!status.providerConnected) {
++    if (!status.providerConnected && !status.hasVault) {
+       return nothing;
+     }
++    const resetMode = this._resetMode;
++    const confirming = resetMode === "cloud" || resetMode === "full";
++    const confirmAction =
++      resetMode === "cloud" ? "reset-cloud-confirm" : "reset-full-confirm";
++    const confirmId =
++      resetMode === "cloud"
++        ? "personal-sync-reset-cloud-confirm"
++        : "personal-sync-reset-full-confirm";
++    const messageId =
++      resetMode === "cloud"
++        ? "personal-sync-reset-cloud-confirm-message"
++        : "personal-sync-reset-full-confirm-message";
+     return html`
+       <section class="sync-section" data-sync-section="reset">
+         <h2 data-l10n-id="personal-sync-reset-title">Danger zone</h2>
+         <p class="sync-hint" data-l10n-id="personal-sync-reset-hint">
+-          Deletes all encrypted files from the Yandex.Disk app folder (app:/personal-browser/sync/v1/) and disables sync on this device. Local groups and tabs stay untouched. Works without the passphrase.
++          Deletes cloud data or resets sync completely. Local groups and tabs stay untouched in both cases.
+         </p>
+-        ${this._confirmReset
++        ${confirming
+           ? html`
+-              <div class="sync-banner sync-banner-error" role="status" data-sync-banner="error" data-l10n-id="personal-sync-reset-confirm-message">
+-                Delete the encrypted cloud files and keys for good? Without the passphrase or recovery code, the data cannot be restored.
+-              </div>
++              <div
++                class="sync-banner sync-banner-error"
++                role="status"
++                data-sync-banner="error"
++                data-l10n-id=${messageId}
++              ></div>
+               <div class="sync-actions">
+                 <button
+                   type="button"
+                   class="sync-button danger"
+-                  data-sync-action="reset-confirm"
+-                  data-l10n-id="personal-sync-reset-confirm"
++                  data-sync-action=${confirmAction}
++                  data-l10n-id=${confirmId}
+                   ?disabled=${this._busy}
+-                  @click=${this._onResetConfirm}
+-                >Delete cloud data</button>
++                  @click=${resetMode === "cloud"
++                    ? this._onResetCloudConfirm
++                    : this._onResetFullConfirm}
++                ></button>
+                 <button
+                   type="button"
+                   class="sync-button"
+@@ -945,14 +1106,26 @@ export class PersonalSyncSettings extends MozLitElement {
+             `
+           : html`
+               <div class="sync-actions">
++                ${status.providerConnected
++                  ? html`
++                      <button
++                        type="button"
++                        class="sync-button danger"
++                        data-sync-action="reset-cloud"
++                        data-l10n-id="personal-sync-reset-cloud-button"
++                        ?disabled=${this._busy}
++                        @click=${this._onResetCloudRequest}
++                      >Delete cloud data</button>
++                    `
++                  : nothing}
+                 <button
+                   type="button"
+                   class="sync-button danger"
+-                  data-sync-action="reset"
+-                  data-l10n-id="personal-sync-reset-button"
++                  data-sync-action="reset-full"
++                  data-l10n-id="personal-sync-reset-full-button"
+                   ?disabled=${this._busy}
+-                  @click=${this._onResetRequest}
+-                >Reset / delete cloud data</button>
++                  @click=${this._onResetFullRequest}
++                >Full sync reset</button>
+               </div>
+             `}
+       </section>
+diff --git a/browser/components/personal/content/personal-sync-store.mjs b/browser/components/personal/content/personal-sync-store.mjs
+index b1db67c5aa28..e6adad18849e 100644
+--- a/browser/components/personal/content/personal-sync-store.mjs
++++ b/browser/components/personal/content/personal-sync-store.mjs
+@@ -143,6 +143,7 @@ function emptyState() {
+     groups: {},
+     lastSyncAt: 0,
+     lastError: null,
++    paused: false,
+   };
+ }
+ 
+@@ -166,6 +167,7 @@ function normalizeState(value) {
+   if (value.lastError && typeof value.lastError === "object") {
+     state.lastError = value.lastError;
+   }
++  state.paused = Boolean(value.paused);
+   return state;
+ }
+ 
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index e29a37f77f4e..e79de73ae0a2 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -21,6 +21,7 @@ import {
+   applyMergedWorld,
+   collectLocalSnapshot,
+   ensureGroupCloud,
++  isMainGroupLocalOnly,
+   markAllGroupsCloudByDefault,
+   stripCloudAttributes,
+ } from "chrome://browser/content/personal/personal-sync-groups.mjs";
+@@ -167,6 +168,10 @@ export class PersonalSync {
+       await this.#refreshProviderInfo();
+ 
+       const prefs = getSyncPrefs();
++      if (prefs.enabled && this.state?.vault && this.state.paused) {
++        this.state.paused = false;
++        await this.store.saveState();
++      }
+       if (prefs.enabled && this.state.vault && prefs.rememberKey) {
+         try {
+           const key = await this.store.getRememberedMasterKey();
+@@ -267,8 +272,9 @@ export class PersonalSync {
+       window.clearInterval(this._periodicTimer);
+       this._periodicTimer = 0;
+     }
+-    const seconds = getSyncPrefs().autoSyncIntervalSeconds;
+-    if (!seconds) {
++    const prefs = getSyncPrefs();
++    const seconds = prefs.autoSyncIntervalSeconds;
++    if (!seconds || !prefs.enabled) {
+       return;
+     }
+     this._periodicTimer = window.setInterval(() => {
+@@ -320,9 +326,12 @@ export class PersonalSync {
+     const prefs = getSyncPrefs();
+     const hasVault = Boolean(this.state?.vault);
+     const unlocked = Boolean(this.masterKeyBytes);
++    const paused = Boolean(hasVault && !prefs.enabled && this.state?.paused);
+     let phase = "disabled";
+     if (this.active) {
+-      if (this._unlocking) {
++      if (hasVault && !prefs.enabled && this.state?.paused) {
++        phase = "paused";
++      } else if (this._unlocking) {
+         phase = "unlocking";
+       } else if (this._syncRunning) {
+         phase = "syncing";
+@@ -338,6 +347,7 @@ export class PersonalSync {
+       active: this.active,
+       phase,
+       enabled: prefs.enabled,
++      paused,
+       provider: prefs.provider,
+       providerConnected: Boolean(this._providerConnected),
+       hasVault,
+@@ -637,6 +647,62 @@ export class PersonalSync {
+     return Boolean(getSyncPrefs().enabled && this.state?.vault);
+   }
+ 
++  async setSyncEnabled(enabled) {
++    if (!this.active || this._destroyed) {
++      throw makeError("inactive");
++    }
++    if (!this.store) {
++      await this.ready;
++    }
++    const value = Boolean(enabled);
++    const prefs = getSyncPrefs();
++    if (value === prefs.enabled) {
++      return this.getStatus();
++    }
++    if (value) {
++      if (!this.state?.vault) {
++        throw makeError("no-vault");
++      }
++      setSyncPrefBool(SYNC_PREFS.enabled, true);
++      if (!this.masterKeyBytes && prefs.rememberKey) {
++        try {
++          const key = await this.store.getRememberedMasterKey();
++          if (key) {
++            this.masterKeyBytes = key;
++            this.groupsKey = await deriveGroupsKey(key);
++          }
++        } catch (error) {
++          console.error("PersonalSync: cannot read remembered key", error);
++        }
++      }
++      this._lastError = null;
++      if (this.state) {
++        this.state.lastError = null;
++        this.state.paused = false;
++      }
++      await this.store.saveState();
++      this.#startPeriodicTimer();
++      if (this.masterKeyBytes) {
++        this.markGroupsCloudByDefault();
++        this._forceSync = true;
++        this._dirty = false;
++        this.#scheduleInitialSync(0);
++      }
++    } else {
++      setSyncPrefBool(SYNC_PREFS.enabled, false);
++      this.#clearTimers();
++      this._forceSync = false;
++      this._dirty = false;
++      if (this.state) {
++        this.state.paused = true;
++        await this.store.saveState();
++      }
++    }
++    this.manager.ui?.scheduleUpdate();
++    this.#emit();
++    return this.getStatus();
++  }
++
+   async createNewVault(passphrase, { rememberKey = null } = {}) {
+     if (!this.active) {
+       throw makeError("inactive");
+@@ -682,6 +748,7 @@ export class PersonalSync {
+     this.state.groups = {};
+     this.state.lastSyncAt = 0;
+     this.state.lastError = null;
++    this.state.paused = false;
+     this._lastError = null;
+     this.masterKeyBytes = created.masterKeyBytes;
+     this.groupsKey = await deriveGroupsKey(created.masterKeyBytes);
+@@ -726,9 +793,11 @@ export class PersonalSync {
+       }
+     }
+     this.state.lastError = null;
++    this.state.paused = false;
+     this._lastError = null;
+     await this.store.saveState();
+     this.markGroupsCloudByDefault();
++    this.#startPeriodicTimer();
+     await this.#refreshProviderInfo();
+     this.#emit();
+   }
+@@ -858,7 +927,10 @@ export class PersonalSync {
+     return Boolean(enabled);
+   }
+ 
+-  async #clearLocalSyncState({ removeCloudAttrs = true } = {}) {
++  async #clearLocalSyncState({
++    removeCloudAttrs = true,
++    newDeviceId = false,
++  } = {}) {
+     if (this._initialTimer) {
+       window.clearTimeout(this._initialTimer);
+       this._initialTimer = 0;
+@@ -867,17 +939,26 @@ export class PersonalSync {
+       window.clearTimeout(this._pushTimer);
+       this._pushTimer = 0;
+     }
++    if (this._periodicTimer) {
++      window.clearInterval(this._periodicTimer);
++      this._periodicTimer = 0;
++    }
+     if (this.state) {
+       this.state.vault = null;
+       this.state.groups = {};
+       this.state.lastSyncAt = 0;
+       this.state.lastError = null;
++      this.state.paused = false;
++      if (newDeviceId) {
++        this.state.deviceId = Services.uuid.generateUUID().toString();
++      }
+     }
+     setSyncPrefBool(SYNC_PREFS.enabled, false);
+     this.masterKeyBytes = null;
+     this.groupsKey = null;
+     this._forceSync = false;
+     this._dirty = false;
++    this._lastError = null;
+     try {
+       await this.store.clearRememberedMasterKey();
+     } catch (error) {
+@@ -923,23 +1004,84 @@ export class PersonalSync {
+     } catch (error) {
+       throw normalizeError(error, "cloud-reset-failed");
+     }
++    this.#cancelYandexFlow({ notify: false });
++    this._oauthPending = null;
+     this._lastError = null;
+     await this.#clearLocalSyncState({ removeCloudAttrs: true });
+     await this.#refreshProviderInfo();
++    this.manager.ui?.scheduleUpdate();
+     this.#emit();
+     return true;
+   }
+ 
++  async fullResetSync() {
++    if (!this.active) {
++      throw makeError("inactive");
++    }
++    if (!this.store) {
++      await this.ready;
++    }
++    let cloudDeleted = false;
++    let provider = null;
++    try {
++      provider = await this.#createProvider();
++    } catch (error) {
++      provider = null;
++    }
++    if (provider) {
++      try {
++        await provider.reset();
++        cloudDeleted = true;
++      } catch (error) {
++        const normalized = normalizeError(error, "cloud-reset-failed");
++        if (
++          normalized.code !== "yandex-auth-required" &&
++          normalized.code !== "yandex-forbidden"
++        ) {
++          throw normalized;
++        }
++      }
++    }
++    this.#cancelYandexFlow({ notify: false });
++    this._oauthPending = null;
++    this._lastError = null;
++    await this.#clearLocalSyncState({
++      removeCloudAttrs: true,
++      newDeviceId: true,
++    });
++    try {
++      await this.store.clearYandexToken();
++    } catch (error) {
++      console.error("PersonalSync: cannot clear Yandex token", error);
++    }
++    this._providerConnected = false;
++    await this.#refreshProviderInfo();
++    this.manager.ui?.scheduleUpdate();
++    this.#emit();
++    return { cloudDeleted };
++  }
++
++  #openSyncRequiredNotice() {
++    const prefs = getSyncPrefs();
++    const paused = Boolean(this.state?.vault && !prefs.enabled);
++    this.openSettings(paused ? "sync-paused" : "sync-required");
++  }
++
+   removeGroupFromCloud(group) {
+-    if (!group?.isConnected || this.manager.isDefaultGroup(group)) {
++    if (!group?.isConnected || !this.active) {
+       return false;
+     }
+-    if (!this.active) {
++    if (!this.shouldSyncGroups()) {
++      this.#openSyncRequiredNotice();
+       return false;
+     }
++    const isMain = this.manager.isDefaultGroup(group);
+     group.removeAttribute("personal-cloud");
+     group.removeAttribute("personal-cloud-id");
+     group.setAttribute("personal-local-only", "true");
++    if (isMain && this.state?.groups) {
++      delete this.state.groups.main;
++    }
+     this._forceSync = true;
+     this.notifyLocalChange();
+     this.manager.ui?.scheduleUpdate();
+@@ -950,21 +1092,17 @@ export class PersonalSync {
+     if (!group?.isConnected || !this.active) {
+       return false;
+     }
+-    if (
+-      this.manager.isDefaultGroup(group) &&
+-      this.shouldSyncGroups()
+-    ) {
+-      this.ensureGroupCloud(group);
+-      return true;
+-    }
+     if (!this.shouldSyncGroups()) {
+-      this.openSettings("sync-required");
++      this.#openSyncRequiredNotice();
+       return false;
+     }
+     if (group.hasAttribute("personal-local-only")) {
+       group.removeAttribute("personal-local-only");
+     }
+-    if (!group.hasAttribute("personal-cloud") || !group.getAttribute("personal-cloud-id")) {
++    if (
++      !group.hasAttribute("personal-cloud") ||
++      !group.getAttribute("personal-cloud-id")
++    ) {
+       ensureGroupCloud(this.manager, group, { shouldSync: true });
+       this._forceSync = true;
+       this.notifyLocalChange();
+@@ -1220,6 +1358,11 @@ export class PersonalSync {
+       }
+ 
+       for (const [cloudId, record] of Object.entries(merged)) {
++        if (cloudId === "main" && isMainGroupLocalOnly(this.manager)) {
++          // Keep the remote main record untouched while the local main group
++          // is disabled on this device.
++          continue;
++        }
+         const remote = remoteRecords.get(cloudId) || null;
+         if (remote && sameGroupRecord(record, remote)) {
+           continue;
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index af4577662e04..e726aa3063f8 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -107,6 +107,25 @@ class PersonalTabGroupsManager {
+     return Boolean(group?.hasAttribute(PERSONAL_LOCAL_ONLY));
+   }
+ 
++  getGroupCloudVisualState(group) {
++    if (!this.sync?.active) {
++      return "inactive";
++    }
++    let status;
++    try {
++      status = this.sync.getStatus();
++    } catch (error) {
++      return "inactive";
++    }
++    if (!status?.hasVault) {
++      return "unavailable";
++    }
++    if (!status.enabled) {
++      return "paused";
++    }
++    return this.isCloudGroup(group) ? "on" : "off";
++  }
++
+   isDefaultGroup(group) {
+     return Boolean(
+       group?.hasAttribute(PERSONAL_MAIN_GROUP) ||
+@@ -1279,7 +1298,7 @@ class PersonalTabGroupsManager {
+   }
+ 
+   removeFromCloud(group) {
+-    if (!group?.isConnected || this.isDefaultGroup(group)) {
++    if (!group?.isConnected) {
+       return false;
+     }
+     if (this.sync?.active) {
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index fa1730a10b01..35193dc9a27b 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -6,6 +6,8 @@ browser.jar:
+   content/browser/personal/personal-tab-groups.mjs       (content/personal-tab-groups.mjs)
+   content/browser/personal/personal-groups-ui.mjs        (content/personal-groups-ui.mjs)
+   content/browser/personal/personal-groups.css           (content/personal-groups.css)
++  content/browser/personal/personal-cloud.svg            (content/personal-cloud.svg)
++  content/browser/personal/personal-cloud-off.svg        (content/personal-cloud-off.svg)
+   content/browser/personal/personal-sync-crypto.mjs      (content/personal-sync-crypto.mjs)
+   content/browser/personal/personal-sync-store.mjs       (content/personal-sync-store.mjs)
+   content/browser/personal/personal-sync-yandex.mjs      (content/personal-sync-yandex.mjs)
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 98949954990e..b92cfcc40166 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -94,18 +94,53 @@ personal-preferences-topbar-font-default =
+ ## Personal browser: end-to-end encrypted sync
+ 
+ personal-groups-menu-cloud-save = Save to cloud
++personal-groups-cloud-toggle-on-tooltip =
++    .title = Group sync is on. Click to turn it off
++    .aria-label = Group sync is on. Click to turn it off
++personal-groups-cloud-toggle-off-tooltip =
++    .title = Group sync is off. Click to turn it on
++    .aria-label = Group sync is off. Click to turn it on
++personal-groups-cloud-toggle-paused-tooltip =
++    .title = Sync is paused. Open sync settings
++    .aria-label = Sync is paused. Open sync settings
++personal-groups-cloud-toggle-setup-tooltip =
++    .title = Sync is not set up. Open sync settings
++    .aria-label = Sync is not set up. Open sync settings
++personal-groups-dialog-cloud-remove-title = Remove group “{ $name }” from cloud?
++personal-groups-dialog-cloud-remove-message = It will stay only on this device and will be removed on all other devices.
++personal-groups-dialog-cloud-remove-confirm = Remove from cloud
++personal-groups-dialog-cloud-main-remove-title = Disable sync for the main group?
++personal-groups-dialog-cloud-main-remove-message = The main group will stay only on this device. The cloud main group on other devices will not change.
++personal-groups-dialog-cloud-main-remove-confirm = Disable sync
++personal-groups-dialog-cloud-save-title = Make group “{ $name }” a cloud group?
++personal-groups-dialog-cloud-save-message = It will be available on all your devices with sync enabled.
++personal-groups-dialog-cloud-save-confirm = Make cloud group
++personal-groups-dialog-cloud-main-save-title = Enable sync for the main group?
++personal-groups-dialog-cloud-main-save-message = Tabs in the main group will be synced with the cloud. The local main group will become a cloud group.
++personal-groups-dialog-cloud-main-save-confirm = Enable sync
+ personal-sync-settings-title = Sync
+ personal-sync-settings-header =
+     .heading = Sync
+ personal-sync-unavailable = Sync is not ready yet. Open this page in the main browser window or wait a moment.
+ personal-sync-other-window-hint = Sync runs in the main browser window. Groups and tabs in this window stay local.
+ personal-sync-notice-sync-required = Connect Yandex.Disk and set up a vault first.
++personal-sync-notice-sync-paused = Sync is paused. Turn it on in Settings to manage group sync.
+ personal-sync-status-title = Status
+ personal-sync-status-disabled = Sync is not configured
+ personal-sync-status-locked = Vault is locked — enter your passphrase
+ personal-sync-status-unlocking = Checking passphrase…
+ personal-sync-status-syncing = Syncing…
+ personal-sync-status-ready = Connected
++personal-sync-status-paused = Sync is paused
++personal-sync-toggle-label = Sync enabled
++personal-sync-pause-confirm-message = Turn off sync? Cloud data and keys will be kept. Changes to groups and tabs will not be sent or loaded until sync is turned back on.
++personal-sync-pause-confirm = Turn off sync
++personal-sync-resume-confirm-message = Turn on sync? If the vault is locked, you will need to enter your passphrase.
++personal-sync-resume-confirm = Turn on sync
++personal-sync-toggle-cancel = Cancel
++personal-sync-pause-done = Sync turned off. Cloud data and keys are kept.
++personal-sync-resume-done = Sync turned on.
++personal-sync-paused-vault-hint = Sync is paused. Turn it on above to unlock or manage the vault.
+ personal-sync-last-sync = Last sync: { $time }
+ personal-sync-never-synced = Last sync: never
+ personal-sync-cloud-groups = Groups in cloud: { $count }
+@@ -158,12 +193,17 @@ personal-sync-recovery-copy-failed = Select the recovery code and copy it manual
+ personal-sync-recovery-hide = Hide code
+ personal-sync-recovery-copied = Copied to clipboard.
+ personal-sync-reset-title = Danger zone
+-personal-sync-reset-hint = Deletes all encrypted files from the Yandex.Disk app folder (app:/personal-browser/sync/v1/) and disables sync on this device. Local groups and tabs stay untouched. Works without the passphrase.
+-personal-sync-reset-button = Reset / delete cloud data
+-personal-sync-reset-confirm-message = Delete the encrypted cloud files and keys for good? Without the passphrase or recovery code, the data cannot be restored.
+-personal-sync-reset-confirm = Delete cloud data
++personal-sync-reset-hint = Deletes cloud data or resets sync completely. Local groups and tabs stay untouched in both cases.
++personal-sync-reset-cloud-button = Delete cloud data
++personal-sync-reset-full-button = Full sync reset
++personal-sync-reset-cloud-confirm-message = Delete the encrypted files from the Yandex.Disk app folder (app:/personal-browser/sync/v1/) for good? No passphrase is needed. Local groups and tabs will stay, and Yandex.Disk will stay connected.
++personal-sync-reset-cloud-confirm = Delete cloud data
++personal-sync-reset-full-confirm-message = Reset sync completely? Cloud data will be deleted if Yandex.Disk is connected, the remembered key will be forgotten, Yandex.Disk will be disconnected and sync will be turned off. Local groups and tabs will stay.
++personal-sync-reset-full-confirm = Reset sync completely
+ personal-sync-reset-cancel = Cancel
+-personal-sync-reset-done = Cloud data deleted. Local groups and tabs were not changed.
++personal-sync-reset-done = Cloud data deleted. Local groups and tabs were not changed. Yandex.Disk is still connected.
++personal-sync-full-reset-cloud-done = Sync reset completely. Cloud data deleted, Yandex.Disk disconnected. Local groups and tabs were not changed.
++personal-sync-full-reset-local-done = Local sync data reset and Yandex.Disk disconnected. Cloud data was not deleted because Yandex.Disk was not connected. Local groups and tabs were not changed.
+ personal-sync-error-general = Sync error. Check your connection and try again.
+ personal-sync-error-invalid-passphrase = Wrong passphrase.
+ personal-sync-error-invalid-recovery-code = Invalid recovery code.

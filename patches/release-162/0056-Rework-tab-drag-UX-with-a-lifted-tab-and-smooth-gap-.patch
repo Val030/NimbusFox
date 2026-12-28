@@ -1,0 +1,450 @@
+From 1de938912374455cc5f0cb1f117a9e860fa168f0 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 10:23:28 +0300
+Subject: [PATCH 056/158] Rework tab drag UX with a lifted tab and smooth gap
+ animation
+
+Drop the custom insertion marker and canvas ghost. The dragged tab itself now follows the pointer as an opaque lifted tab with an elevation shadow and no focus outline, while the OS drag image is suppressed with a transparent 1x1 canvas. Restore a smoother 220 ms cubic-bezier(0.2, 0, 0, 1) dragover transition and keep it active for siblings inside personal tab-group wrappers, which otherwise lost it because the dragged tab makes the whole native tab-group :active. Add pointer-travel hysteresis to drop-target switches so hand jitter near the swap threshold no longer makes neighbouring tabs bounce.
+---
+ .../tabbrowser/content/drag-and-drop.mjs      | 269 +++---------------
+ browser/themes/shared/tabbrowser/tabs.css     |  57 ++--
+ 2 files changed, 69 insertions(+), 257 deletions(-)
+
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index 30dc1717d66e..a76762fa8b40 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -55,46 +55,17 @@ const elementToMove = element => {
+   throw new Error(`Element "${element.tagName}" is not expected to move`);
+ };
+ 
+-/**
+- * Extract the 2D translation (in CSS pixels) from a CSS transform value.
+- *
+- * @param {string} value
+- * @returns {{ x: number, y: number }}
+- */
+-function getTransformTranslation(value) {
+-  if (!value || value == "none") {
+-    return { x: 0, y: 0 };
+-  }
+-  let match = value.match(/^matrix\(([^)]+)\)$/);
+-  if (match) {
+-    let parts = match[1].split(",").map(parseFloat);
+-    return { x: parts[4] || 0, y: parts[5] || 0 };
+-  }
+-  match = value.match(/^matrix3d\(([^)]+)\)$/);
+-  if (match) {
+-    let parts = match[1].split(",").map(parseFloat);
+-    return { x: parts[12] || 0, y: parts[13] || 0 };
+-  }
+-  match = value.match(/^translateX\(([^)]+)\)$/);
+-  if (match) {
+-    return { x: parseFloat(match[1]) || 0, y: 0 };
+-  }
+-  match = value.match(/^translateY\(([^)]+)\)$/);
+-  if (match) {
+-    return { x: 0, y: parseFloat(match[1]) || 0 };
+-  }
+-  match = value.match(/^translate\(([^)]+)\)$/);
+-  if (match) {
+-    let parts = match[1].split(",").map(parseFloat);
+-    return { x: parts[0] || 0, y: parts[1] || 0 };
+-  }
+-  return { x: 0, y: 0 };
+-}
+-
+ // How often to verify that moving-tab mode still has a drag session backing
+ // it.
+ const STALE_DRAG_CHECK_INTERVAL_MS = 1000;
+ 
++// Minimum pointer travel (CSS px) required to switch the drop target again.
++// This keeps neighbouring tabs from bouncing when the pointer jitters around
++// the swap threshold.
++const DROP_TARGET_HYSTERESIS_MIN_PX = 8;
++const DROP_TARGET_HYSTERESIS_MAX_PX = 16;
++const DROP_TARGET_HYSTERESIS_RATIO = 0.08;
++
+ export class TabDragAndDrop {
+   #dragTime = 0;
+   #pinnedDropIndicatorTimeout = null;
+@@ -923,7 +894,6 @@ export class TabDragAndDrop {
+     }
+     this._clearDragOverGroupingTimer();
+     this.#resetPinnedDropIndicator();
+-    this.#hideDropMarker();
+     this._tabbrowserTabs.removeAttribute("movingtab-group");
+     this._tabbrowserTabs.removeAttribute("movingtab-ungroup");
+     this._tabbrowserTabs.removeAttribute("movingtab-addToGroup");
+@@ -1340,55 +1310,21 @@ export class TabDragAndDrop {
+     // node to deliver the `dragend` event.  See bug 1345473.
+     dt.addElement(tab);
+ 
+-    // Use a lightweight tab-shaped ghost as the OS drag image rather than a
+-    // captured page screenshot thumbnail. Thumbnail capture ignored the hover
+-    // preview setting and caused an async image update at drag start.
+-    let scale = window.devicePixelRatio;
++    // Suppress the OS drag image: the dragged tab itself is lifted above the
++    // strip and follows the pointer (Chrome/Yandex-like), so a separate ghost
++    // would only duplicate it.
+     let toDrag;
+-    let dragImageOffset = -16;
+-    let splitViewTab;
+-    if (isSplitViewWrapper(tab)) {
+-      splitViewTab = tab.tabs.find(t => t.selected);
+-    }
++    let dragImageOffset = 0;
+     if (isTabGroupLabel(tab)) {
+       toDrag = tab;
++      dragImageOffset = -16;
+     } else {
+-      const sourceTab = splitViewTab || (isTab(tab) ? tab : null);
+-      const sourceRect = elementToMove(tab).getBoundingClientRect();
+-      const cssWidth = Math.round(
+-        Math.min(Math.max(sourceRect.width || 160, 120), 220)
+-      );
+-      const cssHeight = 34;
+       const canvas = document.createElementNS(
+         "http://www.w3.org/1999/xhtml",
+         "canvas"
+       );
+-      canvas.width = Math.round(cssWidth * scale);
+-      canvas.height = Math.round(cssHeight * scale);
+-      const ctx = canvas.getContext("2d");
+-      ctx.scale(scale, scale);
+-      ctx.beginPath();
+-      ctx.roundRect(1, 1, cssWidth - 2, cssHeight - 2, 8);
+-      ctx.fillStyle = "rgba(43, 43, 51, 0.94)";
+-      ctx.fill();
+-      ctx.lineWidth = 1.5;
+-      ctx.strokeStyle = "#b58cff";
+-      ctx.stroke();
+-      const label = (sourceTab?.label || tab.label || "").trim();
+-      if (label) {
+-        ctx.fillStyle = "#ffffff";
+-        ctx.font = "13px system-ui, 'Segoe UI', sans-serif";
+-        ctx.textBaseline = "middle";
+-        let text = label;
+-        const maxWidth = cssWidth - 20;
+-        while (text.length > 1 && ctx.measureText(text).width > maxWidth) {
+-          text = text.slice(0, -1);
+-        }
+-        if (text !== label) {
+-          text = `${text.slice(0, Math.max(1, text.length - 1))}…`;
+-        }
+-        ctx.fillText(text, 10, cssHeight / 2);
+-      }
++      canvas.width = 1;
++      canvas.height = 1;
+       toDrag = canvas;
+     }
+     dt.setDragImage(toDrag, dragImageOffset, dragImageOffset);
+@@ -2143,9 +2079,10 @@ export class TabDragAndDrop {
+     dragData.animLastScreenPos ??= this._tabbrowserTabs.verticalMode
+       ? dragData.screenY
+       : dragData.screenX;
+-    let screenPos = this._tabbrowserTabs.verticalMode
++    let pointerPos = this._tabbrowserTabs.verticalMode
+       ? event.screenY
+       : event.screenX;
++    let screenPos = pointerPos;
+     if (screenPos == dragData.animLastScreenPos) {
+       return;
+     }
+@@ -2546,6 +2483,25 @@ export class TabDragAndDrop {
+       }
+     }
+ 
++    // Add hysteresis around drop-target switches: once the target changes,
++    // require the pointer to travel a bit further before switching again, so
++    // hand jitter near the threshold doesn't make neighbouring tabs bounce.
++    if (
++      newDropElementIndex != oldDropElementIndex &&
++      dragData.lastDropSwitchScreenPos != undefined
++    ) {
++      let hysteresis = Math.min(
++        DROP_TARGET_HYSTERESIS_MAX_PX,
++        Math.max(
++          DROP_TARGET_HYSTERESIS_MIN_PX,
++          tabSize * DROP_TARGET_HYSTERESIS_RATIO
++        )
++      );
++      if (Math.abs(pointerPos - dragData.lastDropSwitchScreenPos) < hysteresis) {
++        return;
++      }
++    }
++
+     if (
+       Tabbrowser.prefs.tabGroupsEnabled &&
+       (isTab(draggedTab) || isSplitViewWrapper(draggedTab)) &&
+@@ -2645,13 +2601,15 @@ export class TabDragAndDrop {
+       dropBefore == dragData.dropBefore &&
+       dropElement == dragData.dropElement
+     ) {
+-      this.#updateDropMarker(newDropElementIndex, movingTabs, movingTabsSet);
+       return;
+     }
+ 
+     dragData.dropElement = dropElement;
+     dragData.dropBefore = dropBefore;
+     dragData.animDropElementIndex = newDropElementIndex;
++    if (newDropElementIndex != oldDropElementIndex) {
++      dragData.lastDropSwitchScreenPos = pointerPos;
++    }
+ 
+     // Shift background tabs to leave a gap where the dragged tab
+     // would currently be dropped.
+@@ -2664,8 +2622,6 @@ export class TabDragAndDrop {
+       item = elementToMove(item);
+       item.style.transform = transform;
+     }
+-
+-    this.#updateDropMarker(newDropElementIndex, movingTabs, movingTabsSet);
+   }
+ 
+   _checkWithinPinnedContainerBounds({
+@@ -2743,154 +2699,6 @@ export class TabDragAndDrop {
+     }
+   }
+ 
+-  #hideDropMarker() {
+-    if (this._dropMarker) {
+-      this._dropMarker.hidden = true;
+-    }
+-  }
+-
+-  /**
+-   * @param {Element} item
+-   * @returns {{ left: number, right: number, top: number, bottom: number, width: number, height: number } | null}
+-   */
+-  #getFinalDragRect(item) {
+-    const el = elementToMove(item);
+-    const rect = el.getBoundingClientRect();
+-    if (!rect.width && !rect.height) {
+-      return null;
+-    }
+-    // Background tabs animate toward their new transform over a transition.
+-    // Use the final transform position so the marker is anchored to where the
+-    // gap will settle rather than lagging behind the animation.
+-    const currentShift = getTransformTranslation(
+-      window.getComputedStyle(el).transform
+-    );
+-    const finalShift = getTransformTranslation(el.style.transform);
+-    const dx = finalShift.x - currentShift.x;
+-    const dy = finalShift.y - currentShift.y;
+-    return {
+-      left: rect.left + dx,
+-      right: rect.right + dx,
+-      top: rect.top + dy,
+-      bottom: rect.bottom + dy,
+-      width: rect.width,
+-      height: rect.height,
+-    };
+-  }
+-
+-  /**
+-   * Show the insertion marker centered in the gap for a drop index. Anchoring
+-   * to the gap (rather than dropElement/dropBefore) keeps the marker in one
+-   * place when the "after previous tab" and "before next tab" targets describe
+-   * the same insertion point.
+-   *
+-   * @param {number} dropIndex
+-   * @param {Array} movingTabs
+-   * @param {Set} movingTabsSet
+-   */
+-  #updateDropMarker(dropIndex, movingTabs, movingTabsSet) {
+-    if (!Number.isInteger(dropIndex)) {
+-      this.#hideDropMarker();
+-      return;
+-    }
+-    let leftItem = null;
+-    let rightItem = null;
+-    for (const item of this._tabbrowserTabs.dragAndDropElements) {
+-      if (movingTabsSet.has(item)) {
+-        continue;
+-      }
+-      if (item.elementIndex < dropIndex) {
+-        leftItem = item;
+-      } else {
+-        rightItem = item;
+-        break;
+-      }
+-    }
+-    const leftRect = leftItem ? this.#getFinalDragRect(leftItem) : null;
+-    const rightRect = rightItem ? this.#getFinalDragRect(rightItem) : null;
+-    if (!leftRect && !rightRect) {
+-      this.#hideDropMarker();
+-      return;
+-    }
+-    const vertical = this._tabbrowserTabs.verticalMode;
+-    const rtl = this._rtlMode;
+-    let gapSize = 0;
+-    for (const tab of movingTabs) {
+-      const rect = elementToMove(tab).getBoundingClientRect();
+-      gapSize += vertical ? rect.height : rect.width;
+-    }
+-    let axisCenter;
+-    let crossStart;
+-    let crossSize;
+-    if (vertical) {
+-      const ref = rightRect || leftRect;
+-      crossStart = ref.left;
+-      crossSize = ref.width;
+-      if (leftRect && rightRect) {
+-        axisCenter = (leftRect.bottom + rightRect.top) / 2;
+-      } else if (rightRect) {
+-        axisCenter = rightRect.top - gapSize / 2;
+-      } else {
+-        axisCenter = leftRect.bottom + gapSize / 2;
+-      }
+-    } else {
+-      const ref = rightRect || leftRect;
+-      crossStart = ref.top;
+-      crossSize = ref.height;
+-      if (rtl) {
+-        if (leftRect && rightRect) {
+-          axisCenter = (rightRect.right + leftRect.left) / 2;
+-        } else if (rightRect) {
+-          axisCenter = rightRect.right + gapSize / 2;
+-        } else {
+-          axisCenter = leftRect.left - gapSize / 2;
+-        }
+-      } else if (leftRect && rightRect) {
+-        axisCenter = (leftRect.right + rightRect.left) / 2;
+-      } else if (rightRect) {
+-        axisCenter = rightRect.left - gapSize / 2;
+-      } else {
+-        axisCenter = leftRect.right + gapSize / 2;
+-      }
+-    }
+-    this.#showDropMarkerAt(axisCenter, crossStart, crossSize, vertical);
+-  }
+-
+-  #ensureDropMarker() {
+-    if (this._dropMarker?.isConnected) {
+-      return this._dropMarker;
+-    }
+-    const marker = document.createElementNS(
+-      "http://www.w3.org/1999/xhtml",
+-      "div"
+-    );
+-    marker.className = "nimbus-tab-drop-marker";
+-    marker.hidden = true;
+-    // Keep the marker outside #tabbrowser-tabs: appendChild there redirects
+-    // into the arrow scrollbox, where allTabs would treat the marker as a tab
+-    // (breaking gBrowser.browsers / CanCloseWindow after a drag).
+-    document.documentElement.appendChild(marker);
+-    this._dropMarker = marker;
+-    return marker;
+-  }
+-
+-  #showDropMarkerAt(axisCenter, crossStart, crossSize, vertical) {
+-    const marker = this.#ensureDropMarker();
+-    marker.classList.toggle("vertical", vertical);
+-    marker.hidden = false;
+-    if (vertical) {
+-      marker.style.left = `${crossStart}px`;
+-      marker.style.top = `${axisCenter}px`;
+-      marker.style.width = `${crossSize}px`;
+-      marker.style.height = "";
+-    } else {
+-      marker.style.left = `${axisCenter}px`;
+-      marker.style.top = `${crossStart}px`;
+-      marker.style.width = "";
+-      marker.style.height = `${crossSize}px`;
+-    }
+-  }
+-
+   #resetPinnedDropIndicator() {
+     this.#clearPinnedDropIndicatorTimer();
+     this._pinnedDropIndicator?.removeAttribute("visible");
+@@ -3034,7 +2842,6 @@ export class TabDragAndDrop {
+     );
+     let draggedTabContainer =
+       draggedTabDocument.documentGlobal.gBrowser.tabContainer;
+-    this.#hideDropMarker();
+     pinnedDropIndicator?.removeAttribute("visible");
+     pinnedDropIndicator?.removeAttribute("interactive");
+     draggedTabContainer.style.maxWidth = "";
+diff --git a/browser/themes/shared/tabbrowser/tabs.css b/browser/themes/shared/tabbrowser/tabs.css
+index e23b36749ba8..f270f85c585b 100644
+--- a/browser/themes/shared/tabbrowser/tabs.css
++++ b/browser/themes/shared/tabbrowser/tabs.css
+@@ -73,7 +73,7 @@
+   &[lwtheme] {
+     --tab-border-color-selected: var(--lwt-tab-line-color, currentColor);
+   }
+-  --tab-dragover-transition: transform 160ms var(--animation-easing-function);
++  --tab-dragover-transition: transform 220ms cubic-bezier(0.2, 0, 0, 1);
+   --tab-dragover-outline-color: var(--focus-outline-color);
+   --tab-vertical-scrollbar-color: auto;
+   @media (-moz-platform: macos) {
+@@ -262,6 +262,36 @@ tab-split-view-wrapper[dragtarget] {
+   }
+ }
+ 
++/* NimbusFox: Chrome/Yandex-like lifted tab while dragging in the same window. */
++#tabbrowser-tabs[movingtab] .tabbrowser-tab[dragtarget] {
++  z-index: 10 !important;
++  transition: none !important;
++  will-change: transform;
++}
++
++#tabbrowser-tabs[movingtab]
++  .tabbrowser-tab[dragtarget]
++  > .tab-stack
++  > .tab-background {
++  /* Opaque background + shadow so the dragged tab floats above its neighbours
++   * without their labels bleeding through, and no focus outline while dragging. */
++  background-color: var(--toolbar-background-color, var(--tab-background-color-selected)) !important;
++  background-image: linear-gradient(var(--tab-background-color-selected), var(--tab-background-color-selected)) !important;
++  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35) !important;
++  outline: none !important;
++}
++
++/* Personal groups wrap tabs in native tab-group elements, so the dragged tab
++ * makes its whole tab-group :active. Keep the dragover transition for its
++ * siblings in that case (only a dragged group label still disables it). */
++@media (prefers-reduced-motion: no-preference) {
++  #tabbrowser-tabs[movingtab]:has(.tabbrowser-tab[dragtarget], tab-split-view-wrapper[dragtarget])
++    .tabbrowser-tab[fadein]:not(:active, [multiselected]) {
++    transition: var(--tab-dragover-transition);
++    will-change: transform;
++  }
++}
++
+ .tabbrowser-tab {
+   --tab-label-mask-size: 1em;
+ 
+@@ -3254,31 +3284,6 @@ tab-group {
+   pointer-events: none;
+ }
+ 
+-/* NimbusFox: explicit insertion marker while dragging a tab in the same window. */
+-.nimbus-tab-drop-marker {
+-  position: fixed;
+-  z-index: 10;
+-  width: 2px;
+-  margin-left: -1px;
+-  border-radius: 999px;
+-  background-color: color-mix(in srgb, var(--color-accent-primary, #b58cff) 68%, transparent);
+-  pointer-events: none;
+-  transition:
+-    left 80ms ease-out,
+-    top 80ms ease-out;
+-}
+-
+-.nimbus-tab-drop-marker[hidden] {
+-  display: none;
+-}
+-
+-.nimbus-tab-drop-marker.vertical {
+-  width: auto;
+-  height: 2px;
+-  margin-left: 0;
+-  margin-top: -1px;
+-}
+-
+ .dragfeedback-tab {
+   appearance: none;
+   opacity: 0.65;

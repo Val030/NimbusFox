@@ -1,0 +1,1668 @@
+From e5d0031f3be103cafeed6089ab4c7188d6fe6b0f Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 17:19:31 +0300
+Subject: [PATCH 061/158] Refine mouse gestures: action hints, trail style,
+ cancel zone and per-gesture options
+
+---
+ browser/app/profile/firefox.js                |   7 +-
+ .../actors/PersonalMouseGesturesChild.sys.mjs | 117 ++++--
+ .../content/personal-gestures-data.mjs        |  80 +++-
+ .../content/personal-mouse-gestures.css       |  70 ++++
+ .../content/personal-mouse-gestures.mjs       | 378 +++++++++++++++---
+ .../preferences/config/nimbus-fox.mjs         | 100 +++--
+ browser/components/preferences/jar.mn         |   3 +
+ .../nimbus-fox-color-picker.css               |  31 ++
+ .../nimbus-fox-color-picker.mjs               |  63 +++
+ .../nimbus-fox-gesture-editor.css             |  19 +
+ .../nimbus-fox-gesture-editor.mjs             |  59 ++-
+ .../nimbus-fox-thickness-slider.mjs           |  69 ++++
+ browser/locales/en-US/browser/personal.ftl    |  84 ++--
+ 13 files changed, 901 insertions(+), 179 deletions(-)
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-thickness-slider/nimbus-fox-thickness-slider.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 4845e67a4b02..d79162cc5824 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1230,12 +1230,15 @@ pref("browser.personal.tabs.protectPinned", true);
+ // Personal browser: native mouse gestures.
+ pref("browser.personal.gestures.enabled", true);
+ pref("browser.personal.gestures.showTrail", true);
++pref("browser.personal.gestures.showHint", false);
++pref("browser.personal.gestures.showCancelZone", true);
++pref("browser.personal.gestures.trailThickness", 4);
++pref("browser.personal.gestures.trailColor", "#0a84ff");
+ pref("browser.personal.gestures.sensitivity", 24);
+-pref("browser.personal.gestures.closeTabTarget", "right");
+ pref("browser.personal.gestures.blacklist", "");
+ pref(
+   "browser.personal.gestures.map",
+-  '[{"gesture":"L","action":"back"},{"gesture":"R","action":"forward"},{"gesture":"U","action":"scrollTop"},{"gesture":"D","action":"scrollBottom"},{"gesture":"DU","action":"reload"},{"gesture":"UD","action":"reloadBypassCache"},{"gesture":"DR","action":"closeTab"},{"gesture":"UR","action":"newTab"},{"gesture":"LR","action":"nextTab"},{"gesture":"RL","action":"prevTab"},{"gesture":"DL","action":"reopenClosedTab"}]'
++  '[{"gesture":"L","action":"back"},{"gesture":"R","action":"forward"},{"gesture":"U","action":"scrollTop"},{"gesture":"D","action":"scrollBottom"},{"gesture":"DU","action":"reload"},{"gesture":"DL","action":"closeTabLeft"},{"gesture":"DR","action":"closeTabRight"},{"gesture":"UR","action":"newTab"},{"gesture":"UD","action":"reopenClosedTab"},{"gesture":"LR","action":"nextTab"},{"gesture":"RL","action":"prevTab"}]'
+ );
+ 
+ // Personal browser: smooth scrolling (MSD physics) enabled by default when
+diff --git a/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs b/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+index 7f5e38aac495..7249246bd5db 100644
+--- a/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
++++ b/browser/components/personal/actors/PersonalMouseGesturesChild.sys.mjs
+@@ -13,12 +13,14 @@ const SUPPRESS_CONTEXT_MENU_MS = 700;
+ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+   #tracking = false;
+   #active = false;
++  #cancelled = false;
+   #startX = 0;
+   #startY = 0;
+   #linkUrl = null;
+   #pageUrl = "";
+   #suppressContextMenuUntil = 0;
+   #contextMenuListener = null;
++  #keydownListener = null;
+ 
+   handleEvent(event) {
+     if (!event.isTrusted) {
+@@ -61,7 +63,7 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+   }
+ 
+   didDestroy() {
+-    this.#removeContextMenuListener();
++    this.#removeListeners();
+     this.#reset();
+   }
+ 
+@@ -75,20 +77,24 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+     if (!Services.prefs.getBoolPref(PREF_GESTURES_ENABLED, true)) {
+       return;
+     }
++    if (this.#isDisabledPage()) {
++      return;
++    }
+     this.#pageUrl = this.contentWindow.location.href;
+     if (this.#isBlacklisted()) {
+       return;
+     }
+     this.#tracking = true;
+     this.#active = false;
++    this.#cancelled = false;
+     this.#startX = event.screenX;
+     this.#startY = event.screenY;
+     this.#linkUrl = this.#getLinkUrl(event);
+-    this.#ensureContextMenuListener();
++    this.#ensureListeners();
+   }
+ 
+   #onMouseMove(event) {
+-    if (!this.#tracking) {
++    if (!this.#tracking || this.#cancelled) {
+       return;
+     }
+     if (!this.#active) {
+@@ -117,10 +123,12 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+     }
+     const wasActive = this.#active;
+     if (wasActive) {
+-      this.sendAsyncMessage("PersonalMouseGestures:End", {
+-        screenX: event.screenX,
+-        screenY: event.screenY,
+-      });
++      if (!this.#cancelled) {
++        this.sendAsyncMessage("PersonalMouseGestures:End", {
++          screenX: event.screenX,
++          screenY: event.screenY,
++        });
++      }
+       this.#suppressContextMenuUntil =
+         Date.now() + SUPPRESS_CONTEXT_MENU_MS;
+       try {
+@@ -133,6 +141,7 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+   #reset() {
+     this.#tracking = false;
+     this.#active = false;
++    this.#cancelled = false;
+     this.#linkUrl = null;
+   }
+ 
+@@ -151,6 +160,14 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+     return null;
+   }
+ 
++  #isDisabledPage() {
++    const href = this.contentWindow.location.href;
++    return (
++      href.startsWith("about:preferences") ||
++      href.startsWith("about:settings")
++    );
++  }
++
+   #isBlacklisted() {
+     let blacklist = "";
+     try {
+@@ -179,41 +196,65 @@ export class PersonalMouseGesturesChild extends JSWindowActorChild {
+     return false;
+   }
+ 
+-  #ensureContextMenuListener() {
+-    if (this.#contextMenuListener) {
+-      return;
+-    }
+-    this.#contextMenuListener = event => {
+-      if (
+-        this.#active ||
+-        (this.#suppressContextMenuUntil &&
+-          Date.now() < this.#suppressContextMenuUntil)
+-      ) {
+-        event.preventDefault();
+-        event.stopImmediatePropagation();
+-        if (!this.#active) {
+-          this.#suppressContextMenuUntil = 0;
+-        }
+-      }
+-    };
+-    this.contentWindow.addEventListener(
+-      "contextmenu",
+-      this.#contextMenuListener,
+-      true
+-    );
+-  }
+-
+-  #removeContextMenuListener() {
++  #ensureListeners() {
+     if (!this.#contextMenuListener) {
+-      return;
+-    }
+-    try {
+-      this.contentWindow.removeEventListener(
++      this.#contextMenuListener = event => {
++        if (
++          this.#active ||
++          (this.#suppressContextMenuUntil &&
++            Date.now() < this.#suppressContextMenuUntil)
++        ) {
++          event.preventDefault();
++          event.stopImmediatePropagation();
++          if (!this.#active) {
++            this.#suppressContextMenuUntil = 0;
++          }
++        }
++      };
++      this.contentWindow.addEventListener(
+         "contextmenu",
+         this.#contextMenuListener,
+         true
+       );
+-    } catch {}
+-    this.#contextMenuListener = null;
++    }
++    if (!this.#keydownListener) {
++      this.#keydownListener = event => {
++        if (
++          event.key === "Escape" &&
++          this.#tracking &&
++          this.#active &&
++          !this.#cancelled
++        ) {
++          event.preventDefault();
++          event.stopImmediatePropagation();
++          this.#cancelled = true;
++          this.sendAsyncMessage("PersonalMouseGestures:Cancel", {});
++        }
++      };
++      this.contentWindow.addEventListener("keydown", this.#keydownListener, true);
++    }
++  }
++
++  #removeListeners() {
++    if (this.#contextMenuListener) {
++      try {
++        this.contentWindow.removeEventListener(
++          "contextmenu",
++          this.#contextMenuListener,
++          true
++        );
++      } catch {}
++      this.#contextMenuListener = null;
++    }
++    if (this.#keydownListener) {
++      try {
++        this.contentWindow.removeEventListener(
++          "keydown",
++          this.#keydownListener,
++          true
++        );
++      } catch {}
++      this.#keydownListener = null;
++    }
+   }
+ }
+diff --git a/browser/components/personal/content/personal-gestures-data.mjs b/browser/components/personal/content/personal-gestures-data.mjs
+index bcd4633ffb77..527de0c346a6 100644
+--- a/browser/components/personal/content/personal-gestures-data.mjs
++++ b/browser/components/personal/content/personal-gestures-data.mjs
+@@ -5,10 +5,15 @@
+ export const PREF_GESTURES_ENABLED = "browser.personal.gestures.enabled";
+ export const PREF_GESTURES_SHOW_TRAIL =
+   "browser.personal.gestures.showTrail";
++export const PREF_GESTURES_SHOW_HINT = "browser.personal.gestures.showHint";
++export const PREF_GESTURES_SHOW_CANCEL_ZONE =
++  "browser.personal.gestures.showCancelZone";
++export const PREF_GESTURES_TRAIL_THICKNESS =
++  "browser.personal.gestures.trailThickness";
++export const PREF_GESTURES_TRAIL_COLOR =
++  "browser.personal.gestures.trailColor";
+ export const PREF_GESTURES_SENSITIVITY =
+   "browser.personal.gestures.sensitivity";
+-export const PREF_GESTURES_CLOSE_TARGET =
+-  "browser.personal.gestures.closeTabTarget";
+ export const PREF_GESTURES_MAP = "browser.personal.gestures.map";
+ export const PREF_GESTURES_BLACKLIST =
+   "browser.personal.gestures.blacklist";
+@@ -18,6 +23,11 @@ export const MIN_GESTURE_THRESHOLD = 12;
+ export const MAX_GESTURE_THRESHOLD = 48;
+ export const MAX_GESTURE_DIRECTIONS = 8;
+ 
++export const DEFAULT_TRAIL_THICKNESS = 4;
++export const MIN_TRAIL_THICKNESS = 1;
++export const MAX_TRAIL_THICKNESS = 10;
++export const DEFAULT_TRAIL_COLOR = "#0a84ff";
++
+ export const DIRECTION_ARROWS = {
+   L: "←",
+   R: "→",
+@@ -29,13 +39,14 @@ export const GESTURE_ACTIONS = [
+   { id: "back", l10nId: "personal-gesture-action-back" },
+   { id: "forward", l10nId: "personal-gesture-action-forward" },
+   { id: "reload", l10nId: "personal-gesture-action-reload" },
+-  {
+-    id: "reloadBypassCache",
+-    l10nId: "personal-gesture-action-reload-bypass-cache",
+-  },
+   { id: "scrollTop", l10nId: "personal-gesture-action-scroll-top" },
+   { id: "scrollBottom", l10nId: "personal-gesture-action-scroll-bottom" },
+-  { id: "closeTab", l10nId: "personal-gesture-action-close-tab" },
++  { id: "closeTabLeft", l10nId: "personal-gesture-action-close-tab-left" },
++  { id: "closeTabRight", l10nId: "personal-gesture-action-close-tab-right" },
++  {
++    id: "closeTabLastActive",
++    l10nId: "personal-gesture-action-close-tab-last-active",
++  },
+   { id: "newTab", l10nId: "personal-gesture-action-new-tab" },
+   { id: "duplicateTab", l10nId: "personal-gesture-action-duplicate-tab" },
+   {
+@@ -64,18 +75,21 @@ export const ACTION_BY_ID = new Map(
+   GESTURE_ACTIONS.map(action => [action.id, action])
+ );
+ 
++export const RELOAD_BYPASS_HINT_L10N_ID =
++  "personal-gesture-action-reload-bypass-cache";
++
+ export const DEFAULT_GESTURES = [
+   { gesture: "L", action: "back" },
+   { gesture: "R", action: "forward" },
+   { gesture: "U", action: "scrollTop" },
+   { gesture: "D", action: "scrollBottom" },
+   { gesture: "DU", action: "reload" },
+-  { gesture: "UD", action: "reloadBypassCache" },
+-  { gesture: "DR", action: "closeTab" },
++  { gesture: "DL", action: "closeTabLeft" },
++  { gesture: "DR", action: "closeTabRight" },
+   { gesture: "UR", action: "newTab" },
++  { gesture: "UD", action: "reopenClosedTab" },
+   { gesture: "LR", action: "nextTab" },
+   { gesture: "RL", action: "prevTab" },
+-  { gesture: "DL", action: "reopenClosedTab" },
+ ];
+ 
+ export function cloneDefaultGestures() {
+@@ -88,6 +102,16 @@ export function formatGesture(sequence) {
+     .join("");
+ }
+ 
++export function getActionHintL10nId(entry) {
++  if (!entry) {
++    return "";
++  }
++  if (entry.action === "reload" && entry.bypassCache) {
++    return RELOAD_BYPASS_HINT_L10N_ID;
++  }
++  return ACTION_BY_ID.get(entry.action)?.l10nId || "";
++}
++
+ export function normalizeGestureMap(value) {
+   let raw = value;
+   if (typeof raw === "string") {
+@@ -110,7 +134,14 @@ export function normalizeGestureMap(value) {
+       continue;
+     }
+     const gesture = String(item.gesture || "").toUpperCase();
+-    const action = String(item.action || "");
++    let action = String(item.action || "");
++    let bypassCache = item.bypassCache === true;
++    if (action === "reloadBypassCache") {
++      action = "reload";
++      bypassCache = true;
++    } else if (action === "closeTab") {
++      action = "closeTabRight";
++    }
+     if (
+       !/^[LRUD]{1,8}$/.test(gesture) ||
+       !ACTION_BY_ID.has(action) ||
+@@ -119,7 +150,11 @@ export function normalizeGestureMap(value) {
+       continue;
+     }
+     seen.add(gesture);
+-    result.push({ gesture, action });
++    const entry = { gesture, action };
++    if (action === "reload" && bypassCache) {
++      entry.bypassCache = true;
++    }
++    result.push(entry);
+   }
+   return result;
+ }
+@@ -139,6 +174,25 @@ export function clampGestureThreshold(value) {
+   );
+ }
+ 
++export function clampTrailThickness(value) {
++  const number = Number.parseInt(value, 10);
++  if (!Number.isFinite(number)) {
++    return DEFAULT_TRAIL_THICKNESS;
++  }
++  return Math.min(
++    MAX_TRAIL_THICKNESS,
++    Math.max(MIN_TRAIL_THICKNESS, number)
++  );
++}
++
++export function normalizeTrailColor(value, fallback = DEFAULT_TRAIL_COLOR) {
++  const color = String(value || "").trim();
++  if (/^#[0-9a-f]{6}$/i.test(color)) {
++    return color.toLowerCase();
++  }
++  return fallback;
++}
++
+ export function isUrlBlacklisted(url, blacklistText) {
+   if (!blacklistText) {
+     return false;
+@@ -148,7 +202,7 @@ export function isUrlBlacklisted(url, blacklistText) {
+   try {
+     host = new URL(href).hostname.toLowerCase();
+   } catch {}
+-  for (const rawLine of String(blacklistText).split(/\r?\n/)) {
++  for (const rawLine of String(blacklistText).split(/\r?\n|,/)) {
+     const entry = rawLine.trim().toLowerCase();
+     if (!entry) {
+       continue;
+diff --git a/browser/components/personal/content/personal-mouse-gestures.css b/browser/components/personal/content/personal-mouse-gestures.css
+index cca0136065c6..5c9ea27d261e 100644
+--- a/browser/components/personal/content/personal-mouse-gestures.css
++++ b/browser/components/personal/content/personal-mouse-gestures.css
+@@ -13,3 +13,73 @@
+ #personal-gesture-trail[active] {
+   display: block;
+ }
++
++#personal-gesture-hint {
++  position: fixed;
++  z-index: 2147483647;
++  display: none;
++  max-inline-size: 340px;
++  padding: 6px 10px;
++  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
++  border-radius: 8px;
++  background-color: color-mix(in srgb, var(--toolbar-bgcolor, #2b2a33) 92%, transparent);
++  color: var(--toolbar-color, #fff);
++  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
++  font-size: 13px;
++  line-height: 1.25;
++  white-space: nowrap;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  pointer-events: none;
++}
++
++#personal-gesture-hint[active] {
++  display: block;
++}
++
++#personal-gesture-hint .hint-arrows {
++  margin-inline-end: 6px;
++  font-weight: 700;
++  letter-spacing: 0.06em;
++}
++
++#personal-gesture-cancel-zone {
++  position: fixed;
++  left: 50%;
++  bottom: 44px;
++  z-index: 2147483646;
++  display: none;
++  flex-direction: column;
++  align-items: center;
++  justify-content: center;
++  gap: 4px;
++  inline-size: 88px;
++  block-size: 88px;
++  border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
++  border-radius: 14px;
++  background-color: color-mix(in srgb, var(--toolbar-bgcolor, #2b2a33) 78%, transparent);
++  color: var(--toolbar-color, #fff);
++  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
++  opacity: 0.85;
++  transform: translateX(-50%);
++  pointer-events: none;
++}
++
++#personal-gesture-cancel-zone[active] {
++  display: flex;
++}
++
++#personal-gesture-cancel-zone[over] {
++  border-color: #ff5a5f;
++  background-color: color-mix(in srgb, #ff5a5f 35%, var(--toolbar-bgcolor, #2b2a33));
++  opacity: 1;
++}
++
++#personal-gesture-cancel-zone svg {
++  inline-size: 26px;
++  block-size: 26px;
++}
++
++#personal-gesture-cancel-zone .cancel-label {
++  font-size: 12px;
++}
+diff --git a/browser/components/personal/content/personal-mouse-gestures.mjs b/browser/components/personal/content/personal-mouse-gestures.mjs
+index 4fb616246e28..c4dfc6513a08 100644
+--- a/browser/components/personal/content/personal-mouse-gestures.mjs
++++ b/browser/components/personal/content/personal-mouse-gestures.mjs
+@@ -6,18 +6,31 @@
+ 
+ import {
+   clampGestureThreshold,
++  clampTrailThickness,
++  DEFAULT_TRAIL_COLOR,
++  DEFAULT_TRAIL_THICKNESS,
++  formatGesture,
+   GestureRecognizer,
++  GESTURE_ACTIONS,
++  getActionHintL10nId,
+   normalizeGestureMap,
+-  PREF_GESTURES_CLOSE_TARGET,
++  normalizeTrailColor,
+   PREF_GESTURES_ENABLED,
+   PREF_GESTURES_MAP,
+   PREF_GESTURES_SENSITIVITY,
++  PREF_GESTURES_SHOW_CANCEL_ZONE,
++  PREF_GESTURES_SHOW_HINT,
+   PREF_GESTURES_SHOW_TRAIL,
++  PREF_GESTURES_TRAIL_COLOR,
++  PREF_GESTURES_TRAIL_THICKNESS,
++  RELOAD_BYPASS_HINT_L10N_ID,
+ } from "chrome://browser/content/personal/personal-gestures-data.mjs";
+ 
+-const TRAIL_COLOR_FALLBACK = "#0a84ff";
+-const TRAIL_WIDTH_PX = 4;
+ const TRAIL_HIDE_DELAY_MS = 120;
++const HINT_OFFSET_X = 16;
++const HINT_OFFSET_Y = 18;
++const CANCEL_ZONE_L10N_ID = "personal-gesture-cancel-zone";
++const NO_ACTION_L10N_ID = "personal-gesture-hint-no-action";
+ 
+ export class PersonalMouseGesturesManager {
+   constructor(win) {
+@@ -25,21 +38,36 @@ export class PersonalMouseGesturesManager {
+     this._gesture = null;
+     this._canvas = null;
+     this._ctx = null;
++    this._hint = null;
++    this._hintArrows = null;
++    this._hintLabel = null;
++    this._cancelZone = null;
++    this._cancelLabel = null;
+     this._clearTimer = 0;
++    this._labels = new Map();
++    this._labelsPromise = this._preloadLabels();
+     this._onUnload = () => this.destroy();
+     this.win.addEventListener("unload", this._onUnload, { once: true });
++    this.win.addEventListener("keydown", this._onKeyDown, true);
+   }
+ 
+   destroy() {
+     this._cancelClearTimer();
+     this._gesture = null;
+-    if (this._canvas) {
+-      this._canvas.remove();
+-      this._canvas = null;
+-      this._ctx = null;
++    this._hideOverlays(false);
++    for (const node of [this._canvas, this._hint, this._cancelZone]) {
++      node?.remove();
+     }
++    this._canvas = null;
++    this._ctx = null;
++    this._hint = null;
++    this._hintArrows = null;
++    this._hintLabel = null;
++    this._cancelZone = null;
++    this._cancelLabel = null;
+     try {
+       this.win.removeEventListener("unload", this._onUnload);
++      this.win.removeEventListener("keydown", this._onKeyDown, true);
+     } catch {}
+   }
+ 
+@@ -50,53 +78,138 @@ export class PersonalMouseGesturesManager {
+   get debugState() {
+     return {
+       active: !!this._gesture,
++      cancelled: !!this._gesture?.cancelled,
+       points: this._gesture?.points.length || 0,
+       sequence: this._gesture?.recognizer.sequence || "",
+       trailActive: !!this._canvas?.hasAttribute("active"),
++      thickness: this._gesture?.thickness ?? null,
++      color: this._gesture?.color ?? null,
++      hintActive: !!this._hint?.hasAttribute("active"),
++      hintArrows: this._hintArrows?.textContent || "",
++      hintLabel: this._hintLabel?.textContent || "",
++      cancelZoneActive: !!this._cancelZone?.hasAttribute("active"),
++      cancelZoneOver: !!this._cancelZone?.hasAttribute("over"),
+     };
+   }
+ 
++  async _preloadLabels() {
++    const ids = [
++      ...new Set([
++        ...GESTURE_ACTIONS.map(action => action.l10nId),
++        RELOAD_BYPASS_HINT_L10N_ID,
++        CANCEL_ZONE_L10N_ID,
++        NO_ACTION_L10N_ID,
++      ]),
++    ];
++    try {
++      const values = await this.win.document.l10n.formatValues(
++        ids.map(id => ({ id }))
++      );
++      ids.forEach((id, index) => {
++        if (values[index]) {
++          this._labels.set(id, values[index]);
++        }
++      });
++    } catch {}
++    if (this._cancelLabel) {
++      this._cancelLabel.textContent = this._labels.get(CANCEL_ZONE_L10N_ID) || "";
++    }
++    if (this._gesture && !this._gesture.cancelled) {
++      this._updateHint(
++        this._gesture.currentPoint,
++        this._gesture.recognizer.sequence
++      );
++    }
++  }
++
+   handleStart(data) {
+     if (!Services.prefs.getBoolPref(PREF_GESTURES_ENABLED, true)) {
+       return;
+     }
+     const threshold = clampGestureThreshold(
+-      Services.prefs.getIntPref(
+-        PREF_GESTURES_SENSITIVITY,
+-        24
+-      )
++      Services.prefs.getIntPref(PREF_GESTURES_SENSITIVITY, 24)
+     );
+     const showTrail = Services.prefs.getBoolPref(
+       PREF_GESTURES_SHOW_TRAIL,
+       true
+     );
++    const showHint = Services.prefs.getBoolPref(
++      PREF_GESTURES_SHOW_HINT,
++      false
++    );
++    const showCancelZone = Services.prefs.getBoolPref(
++      PREF_GESTURES_SHOW_CANCEL_ZONE,
++      true
++    );
++    const thickness = clampTrailThickness(
++      Services.prefs.getIntPref(
++        PREF_GESTURES_TRAIL_THICKNESS,
++        DEFAULT_TRAIL_THICKNESS
++      )
++    );
++    const color = normalizeTrailColor(
++      Services.prefs.getStringPref(
++        PREF_GESTURES_TRAIL_COLOR,
++        DEFAULT_TRAIL_COLOR
++      )
++    );
+     this._cancelClearTimer();
++    this._ensureOverlays();
+     const point = this._toClientPoint(data.screenX, data.screenY);
+     const recognizer = new GestureRecognizer(threshold);
+     recognizer.start(point.x, point.y);
+     this._gesture = {
+       recognizer,
+       points: [point],
++      currentPoint: point,
+       showTrail,
++      showHint,
++      showCancelZone,
++      thickness,
++      color,
+       linkUrl: data.linkUrl || null,
++      cancelled: false,
++      cancelRect: null,
++      map: normalizeGestureMap(
++        Services.prefs.getStringPref(PREF_GESTURES_MAP, "")
++      ),
+     };
+     if (showTrail) {
+-      this._ensureCanvas();
+       this._canvas.setAttribute("active", "true");
+       this._drawTrail();
+     }
++    this._hint.removeAttribute("active");
++    if (showCancelZone) {
++      this._cancelZone.setAttribute("active", "true");
++      this._cancelZone.removeAttribute("over");
++      this._gesture.cancelRect = this._cancelZone.getBoundingClientRect();
++    } else {
++      this._cancelZone.removeAttribute("active");
++    }
+   }
+ 
+   handleMove(data) {
+-    if (!this._gesture) {
++    if (!this._gesture || this._gesture.cancelled) {
+       return;
+     }
+     const point = this._toClientPoint(data.screenX, data.screenY);
++    this._gesture.currentPoint = point;
++    if (
++      this._gesture.showCancelZone &&
++      this._gesture.cancelRect &&
++      this._isInsideCancelZone(point)
++    ) {
++      this._cancelGestureByZone();
++      return;
++    }
+     this._gesture.recognizer.move(point.x, point.y);
+     this._gesture.points.push(point);
+     if (this._gesture.showTrail) {
+       this._drawTrail();
+     }
++    if (this._gesture.showHint) {
++      this._updateHint(point, this._gesture.recognizer.sequence);
++    }
+   }
+ 
+   handleEnd(data) {
+@@ -104,27 +217,80 @@ export class PersonalMouseGesturesManager {
+       return;
+     }
+     const gesture = this._gesture;
+-    if (Number.isFinite(data?.screenX) && Number.isFinite(data?.screenY)) {
++    if (
++      !gesture.cancelled &&
++      Number.isFinite(data?.screenX) &&
++      Number.isFinite(data?.screenY)
++    ) {
+       const point = this._toClientPoint(data.screenX, data.screenY);
+-      gesture.recognizer.move(point.x, point.y);
+-      gesture.points.push(point);
+-      if (gesture.showTrail) {
+-        this._drawTrail();
++      if (
++        gesture.showCancelZone &&
++        gesture.cancelRect &&
++        this._isInsideCancelZone(point)
++      ) {
++        gesture.cancelled = true;
++      } else {
++        gesture.currentPoint = point;
++        gesture.recognizer.move(point.x, point.y);
++        gesture.points.push(point);
++        if (gesture.showTrail) {
++          this._drawTrail();
++        }
+       }
+     }
+-    const sequence = gesture.recognizer.sequence;
++    const sequence = gesture.cancelled ? "" : gesture.recognizer.sequence;
+     this._gesture = null;
+-    this._finishTrail();
++    this._hideOverlays(true);
+     if (sequence) {
+       this._executeSequence(sequence, gesture.linkUrl);
+     }
+   }
+ 
+   handleCancel() {
++    if (!this._gesture) {
++      return;
++    }
+     this._gesture = null;
+-    this._finishTrail();
++    this.win._personalGestureSuppressContextMenuUntil = Date.now() + 600;
++    this._hideOverlays(false);
++  }
++
++  _cancelGestureByZone() {
++    if (!this._gesture || this._gesture.cancelled) {
++      return;
++    }
++    this._gesture.cancelled = true;
++    this._cancelZone?.setAttribute("over", "true");
++    this._hint?.removeAttribute("active");
++    this._cancelClearTimer();
++    if (this._canvas && this._ctx) {
++      this._canvas.removeAttribute("active");
++      this._ctx.clearRect(0, 0, this._canvas.width, this._canvas.height);
++    }
+   }
+ 
++  _isInsideCancelZone(point) {
++    const rect = this._gesture?.cancelRect;
++    if (!rect) {
++      return false;
++    }
++    return (
++      point.x >= rect.left &&
++      point.x <= rect.right &&
++      point.y >= rect.top &&
++      point.y <= rect.bottom
++    );
++  }
++
++  _onKeyDown = event => {
++    if (event.key !== "Escape" || !this._gesture || this._gesture.cancelled) {
++      return;
++    }
++    event.preventDefault();
++    event.stopPropagation();
++    this.handleCancel();
++  };
++
+   _toClientPoint(screenX, screenY) {
+     let originX = Number(this.win.mozInnerScreenX);
+     let originY = Number(this.win.mozInnerScreenY);
+@@ -140,20 +306,90 @@ export class PersonalMouseGesturesManager {
+     };
+   }
+ 
+-  _ensureCanvas() {
+-    if (this._canvas?.isConnected) {
++  _ensureOverlays() {
++    const doc = this.win.document;
++    const htmlNS = "http://www.w3.org/1999/xhtml";
++    if (!this._canvas?.isConnected) {
++      const canvas = doc.createElementNS(htmlNS, "canvas");
++      canvas.id = "personal-gesture-trail";
++      canvas.setAttribute("aria-hidden", "true");
++      doc.documentElement.appendChild(canvas);
++      this._canvas = canvas;
++      this._ctx = canvas.getContext("2d");
++    }
++    if (!this._hint?.isConnected) {
++      const hint = doc.createElementNS(htmlNS, "div");
++      hint.id = "personal-gesture-hint";
++      hint.setAttribute("aria-hidden", "true");
++      const arrows = doc.createElementNS(htmlNS, "span");
++      arrows.className = "hint-arrows";
++      const label = doc.createElementNS(htmlNS, "span");
++      label.className = "hint-label";
++      hint.append(arrows, label);
++      doc.documentElement.appendChild(hint);
++      this._hint = hint;
++      this._hintArrows = arrows;
++      this._hintLabel = label;
++    }
++    if (!this._cancelZone?.isConnected) {
++      const zone = doc.createElementNS(htmlNS, "div");
++      zone.id = "personal-gesture-cancel-zone";
++      zone.setAttribute("aria-hidden", "true");
++      const svgNS = "http://www.w3.org/2000/svg";
++      const svg = doc.createElementNS(svgNS, "svg");
++      svg.setAttribute("viewBox", "0 0 24 24");
++      svg.setAttribute("fill", "none");
++      svg.setAttribute("stroke", "currentColor");
++      svg.setAttribute("stroke-width", "2");
++      svg.setAttribute("stroke-linecap", "round");
++      svg.setAttribute("stroke-linejoin", "round");
++      const path = doc.createElementNS(svgNS, "path");
++      path.setAttribute(
++        "d",
++        "M3 6h18 M8 6V4h8v2 M6 6l1 14h10l1-14 M10 11v5 M14 11v5"
++      );
++      svg.appendChild(path);
++      const label = doc.createElementNS(htmlNS, "span");
++      label.className = "cancel-label";
++      label.textContent = this._labels.get(CANCEL_ZONE_L10N_ID) || "";
++      zone.append(svg, label);
++      doc.documentElement.appendChild(zone);
++      this._cancelZone = zone;
++      this._cancelLabel = label;
++    }
++  }
++
++  _updateHint(point, sequence) {
++    if (
++      !this._gesture?.showHint ||
++      !this._hint ||
++      !sequence ||
++      this._gesture.cancelled
++    ) {
++      this._hint?.removeAttribute("active");
+       return;
+     }
+-    const doc = this.win.document;
+-    const canvas = doc.createElementNS(
+-      "http://www.w3.org/1999/xhtml",
+-      "canvas"
+-    );
+-    canvas.id = "personal-gesture-trail";
+-    canvas.setAttribute("aria-hidden", "true");
+-    doc.documentElement.appendChild(canvas);
+-    this._canvas = canvas;
+-    this._ctx = canvas.getContext("2d");
++    const entry = this._gesture.map.find(item => item.gesture === sequence);
++    const labelId = entry ? getActionHintL10nId(entry) : NO_ACTION_L10N_ID;
++    const label = this._labels.get(labelId) || (entry ? entry.action : "—");
++    this._hintArrows.textContent = formatGesture(sequence);
++    this._hintLabel.textContent = label;
++    this._hint.setAttribute("active", "true");
++    const win = this.win;
++    const hintWidth = this._hint.offsetWidth || 160;
++    const hintHeight = this._hint.offsetHeight || 28;
++    let left = point.x + HINT_OFFSET_X;
++    let top = point.y + HINT_OFFSET_Y;
++    if (left + hintWidth > win.innerWidth - 8) {
++      left = point.x - hintWidth - HINT_OFFSET_X;
++    }
++    if (top + hintHeight > win.innerHeight - 8) {
++      top = point.y - hintHeight - HINT_OFFSET_Y;
++    }
++    left = Math.max(8, Math.min(left, win.innerWidth - hintWidth - 8));
++    top = Math.max(8, Math.min(top, win.innerHeight - hintHeight - 8));
++    this._hint.style.left = `${Math.round(left)}px`;
++    this._hint.style.top = `${Math.round(top)}px`;
+   }
+ 
+   _drawTrail() {
+@@ -180,19 +416,16 @@ export class PersonalMouseGesturesManager {
+     if (!points.length) {
+       return;
+     }
+-    const accent =
+-      win
+-        .getComputedStyle(win.document.documentElement)
+-        .getPropertyValue("--color-accent-primary")
+-        .trim() || TRAIL_COLOR_FALLBACK;
+-    ctx.strokeStyle = accent;
+-    ctx.fillStyle = accent;
+-    ctx.lineWidth = TRAIL_WIDTH_PX;
++    const thickness = this._gesture.thickness;
++    const color = this._gesture.color;
++    ctx.strokeStyle = color;
++    ctx.fillStyle = color;
++    ctx.lineWidth = thickness;
+     ctx.lineCap = "round";
+     ctx.lineJoin = "round";
+     if (points.length === 1) {
+       ctx.beginPath();
+-      ctx.arc(points[0].x, points[0].y, TRAIL_WIDTH_PX / 2, 0, Math.PI * 2);
++      ctx.arc(points[0].x, points[0].y, Math.max(1.5, thickness / 2), 0, Math.PI * 2);
+       ctx.fill();
+       return;
+     }
+@@ -204,6 +437,24 @@ export class PersonalMouseGesturesManager {
+     ctx.stroke();
+   }
+ 
++  _hideOverlays(fadeTrail) {
++    this._hint?.removeAttribute("active");
++    this._cancelZone?.removeAttribute("active");
++    this._cancelZone?.removeAttribute("over");
++    if (!this._canvas) {
++      return;
++    }
++    if (fadeTrail) {
++      this._finishTrail();
++    } else {
++      this._cancelClearTimer();
++      this._canvas.removeAttribute("active");
++      if (this._ctx) {
++        this._ctx.clearRect(0, 0, this._canvas.width, this._canvas.height);
++      }
++    }
++  }
++
+   _finishTrail() {
+     if (!this._canvas) {
+       return;
+@@ -235,10 +486,13 @@ export class PersonalMouseGesturesManager {
+       return;
+     }
+     this.win._personalGestureSuppressContextMenuUntil = Date.now() + 600;
+-    this.executeAction(entry.action, { linkUrl });
++    this.executeAction(entry.action, {
++      linkUrl,
++      bypassCache: entry.bypassCache === true,
++    });
+   }
+ 
+-  executeAction(actionId, { linkUrl = null } = {}) {
++  executeAction(actionId, { linkUrl = null, bypassCache = false } = {}) {
+     const win = this.win;
+     const gBrowser = this.gBrowser;
+     if (!gBrowser || win.closed) {
+@@ -258,21 +512,23 @@ export class PersonalMouseGesturesManager {
+           }
+           break;
+         case "reload":
+-          if (win.BrowserCommands?.reload) {
++          if (bypassCache) {
++            if (win.BrowserCommands?.reloadSkipCache) {
++              win.BrowserCommands.reloadSkipCache();
++            } else {
++              gBrowser.reloadWithFlags(
++                Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_CACHE |
++                  Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_PROXY
++              );
++            }
++          } else if (win.BrowserCommands?.reload) {
+             win.BrowserCommands.reload();
+           } else {
+             gBrowser.reload();
+           }
+           break;
+         case "reloadBypassCache":
+-          if (win.BrowserCommands?.reloadSkipCache) {
+-            win.BrowserCommands.reloadSkipCache();
+-          } else {
+-            gBrowser.reloadWithFlags(
+-              Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_CACHE |
+-                Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_PROXY
+-            );
+-          }
++          this.executeAction("reload", { linkUrl, bypassCache: true });
+           break;
+         case "scrollTop":
+           this._scrollContent(true);
+@@ -280,8 +536,15 @@ export class PersonalMouseGesturesManager {
+         case "scrollBottom":
+           this._scrollContent(false);
+           break;
++        case "closeTabLeft":
++          this._closeTab(tab, "left");
++          break;
++        case "closeTabRight":
+         case "closeTab":
+-          this._closeTab(tab);
++          this._closeTab(tab, "right");
++          break;
++        case "closeTabLastActive":
++          this._closeTab(tab, "lastActive");
+           break;
+         case "newTab": {
+           const newTab = gBrowser.addTrustedTab("about:newtab", {
+@@ -381,7 +644,6 @@ export class PersonalMouseGesturesManager {
+       actor.sendAsyncMessage("PersonalMouseGestures:Scroll", { top });
+       return;
+     }
+-    // Fallback if the actor is not available: use the chrome command.
+     if (top) {
+       this.win.goDoCommand?.("cmd_scrollTop");
+     } else {
+@@ -389,15 +651,11 @@ export class PersonalMouseGesturesManager {
+     }
+   }
+ 
+-  _closeTab(tab) {
++  _closeTab(tab, closeTarget = "right") {
+     const gBrowser = this.gBrowser;
+     if (!tab || tab.closing) {
+       return;
+     }
+-    const closeTarget = Services.prefs.getStringPref(
+-      PREF_GESTURES_CLOSE_TARGET,
+-      "right"
+-    );
+     const visible = gBrowser.visibleTabs.filter(t => t !== tab && !t.closing);
+     let next = null;
+     if (closeTarget === "left") {
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index eb714c9fd637..fe2aa5379a82 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -9,19 +9,29 @@ import { Preferences } from "chrome://global/content/preferences/Preferences.mjs
+ import { SettingGroupManager } from "chrome://browser/content/preferences/config/SettingGroupManager.mjs";
+ import {
+   clampGestureThreshold,
++  clampTrailThickness,
+   DEFAULT_GESTURE_THRESHOLD,
++  DEFAULT_TRAIL_THICKNESS,
++  normalizeTrailColor,
+   PREF_GESTURES_BLACKLIST,
+-  PREF_GESTURES_CLOSE_TARGET,
+   PREF_GESTURES_ENABLED,
+   PREF_GESTURES_MAP,
+   PREF_GESTURES_SENSITIVITY,
++  PREF_GESTURES_SHOW_CANCEL_ZONE,
++  PREF_GESTURES_SHOW_HINT,
+   PREF_GESTURES_SHOW_TRAIL,
++  PREF_GESTURES_TRAIL_COLOR,
++  PREF_GESTURES_TRAIL_THICKNESS,
+   serializeGestureMap,
+ } from "chrome://browser/content/personal/personal-gestures-data.mjs";
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-width-slider.mjs";
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-gesture-editor.mjs";
++// eslint-disable-next-line import-x/no-unassigned-import
++import "chrome://browser/content/preferences/widgets/nimbus-fox-thickness-slider.mjs";
++// eslint-disable-next-line import-x/no-unassigned-import
++import "chrome://browser/content/preferences/widgets/nimbus-fox-color-picker.mjs";
+ 
+ const PERSONAL_UI_FONT_SIZES = [10, 11, 12, 13, 14, 15, 16];
+ 
+@@ -41,8 +51,11 @@ Preferences.addAll([
+   { id: "browser.personal.ui.fontSize", type: "int" },
+   { id: PREF_GESTURES_ENABLED, type: "bool" },
+   { id: PREF_GESTURES_SHOW_TRAIL, type: "bool" },
++  { id: PREF_GESTURES_SHOW_HINT, type: "bool" },
++  { id: PREF_GESTURES_SHOW_CANCEL_ZONE, type: "bool" },
++  { id: PREF_GESTURES_TRAIL_THICKNESS, type: "int" },
++  { id: PREF_GESTURES_TRAIL_COLOR, type: "string" },
+   { id: PREF_GESTURES_SENSITIVITY, type: "int" },
+-  { id: PREF_GESTURES_CLOSE_TARGET, type: "string" },
+   { id: PREF_GESTURES_BLACKLIST, type: "string" },
+   { id: PREF_GESTURES_MAP, type: "string" },
+ ]);
+@@ -98,6 +111,40 @@ Preferences.addSetting({
+   pref: PREF_GESTURES_SHOW_TRAIL,
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxGesturesTrailThickness",
++  pref: PREF_GESTURES_TRAIL_THICKNESS,
++  get(value) {
++    return String(
++      clampTrailThickness(value ?? DEFAULT_TRAIL_THICKNESS)
++    );
++  },
++  set(value) {
++    return clampTrailThickness(value);
++  },
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxGesturesTrailColor",
++  pref: PREF_GESTURES_TRAIL_COLOR,
++  get(value) {
++    return normalizeTrailColor(value);
++  },
++  set(value) {
++    return normalizeTrailColor(value);
++  },
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxGesturesHint",
++  pref: PREF_GESTURES_SHOW_HINT,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxGesturesCancelZone",
++  pref: PREF_GESTURES_SHOW_CANCEL_ZONE,
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxGesturesSensitivity",
+   pref: PREF_GESTURES_SENSITIVITY,
+@@ -111,11 +158,6 @@ Preferences.addSetting({
+   },
+ });
+ 
+-Preferences.addSetting({
+-  id: "nimbusFoxGesturesCloseTarget",
+-  pref: PREF_GESTURES_CLOSE_TARGET,
+-});
+-
+ Preferences.addSetting({
+   id: "nimbusFoxGesturesBlacklist",
+   pref: PREF_GESTURES_BLACKLIST,
+@@ -326,6 +368,31 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-gestures-trail",
+         control: "moz-toggle",
+       },
++      {
++        id: "nimbusFoxGesturesTrailThickness",
++        l10nId: "personal-nimbusfox-gestures-trail-thickness",
++        control: "nimbus-fox-thickness-slider",
++        controlAttrs: {
++          min: 1,
++          max: 10,
++          step: 1,
++        },
++      },
++      {
++        id: "nimbusFoxGesturesTrailColor",
++        l10nId: "personal-nimbusfox-gestures-trail-color",
++        control: "nimbus-fox-color-picker",
++      },
++      {
++        id: "nimbusFoxGesturesHint",
++        l10nId: "personal-nimbusfox-gestures-hint",
++        control: "moz-toggle",
++      },
++      {
++        id: "nimbusFoxGesturesCancelZone",
++        l10nId: "personal-nimbusfox-gestures-cancel-zone",
++        control: "moz-toggle",
++      },
+       {
+         id: "nimbusFoxGesturesSensitivity",
+         l10nId: "personal-nimbusfox-gestures-sensitivity",
+@@ -345,25 +412,6 @@ SettingGroupManager.registerGroups({
+           },
+         ],
+       },
+-      {
+-        id: "nimbusFoxGesturesCloseTarget",
+-        l10nId: "personal-nimbusfox-gestures-close-target",
+-        control: "moz-select",
+-        options: [
+-          {
+-            value: "right",
+-            l10nId: "personal-gesture-close-right",
+-          },
+-          {
+-            value: "left",
+-            l10nId: "personal-gesture-close-left",
+-          },
+-          {
+-            value: "lastActive",
+-            l10nId: "personal-gesture-close-last",
+-          },
+-        ],
+-      },
+       {
+         id: "nimbusFoxGesturesBlacklist",
+         l10nId: "personal-nimbusfox-gestures-blacklist",
+diff --git a/browser/components/preferences/jar.mn b/browser/components/preferences/jar.mn
+index 24f25e250289..849670988229 100644
+--- a/browser/components/preferences/jar.mn
++++ b/browser/components/preferences/jar.mn
+@@ -61,6 +61,9 @@ browser.jar:
+    content/browser/preferences/widgets/nimbus-fox-width-slider.css      (widgets/nimbus-fox-width-slider/nimbus-fox-width-slider.css)
+    content/browser/preferences/widgets/nimbus-fox-gesture-editor.mjs    (widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs)
+    content/browser/preferences/widgets/nimbus-fox-gesture-editor.css    (widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css)
++   content/browser/preferences/widgets/nimbus-fox-thickness-slider.mjs  (widgets/nimbus-fox-thickness-slider/nimbus-fox-thickness-slider.mjs)
++   content/browser/preferences/widgets/nimbus-fox-color-picker.mjs      (widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs)
++   content/browser/preferences/widgets/nimbus-fox-color-picker.css      (widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css)
+    content/browser/preferences/widgets/setting-control.css              (widgets/setting-control/setting-control.css)
+    content/browser/preferences/widgets/setting-control.mjs              (widgets/setting-control/setting-control.mjs)
+    content/browser/preferences/widgets/setting-group.mjs                (widgets/setting-group/setting-group.mjs)
+diff --git a/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css
+new file mode 100644
+index 000000000000..410186fb57da
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css
+@@ -0,0 +1,31 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++.color-row {
++  display: flex;
++  align-items: center;
++  gap: var(--space-medium, 8px);
++  margin-block-start: var(--space-small, 4px);
++  min-block-size: var(--input-height, 32px);
++}
++
++#input {
++  inline-size: 48px;
++  block-size: 28px;
++  padding: 0;
++  border: 1px solid var(--input-border-color, color-mix(in srgb, currentColor 30%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background: transparent;
++  cursor: pointer;
++}
++
++#input:disabled {
++  cursor: default;
++  opacity: var(--button-opacity-disabled, 0.5);
++}
++
++.color-value {
++  font-variant-numeric: tabular-nums;
++  color: var(--text-color-deemphasized, inherit);
++}
+diff --git a/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs
+new file mode 100644
+index 000000000000..bdb0320dd13e
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.mjs
+@@ -0,0 +1,63 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { html } from "chrome://global/content/vendor/lit.all.mjs";
++import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
++
++const DEFAULT_COLOR = "#0a84ff";
++const COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
++
++/**
++ * Color picker used by the NimbusFox gesture trail color setting.
++ *
++ * @tagname nimbus-fox-color-picker
++ * @property {string} value - Hex color in #rrggbb form.
++ */
++export class NimbusFoxColorPicker extends MozBaseInputElement {
++  static inputLayout = "block";
++
++  constructor() {
++    super();
++    this.value = DEFAULT_COLOR;
++  }
++
++  inputStylesTemplate() {
++    return html`<link
++      rel="stylesheet"
++      href="chrome://browser/content/preferences/widgets/nimbus-fox-color-picker.css"
++    />`;
++  }
++
++  get displayColor() {
++    return COLOR_PATTERN.test(this.value || "")
++      ? this.value.toLowerCase()
++      : DEFAULT_COLOR;
++  }
++
++  handleInput(event) {
++    this.value = event.target.value;
++    this.redispatchEvent(
++      new Event("change", { bubbles: true, composed: true })
++    );
++    this.requestUpdate();
++  }
++
++  inputTemplate() {
++    const color = this.displayColor;
++    return html`
++      <div class="color-row">
++        <input
++          id="input"
++          type="color"
++          .value=${color}
++          ?disabled=${this.disabled || this.parentDisabled}
++          aria-label=${color}
++          @input=${this.handleInput}
++        />
++        <output class="color-value" for="input">${color}</output>
++      </div>
++    `;
++  }
++}
++customElements.define("nimbus-fox-color-picker", NimbusFoxColorPicker);
+diff --git a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+index 4ec050aa0a87..fe4d7a5a74e5 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
++++ b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.css
+@@ -18,10 +18,29 @@
+ .gesture-row {
+   display: flex;
+   align-items: center;
++  flex-wrap: wrap;
+   gap: var(--space-small, 4px);
+   min-block-size: 32px;
+ }
+ 
++.bypass-cache {
++  display: inline-flex;
++  align-items: center;
++  gap: 4px;
++  font-size: 0.9em;
++  white-space: nowrap;
++  color: var(--text-color-deemphasized, inherit);
++}
++
++.bypass-cache[hidden] {
++  display: none;
++}
++
++.bypass-cache input[type="checkbox"] {
++  margin: 0;
++  accent-color: var(--color-accent-primary, #0a84ff);
++}
++
+ .gesture-sequence {
+   flex: 0 0 auto;
+   min-inline-size: 4.5em;
+diff --git a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+index f1aa07b2e1c0..9ea6fa68fec3 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-gesture-editor/nimbus-fox-gesture-editor.mjs
+@@ -32,6 +32,7 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     this.value = "";
+     this._captureSequence = "";
+     this._captureAction = "back";
++    this._captureBypassCache = false;
+     this._capturing = false;
+     this._capturePoints = [];
+     this._captureRecognizer = null;
+@@ -68,7 +69,24 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     if (!map[index]) {
+       return;
+     }
+-    map[index] = { ...map[index], action };
++    const next = { ...map[index], action };
++    if (action !== "reload") {
++      delete next.bypassCache;
++    }
++    map[index] = next;
++    this.#commit(map);
++  }
++
++  #toggleBypassCache(index, checked) {
++    const map = this.gestures.map(item => ({ ...item }));
++    if (!map[index] || map[index].action !== "reload") {
++      return;
++    }
++    if (checked) {
++      map[index].bypassCache = true;
++    } else {
++      delete map[index].bypassCache;
++    }
+     this.#commit(map);
+   }
+ 
+@@ -91,6 +109,7 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     this._captureSequence = "";
+     this._capturePoints = [];
+     this._captureRecognizer = null;
++    this._captureBypassCache = false;
+     const canvas = this.renderRoot?.querySelector("#gesture-capture");
+     if (canvas) {
+       const ctx = canvas.getContext("2d");
+@@ -236,15 +255,20 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+     }
+     const map = this.gestures.map(item => ({ ...item }));
+     const existing = map.findIndex(item => item.gesture === sequence);
++    const entry = { gesture: sequence, action: this._captureAction };
++    if (this._captureAction === "reload" && this._captureBypassCache) {
++      entry.bypassCache = true;
++    }
+     if (existing >= 0) {
+-      map[existing] = { gesture: sequence, action: this._captureAction };
++      map[existing] = entry;
+     } else {
+-      map.push({ gesture: sequence, action: this._captureAction });
++      map.push(entry);
+     }
+     this._capturing = false;
+     this._captureSequence = "";
+     this._capturePoints = [];
+     this._captureRecognizer = null;
++    this._captureBypassCache = false;
+     this.#commit(map);
+   }
+ 
+@@ -276,6 +300,21 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+                     >
+                       ${actionOptions()}
+                     </moz-select>
++                    ${item.action === "reload"
++                      ? html`<label class="bypass-cache"
++                          ><input
++                            type="checkbox"
++                            .checked=${item.bypassCache === true}
++                            @change=${event =>
++                              this.#toggleBypassCache(
++                                index,
++                                event.target.checked
++                              )}
++                          /><span
++                            data-l10n-id="personal-gesture-editor-bypass-cache"
++                          ></span
++                        ></label>`
++                      : ""}
+                     <moz-button
+                       class="gesture-remove"
+                       data-l10n-id="personal-gesture-editor-remove"
+@@ -321,10 +360,24 @@ export class NimbusFoxGestureEditor extends MozBaseInputElement {
+               .value=${this._captureAction}
+               @change=${event => {
+                 this._captureAction = event.target.value;
++                const bypass = this.renderRoot?.querySelector(".capture-bypass");
++                if (bypass) {
++                  bypass.hidden = this._captureAction !== "reload";
++                }
+               }}
+             >
+               ${actionOptions()}
+             </moz-select>
++            <label class="bypass-cache capture-bypass" ?hidden=${this._captureAction !== "reload"}>
++              <input
++                type="checkbox"
++                .checked=${this._captureBypassCache}
++                @change=${event => {
++                  this._captureBypassCache = event.target.checked;
++                }}
++              />
++              <span data-l10n-id="personal-gesture-editor-bypass-cache"></span>
++            </label>
+             <moz-button
+               id="gesture-add"
+               data-l10n-id="personal-gesture-editor-add"
+diff --git a/browser/components/preferences/widgets/nimbus-fox-thickness-slider/nimbus-fox-thickness-slider.mjs b/browser/components/preferences/widgets/nimbus-fox-thickness-slider/nimbus-fox-thickness-slider.mjs
+new file mode 100644
+index 000000000000..88cb00a9d538
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-thickness-slider/nimbus-fox-thickness-slider.mjs
+@@ -0,0 +1,69 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { html } from "chrome://global/content/vendor/lit.all.mjs";
++import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
++
++/**
++ * Range slider used by the NimbusFox gesture trail thickness setting.
++ *
++ * @tagname nimbus-fox-thickness-slider
++ * @property {string} value - The current value as a string.
++ * @property {number} min - The minimum value.
++ * @property {number} max - The maximum value.
++ * @property {number} step - The step size.
++ */
++export class NimbusFoxThicknessSlider extends MozBaseInputElement {
++  static properties = {
++    min: { type: Number },
++    max: { type: Number },
++    step: { type: Number },
++  };
++  static inputLayout = "block";
++
++  constructor() {
++    super();
++    this.value = "4";
++    this.min = 1;
++    this.max = 10;
++    this.step = 1;
++  }
++
++  inputStylesTemplate() {
++    return html`<link
++      rel="stylesheet"
++      href="chrome://browser/content/preferences/widgets/nimbus-fox-width-slider.css"
++    />`;
++  }
++
++  handleInput(event) {
++    this.value = event.target.value;
++    this.redispatchEvent(
++      new Event("change", { bubbles: true, composed: true })
++    );
++  }
++
++  inputTemplate() {
++    const value = Number.parseInt(this.value, 10);
++    const displayValue = Number.isFinite(value) ? value : this.min;
++    return html`
++      <div class="slider-row">
++        <input
++          id="input"
++          type="range"
++          min=${this.min}
++          max=${this.max}
++          step=${this.step}
++          .value=${String(displayValue)}
++          ?disabled=${this.disabled || this.parentDisabled}
++          aria-describedby="description"
++          aria-valuetext=${`${displayValue} px`}
++          @input=${this.handleInput}
++        />
++        <output class="slider-value" for="input">${displayValue} px</output>
++      </div>
++    `;
++  }
++}
++customElements.define("nimbus-fox-thickness-slider", NimbusFoxThicknessSlider);
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 22f3752e3a29..a856e44860bd 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -153,24 +153,27 @@ personal-nimbusfox-gestures-enabled =
+ personal-nimbusfox-gestures-trail =
+     .label = Show gesture trail
+     .description = Draw a line behind the pointer while a gesture is in progress.
++personal-nimbusfox-gestures-trail-thickness =
++    .label = Trail thickness
++    .description = Thickness of the trail line during a gesture (1–10 px).
++personal-nimbusfox-gestures-trail-color =
++    .label = Trail color
++    .description = Color of the trail line and dot during a gesture.
++personal-nimbusfox-gestures-hint =
++    .label = Show action hint
++    .description = While drawing a gesture, show the action it will perform next to the pointer.
++personal-nimbusfox-gestures-cancel-zone =
++    .label = Show cancel zone
++    .description = Show a “Cancel” zone at the bottom of the window during a gesture: move the pointer into it to cancel. Escape always cancels a gesture.
+ personal-nimbusfox-gestures-sensitivity =
+-    .label = Gesture sensitivity
+-    .description = How far the pointer must move to recognize a direction.
++    .label = Direction recognition threshold
++    .description = Minimum movement length that counts as a direction ←/→/↑/↓. Shorter is more sensitive but catches accidental movement more often.
+ personal-gesture-sensitivity-high =
+-    .label = High (16 px)
++    .label = Short (16 px)
+ personal-gesture-sensitivity-medium =
+     .label = Medium (24 px)
+ personal-gesture-sensitivity-low =
+-    .label = Low (32 px)
+-personal-nimbusfox-gestures-close-target =
+-    .label = Tab to activate after closing a tab with a gesture
+-    .description = Choose which tab becomes active after the current tab is closed by a gesture.
+-personal-gesture-close-right =
+-    .label = Right (default)
+-personal-gesture-close-left =
+-    .label = Left
+-personal-gesture-close-last =
+-    .label = Last active
++    .label = Long (32 px)
+ personal-nimbusfox-gestures-blacklist =
+     .label = Sites without gestures
+     .description = Domains separated by commas, for example: youtube.com, example.com. Gestures are disabled on these sites.
+@@ -186,51 +189,58 @@ personal-gesture-editor-reset =
+ personal-gesture-editor-remove =
+     .label = Remove
+ personal-gesture-editor-empty = No gestures yet — record one below.
+-personal-gesture-action-back =
++personal-gesture-editor-bypass-cache = Bypass cache (Ctrl+F5)
++personal-gesture-hint-no-action = No action
++personal-gesture-cancel-zone = Cancel
++personal-gesture-action-back = Back
+     .label = Back
+-personal-gesture-action-forward =
++personal-gesture-action-forward = Forward
+     .label = Forward
+-personal-gesture-action-reload =
++personal-gesture-action-reload = Reload
+     .label = Reload
+-personal-gesture-action-reload-bypass-cache =
++personal-gesture-action-reload-bypass-cache = Reload bypassing cache
+     .label = Reload bypassing cache
+-personal-gesture-action-scroll-top =
++personal-gesture-action-scroll-top = Scroll to top
+     .label = Scroll to top
+-personal-gesture-action-scroll-bottom =
++personal-gesture-action-scroll-bottom = Scroll to bottom
+     .label = Scroll to bottom
+-personal-gesture-action-close-tab =
+-    .label = Close tab
+-personal-gesture-action-new-tab =
++personal-gesture-action-close-tab-left = Close tab → left
++    .label = Close tab → left
++personal-gesture-action-close-tab-right = Close tab → right
++    .label = Close tab → right
++personal-gesture-action-close-tab-last-active = Close tab → last active
++    .label = Close tab → last active
++personal-gesture-action-new-tab = New tab
+     .label = New tab
+-personal-gesture-action-duplicate-tab =
++personal-gesture-action-duplicate-tab = Duplicate tab
+     .label = Duplicate tab
+-personal-gesture-action-reopen-closed-tab =
++personal-gesture-action-reopen-closed-tab = Reopen closed tab
+     .label = Reopen closed tab
+-personal-gesture-action-next-tab =
++personal-gesture-action-next-tab = Next tab
+     .label = Next tab
+-personal-gesture-action-prev-tab =
++personal-gesture-action-prev-tab = Previous tab
+     .label = Previous tab
+-personal-gesture-action-first-tab =
++personal-gesture-action-first-tab = First tab
+     .label = First tab
+-personal-gesture-action-last-tab =
++personal-gesture-action-last-tab = Last tab
+     .label = Last tab
+-personal-gesture-action-stop =
++personal-gesture-action-stop = Stop loading
+     .label = Stop loading
+-personal-gesture-action-zoom-in =
++personal-gesture-action-zoom-in = Zoom in
+     .label = Zoom in
+-personal-gesture-action-zoom-out =
++personal-gesture-action-zoom-out = Zoom out
+     .label = Zoom out
+-personal-gesture-action-zoom-reset =
++personal-gesture-action-zoom-reset = Reset zoom
+     .label = Reset zoom
+-personal-gesture-action-fullscreen =
++personal-gesture-action-fullscreen = Toggle full screen
+     .label = Toggle full screen
+-personal-gesture-action-find =
++personal-gesture-action-find = Find on page
+     .label = Find on page
+-personal-gesture-action-mute-tab =
++personal-gesture-action-mute-tab = Toggle tab mute
+     .label = Toggle tab mute
+-personal-gesture-action-pin-tab =
++personal-gesture-action-pin-tab = Pin or unpin tab
+     .label = Pin or unpin tab
+-personal-gesture-action-open-link-new-tab =
++personal-gesture-action-open-link-new-tab = Open link under pointer in a new tab
+     .label = Open link under pointer in a new tab
+ 
+ ## Personal browser: end-to-end encrypted sync

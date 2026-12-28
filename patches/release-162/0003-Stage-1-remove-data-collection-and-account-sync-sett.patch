@@ -1,0 +1,401 @@
+From 232079ac8b7e3b584b1aea24dc7a48a19e6bf82e Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 14:25:04 +0300
+Subject: [PATCH 003/158] Stage 1: remove data collection and account/sync
+ settings UI
+
+---
+ .../components/preferences/config/general.mjs | 262 ++++++++++++++++++
+ browser/components/preferences/jar.mn         |   1 +
+ browser/components/preferences/preferences.js |  31 +--
+ .../components/preferences/preferences.xhtml  |   6 +-
+ 4 files changed, 270 insertions(+), 30 deletions(-)
+ create mode 100644 browser/components/preferences/config/general.mjs
+
+diff --git a/browser/components/preferences/config/general.mjs b/browser/components/preferences/config/general.mjs
+new file mode 100644
+index 000000000000..3067ccb8cf24
+--- /dev/null
++++ b/browser/components/preferences/config/general.mjs
+@@ -0,0 +1,262 @@
++import { Preferences } from "chrome://global/content/preferences/Preferences.mjs";
++import { SettingGroupManager } from "chrome://browser/content/preferences/config/SettingGroupManager.mjs";
++import { createDefaultBrowserConfig } from "chrome://browser/content/preferences/config/default-browser.mjs";
++
++const XPCOMUtils = ChromeUtils.importESModule(
++  "resource://gre/modules/XPCOMUtils.sys.mjs"
++).XPCOMUtils;
++const lazy = XPCOMUtils.declareLazy({
++  BackupService: "moz-src:///browser/components/backup/BackupService.sys.mjs",
++  SelectableProfileService:
++    "resource:///modules/profiles/SelectableProfileService.sys.mjs",
++});
++
++Preferences.addSetting({
++  id: "data-migration",
++  visible: () =>
++    !Services.policies || Services.policies.isAllowed("profileImport"),
++  onUserClick() {
++    window.gMainPane.showMigrationWizardDialog();
++  },
++});
++
++Preferences.addSetting({
++  id: "profilesPane",
++  onUserClick(e) {
++    e.preventDefault();
++    window.gotoPref("paneProfiles");
++  },
++});
++Preferences.addSetting({
++  id: "profilesSettings",
++  visible() {
++    return lazy.SelectableProfileService.isEnabled;
++  },
++  onUserClick: e => {
++    e.preventDefault();
++    window.gotoPref("profiles");
++  },
++});
++Preferences.addSetting({
++  id: "manageProfiles",
++  onUserClick: e => {
++    e.preventDefault();
++    window.gMainPane.manageProfiles();
++  },
++});
++Preferences.addSetting({
++  id: "copyProfile",
++  deps: ["copyProfileSelect"],
++  disabled: ({ copyProfileSelect }) => !copyProfileSelect.value,
++  onUserClick: (e, { copyProfileSelect }) => {
++    e.preventDefault();
++    lazy.SelectableProfileService.getProfile(copyProfileSelect.value).then(
++      profile => {
++        profile?.copyProfile();
++        copyProfileSelect.config.set("");
++      }
++    );
++  },
++});
++Preferences.addSetting({
++  id: "copyProfileBox",
++  visible: () => lazy.SelectableProfileService.initialized,
++});
++Preferences.addSetting({
++  id: "copyProfileError",
++  _hasError: false,
++  setup(emitChange) {
++    this.emitChange = emitChange;
++  },
++  visible() {
++    return this._hasError;
++  },
++  setError(value) {
++    this._hasError = !!value;
++    this.emitChange();
++  },
++});
++Preferences.addSetting(
++  class ProfileList extends Preferences.AsyncSetting {
++    static id = "profileList";
++    static PROFILE_UPDATED_OBS = "sps-profiles-updated";
++    setup() {
++      Services.obs.addObserver(
++        this.emitChange,
++        ProfileList.PROFILE_UPDATED_OBS
++      );
++      return () => {
++        Services.obs.removeObserver(
++          this.emitChange,
++          ProfileList.PROFILE_UPDATED_OBS
++        );
++      };
++    }
++
++    async get() {
++      let profiles = await lazy.SelectableProfileService.getAllProfiles();
++      return profiles;
++    }
++  }
++);
++Preferences.addSetting({
++  id: "copyProfileSelect",
++  deps: ["profileList"],
++  _selectedProfile: null,
++  setup(emitChange) {
++    this.emitChange = emitChange;
++    document.l10n
++      .formatValue("preferences-copy-profile-select")
++      .then(result => (this.placeholderString = result));
++  },
++  get() {
++    return this._selectedProfile;
++  },
++  set(inputVal) {
++    this._selectedProfile = inputVal;
++    this.emitChange();
++  },
++  getControlConfig(config, { profileList }) {
++    config.options = profileList.value.map(profile => {
++      return { controlAttrs: { label: profile.name }, value: profile.id };
++    });
++
++    config.options.unshift({
++      controlAttrs: { label: this.placeholderString },
++      value: "",
++    });
++
++    return config;
++  },
++});
++Preferences.addSetting({
++  id: "copyProfileHeader",
++  visible: () => lazy.SelectableProfileService.initialized,
++});
++
++Preferences.addSetting({
++  id: "backupSettings",
++  setup(emitChange) {
++    Services.obs.addObserver(emitChange, "backup-service-status-updated");
++    return () =>
++      Services.obs.removeObserver(emitChange, "backup-service-status-updated");
++  },
++  visible: () => {
++    let bs = lazy.BackupService.init();
++    return bs.archiveEnabledStatus.enabled || bs.restoreEnabledStatus.enabled;
++  },
++});
++
++SettingGroupManager.registerGroups({
++  defaultBrowserSync: createDefaultBrowserConfig({
++    includeIsDefaultPane: false,
++    hiddenFromSearch: true,
++  }),
++  importBrowserData: {
++    l10nId: "preferences-data-migration-group",
++    headingLevel: 2,
++    iconSrc: "chrome://browser/skin/import.svg",
++    subcategory: "importBrowserData",
++    items: [
++      {
++        id: "data-migration",
++        l10nId: "preferences-data-migration-button",
++        control: "moz-box-button",
++      },
++    ],
++  },
++  profilePane: {
++    headingLevel: 2,
++    id: "browserProfilesGroupPane",
++    l10nId: "preferences-profiles-subpane-description",
++    supportPage: "profile-management",
++    items: [
++      {
++        id: "manageProfiles",
++        control: "moz-box-button",
++        l10nId: "preferences-manage-profiles-button",
++      },
++      {
++        id: "copyProfileHeader",
++        l10nId: "preferences-copy-profile-header",
++        headingLevel: 2,
++        supportPage: "profile-management",
++        control: "moz-fieldset",
++        items: [
++          {
++            id: "copyProfileBox",
++            l10nId: "preferences-profile-to-copy",
++            control: "moz-box-item",
++            items: [
++              {
++                id: "copyProfileSelect",
++                control: "moz-select",
++                slot: "actions",
++              },
++              {
++                id: "copyProfile",
++                l10nId: "preferences-copy-profile-button",
++                control: "moz-button",
++                slot: "actions",
++                controlAttrs: {
++                  type: "primary",
++                },
++              },
++            ],
++          },
++        ],
++      },
++    ],
++  },
++  profiles: {
++    id: "profilesGroup",
++    l10nId: "preferences-profiles-section-header",
++    headingLevel: 2,
++    supportPage: "profile-management",
++    items: [
++      {
++        id: "profilesSettings",
++        loadPane: "profiles",
++        control: "moz-box-button",
++        l10nId: "preferences-profiles-settings-button",
++      },
++    ],
++  },
++  backup: {
++    l10nId: "settings-data-backup-header2",
++    headingLevel: 2,
++    supportPage: "firefox-backup",
++    iconSrc: "chrome://global/skin/icons/reload.svg",
++    subcategory: "backup",
++    items: [
++      {
++        id: "backupSettings",
++        control: "backup-settings",
++      },
++    ],
++  },
++});
++
++document.addEventListener(
++  "paneshown",
++  (/** @type {PaneShownEvent} */ event) => {
++    if (event.detail.category !== "paneSync") {
++      return;
++    }
++    if (Services.policies && !Services.policies.isAllowed("profileImport")) {
++      return;
++    }
++    let { subcategory } = event.detail;
++    let entrypoint = window.gMainPane.getMigrationEntrypoint();
++    if (subcategory == "migrate") {
++      window.gMainPane.showMigrationWizardDialog({
++        entrypoint,
++      });
++    } else if (subcategory == "migrate-autoclose") {
++      window.gMainPane.showMigrationWizardDialog({
++        closeTabWhenDone: true,
++        entrypoint,
++      });
++    }
++  }
++);
+diff --git a/browser/components/preferences/jar.mn b/browser/components/preferences/jar.mn
+index 1fd3a8059cef..34ce507bb491 100644
+--- a/browser/components/preferences/jar.mn
++++ b/browser/components/preferences/jar.mn
+@@ -26,6 +26,7 @@ browser.jar:
+    content/browser/preferences/config/about-firefox.mjs                 (config/about-firefox.mjs)
+    content/browser/preferences/config/containers.mjs                    (config/containers.mjs)
+    content/browser/preferences/config/account-sync.mjs                  (config/account-sync.mjs)
++   content/browser/preferences/config/general.mjs                       (config/general.mjs)
+    content/browser/preferences/config/accessibility.mjs                 (config/accessibility.mjs)
+    content/browser/preferences/config/appearance.mjs                    (config/appearance.mjs)
+    content/browser/preferences/config/browser-icon.mjs                  (config/browser-icon.mjs)
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index 3d1fb3e7de7a..8a8e2d9354bd 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -50,15 +50,6 @@ var { PrivateBrowsingUtils } = ChromeUtils.importESModule(
+   "resource://gre/modules/PrivateBrowsingUtils.sys.mjs"
+ );
+ 
+-var { Weave } = ChromeUtils.importESModule(
+-  "resource://services-sync/main.sys.mjs"
+-);
+-
+-var { FxAccounts, getFxAccountsSingleton } = ChromeUtils.importESModule(
+-  "resource://gre/modules/FxAccounts.sys.mjs"
+-);
+-var fxAccounts = getFxAccountsSingleton();
+-
+ var TAB_SESSION_ID = crypto.randomUUID();
+ 
+ XPCOMUtils.defineLazyServiceGetters(this, {
+@@ -99,7 +90,6 @@ ChromeUtils.defineESModuleGetters(this, {
+   ExtensionSettingsStore:
+     "resource://gre/modules/ExtensionSettingsStore.sys.mjs",
+   FileUtils: "resource://gre/modules/FileUtils.sys.mjs",
+-  FirefoxRelay: "resource://gre/modules/FirefoxRelay.sys.mjs",
+   HomePage: "resource:///modules/HomePage.sys.mjs",
+   LangPackMatcher: "moz-src:///intl/locale/LangPackMatcher.sys.mjs",
+   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
+@@ -110,7 +100,6 @@ ChromeUtils.defineESModuleGetters(this, {
+   ShortcutUtils: "resource://gre/modules/ShortcutUtils.sys.mjs",
+   SiteDataManager: "resource:///modules/SiteDataManager.sys.mjs",
+   TransientPrefs: "resource:///modules/TransientPrefs.sys.mjs",
+-  UIState: "resource://services-sync/UIState.sys.mjs",
+   UpdateUtils: "resource://gre/modules/UpdateUtils.sys.mjs",
+ });
+ 
+@@ -398,7 +387,7 @@ const CONFIG_PANES = Object.freeze({
+   permissionsData: {
+     l10nId: "permissions-data-section",
+     iconSrc: "chrome://browser/skin/permissions.svg",
+-    groupIds: ["notificationsEntry", "permissions", "dataCollection"],
++    groupIds: ["notificationsEntry", "permissions"],
+     module: "chrome://browser/content/preferences/config/permissions-data.mjs",
+     visible: () => srdSectionEnabled("permissionsData"),
+   },
+@@ -468,19 +457,15 @@ const CONFIG_PANES = Object.freeze({
+     module: "chrome://browser/content/preferences/config/search.mjs",
+   },
+   sync: {
+-    l10nId: "account-sync-section",
+-    iconSrc: "chrome://browser/skin/fxa/avatar-empty.svg",
++    l10nId: "pane-general-title",
++    iconSrc: "chrome://browser/skin/preferences/category-general.svg",
+     groupIds: [
+       "defaultBrowserSync",
+-      "accountDisabled",
+-      "account",
+-      "sync",
+       "importBrowserData",
+       "profiles",
+       "backup",
+-      "referrals",
+     ],
+-    module: "chrome://browser/content/preferences/config/account-sync.mjs",
++    module: "chrome://browser/content/preferences/config/general.mjs",
+   },
+   moreFromMozilla: {
+     l10nId: "more-from-moz-page-header",
+@@ -1173,13 +1158,7 @@ function appendSearchKeywords(aId, keywords) {
+   element.setAttribute("searchkeywords", keywords.join(" "));
+ }
+ 
+-function maybeDisplayPoliciesNotice() {
+-  if (Services.policies.status == Services.policies.ACTIVE) {
+-    document
+-      .getElementById("policies-container-content")
+-      .removeAttribute("hidden");
+-  }
+-}
++function maybeDisplayPoliciesNotice() {}
+ 
+ function maybeDisplayTLSKeyLoggingNotice() {
+   if (Services.env.exists("SSLKEYLOGFILE")) {
+diff --git a/browser/components/preferences/preferences.xhtml b/browser/components/preferences/preferences.xhtml
+index 981ba1075751..cfe5c2bb73a4 100644
+--- a/browser/components/preferences/preferences.xhtml
++++ b/browser/components/preferences/preferences.xhtml
+@@ -87,8 +87,6 @@
+   <script type="module" src="chrome://browser/content/preferences/widgets/security-privacy-card.mjs"></script>
+   <script type="module" src="chrome://global/content/elements/moz-input-color.mjs"></script>
+   <script type="module" src="chrome://browser/content/usercontext/container-select.mjs"></script>
+-  <script type="module" src="chrome://browser/content/preferences/widgets/sync-device-name.mjs"></script>
+-  <script type="module" src="chrome://browser/content/preferences/widgets/sync-engines-list.mjs"></script>
+   <script type="module" src="chrome://browser/content/preferences/widgets/update-information.mjs"></script>
+   <script type="module" src="chrome://browser/content/preferences/widgets/update-state.mjs"></script>
+   <script type="module" src="chrome://browser/content/ipprotection/bandwidth-usage.mjs"></script>
+@@ -113,8 +111,8 @@
+       </html:moz-page-nav-button>
+       <html:moz-page-nav-button id="category-sync"
+         view="paneSync"
+-        iconsrc="chrome://browser/skin/fxa/avatar-empty.svg"
+-        data-l10n-id="pane-account-sync-title2">
++        iconsrc="chrome://browser/skin/preferences/category-general.svg"
++        data-l10n-id="pane-general-title">
+       </html:moz-page-nav-button>
+       <html:moz-page-nav-button id="category-home"
+         view="paneHome"

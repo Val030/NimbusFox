@@ -1,0 +1,161 @@
+From 07546a0da62923ef0a9bce067eae0f5f43900fba Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 19 Dec 2026 16:58:50 +0300
+Subject: [PATCH 037/158] Restore subtle active group styling with bold active
+ chip text
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 22 +------
+ .../personal/content/personal-groups.css      | 57 +++----------------
+ 2 files changed, 8 insertions(+), 71 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 15274e16d8e0..8eb20f59e09f 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -93,16 +93,6 @@ function groupColorValue(color) {
+   return `var(--tab-group-${color || "gray"}, #5e6a77)`;
+ }
+ 
+-function groupColorTextValue(color) {
+-  const resolved = GROUP_COLORS.includes(color) ? color : "blue";
+-  return `var(--tab-group-${resolved}-text, var(--personal-text))`;
+-}
+-
+-function groupColorHoverValue(color) {
+-  const resolved = GROUP_COLORS.includes(color) ? color : "blue";
+-  return `var(--tab-group-${resolved}-hover, var(--tab-group-${resolved}, #5e6a77))`;
+-}
+-
+ export class PersonalGroupsUI {
+   constructor(manager) {
+     this.manager = manager;
+@@ -1555,14 +1545,6 @@ export class PersonalGroupsUI {
+     }
+     const chip = h("button", chipAttrs, []);
+     chip.style.setProperty("--personal-group-color", groupColorValue(group.color));
+-    chip.style.setProperty(
+-      "--personal-group-color-text",
+-      groupColorTextValue(group.color)
+-    );
+-    chip.style.setProperty(
+-      "--personal-group-color-hover",
+-      groupColorHoverValue(group.color)
+-    );
+     const icon = this.manager.getGroupIcon(group);
+     const appendCustomIcon = () => {
+       if (!icon) {
+@@ -1790,9 +1772,7 @@ export class PersonalGroupsUI {
+       class: "personal-group-dot",
+       "aria-hidden": "true",
+     });
+-    const colorValue = groupColorValue(group.color);
+-    row.style.setProperty("--personal-group-color", colorValue);
+-    dot.style.setProperty("--personal-group-color", colorValue);
++    dot.style.setProperty("--personal-group-color", groupColorValue(group.color));
+     row.append(dot, h("span", { class: "personal-group-row-name", text: name }));
+     if (this.manager.isContainerGroup(group)) {
+       const containerId = this.manager.getGroupContainerId(group);
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index f44ef4ca9ea2..2be712558c1c 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -45,10 +45,7 @@
+   --personal-dialog-button-min-width: 74px;
+   --personal-swatch-size: 26px;
+   --tab-group-violet: light-dark(var(--color-violet-50), var(--color-violet-30));
+-  --tab-group-violet-hover: light-dark(var(--color-violet-60), var(--color-violet-40));
+   --tab-group-violet-invert: light-dark(var(--color-violet-30), var(--color-violet-50));
+-  --tab-group-violet-text: light-dark(var(--color-white), var(--color-violet-90));
+-  --tab-group-violet-text-invert: light-dark(var(--color-violet-90), var(--color-white));
+ }
+ 
+ :root[uidensity="compact"] {
+@@ -288,7 +285,7 @@
+   min-width: 40px;
+ }
+ 
+-.personal-group-chip:not(.personal-group-chip-active):hover {
++.personal-group-chip:hover {
+   background: color-mix(in srgb, var(--personal-group-color) 24%, transparent);
+ }
+ 
+@@ -508,34 +505,11 @@
+   pointer-events: none;
+ }
+ 
+-.personal-group-chip-active,
+-.personal-group-chip-active:hover {
++.personal-group-chip-active {
+   border-color: var(--personal-group-color);
+-  background: var(--personal-group-color-hover, var(--personal-group-color));
+-  color: var(--personal-group-color-text, var(--personal-text));
++  background: color-mix(in srgb, var(--personal-group-color) 24%, transparent);
++  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--personal-group-color) 32%, transparent);
+   font-weight: var(--font-weight-semibold, 600);
+-  box-shadow:
+-    0 0 0 1px color-mix(in srgb, var(--personal-group-color) 55%, transparent),
+-    0 1px 4px color-mix(in srgb, var(--personal-group-color) 35%, transparent);
+-}
+-
+-.personal-group-chip-active .personal-group-chip-home,
+-.personal-group-chip-active .personal-group-chip-icon {
+-  fill: var(--personal-group-color-text, currentColor);
+-  --identity-icon-color: var(--personal-group-color-text, currentColor);
+-}
+-
+-.personal-group-chip-active .personal-group-chip-color {
+-  background: var(--personal-group-color-text, currentColor);
+-}
+-
+-.personal-group-chip-active .personal-group-chip-count {
+-  background: color-mix(
+-    in srgb,
+-    var(--personal-group-color-text, currentColor) 22%,
+-    transparent
+-  );
+-  opacity: 1;
+ }
+ 
+ .personal-group-chip-dragover {
+@@ -949,7 +923,6 @@ tab-group[personal-inactive] {
+ }
+ 
+ .personal-group-row {
+-  position: relative;
+   display: flex;
+   align-items: center;
+   gap: 8px;
+@@ -960,29 +933,13 @@ tab-group[personal-inactive] {
+   outline: none;
+ }
+ 
+-.personal-group-row:not(.personal-group-row-active):hover,
+-.personal-group-row:not(.personal-group-row-active):focus-visible {
++.personal-group-row:hover,
++.personal-group-row:focus-visible {
+   background: var(--personal-hover);
+ }
+ 
+ .personal-group-row-active {
+-  background: color-mix(
+-    in srgb,
+-    var(--personal-group-color, currentColor) 18%,
+-    var(--personal-active)
+-  );
+-  box-shadow: inset 0 0 0 1px
+-    color-mix(in srgb, var(--personal-group-color, transparent) 35%, transparent);
+-}
+-
+-.personal-group-row-active::before {
+-  content: "";
+-  position: absolute;
+-  inset-block: 5px;
+-  inset-inline-start: 2px;
+-  width: 3px;
+-  border-radius: 2px;
+-  background: var(--personal-group-color, currentColor);
++  background: var(--personal-active);
+ }
+ 
+ .personal-group-dot {

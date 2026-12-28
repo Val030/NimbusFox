@@ -1,0 +1,1220 @@
+From d75d387e58ed555ece1c81d396fbe53aa9cecd28 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 28 Dec 2026 15:09:56 +0300
+Subject: [PATCH 146/158] Remove Mozilla UI links, promos, Firefox View and
+ Alpenglow from NimbusFox
+
+---
+ browser/app/distribution/policies.json        |  28 ++++-
+ browser/app/profile/00-personal.js            |  90 +++++++++++++++
+ browser/base/content/aboutDialog.js           | 106 ++----------------
+ browser/base/content/aboutDialog.xhtml        |  88 +--------------
+ .../base/content/browser-menubar.inc.xhtml    |   6 +
+ browser/base/content/default-bookmarks.html   |  20 ----
+ browser/base/content/utilityOverlay.js        |  17 +++
+ .../branding/official/locales/en-US/brand.ftl |   1 +
+ .../official/pref/firefox-branding.js         |  30 ++---
+ .../customizableui/CustomizableUI.sys.mjs     |  12 --
+ .../CustomizableWidgets.sys.mjs               |   9 --
+ .../content/personal-context-menus-data.mjs   |   4 +-
+ .../preferences/config/aiFeatures.mjs         |   6 -
+ .../preferences/config/nimbus-fox.mjs         |  17 +++
+ .../components/preferences/config/privacy.mjs |   3 +-
+ browser/components/preferences/main.js        |   3 -
+ browser/components/preferences/preferences.js |  35 +-----
+ .../components/preferences/preferences.xhtml  |  24 ----
+ .../protections/content/protections.mjs       |   8 +-
+ .../urlbar/QuickActionsLoaderDefault.sys.mjs  |  23 ----
+ .../newtab/lib/TopSitesFeed.sys.mjs           |  76 ++++++++-----
+ browser/locales/en-US/browser/personal.ftl    |  10 +-
+ browser/themes/BuiltInThemeConfig.sys.mjs     |   7 --
+ browser/themes/addons/jar.mn                  |   3 -
+ .../moz-support-link/moz-support-link.mjs     |  15 +--
+ .../en-US/toolkit/about/aboutAddons.ftl       |   4 +-
+ .../en-US/toolkit/branding/brandings.ftl      |   2 +-
+ .../content/components/recommended-footer.mjs |  15 ++-
+ .../ThemesBundledLocalization.sys.mjs         |   7 --
+ 29 files changed, 263 insertions(+), 406 deletions(-)
+
+diff --git a/browser/app/distribution/policies.json b/browser/app/distribution/policies.json
+index 08de0b019e2c..9c841dcdb3b6 100644
+--- a/browser/app/distribution/policies.json
++++ b/browser/app/distribution/policies.json
+@@ -15,6 +15,32 @@
+       "langpack-ru@firefox.mozilla.org": {
+         "updates_disabled": true
+       }
+-    }
++    },
++    "UserMessaging": {
++      "MoreFromMozilla": false,
++      "FirefoxLabs": false,
++      "SkipOnboarding": true,
++      "UrlbarInterventions": false,
++      "Locked": true
++    },
++    "FirefoxHome": {
++      "Weather": false,
++      "SponsoredTopSites": false,
++      "Highlights": false,
++      "Stories": false,
++      "SponsoredStories": false,
++      "Locked": true
++    },
++    "FirefoxSuggest": {
++      "WebSuggestions": false,
++      "SponsoredSuggestions": false,
++      "ImproveSuggest": false,
++      "Locked": true
++    },
++    "NoDefaultBookmarks": true,
++    "SkipTermsOfUse": true,
++    "DontCheckDefaultBrowser": true,
++    "OverridePostUpdatePage": "",
++    "IPProtectionAvailable": false
+   }
+ }
+diff --git a/browser/app/profile/00-personal.js b/browser/app/profile/00-personal.js
+index d34a95ad5c79..c4ffdcaa76e7 100644
+--- a/browser/app/profile/00-personal.js
++++ b/browser/app/profile/00-personal.js
+@@ -115,3 +115,93 @@ pref("extensions.langpacks.signatures.required", false);
+ // non-working controls (Customize menu toggle/panel and Home settings).
+ pref("browser.newtabpage.activity-stream.widgets.system.enabled", false);
+ pref("browser.newtabpage.activity-stream.widgets.enabled", false);
++
++// NimbusFox: Mozilla cleanup (round 49).
++// Hide Mozilla promo pages, promos and support/summary links.
++pref("browser.preferences.moreFromMozilla", false);
++pref("browser.preferences.experimental.hidden", true);
++pref("browser.contentblocking.report.lockwise.enabled", false);
++pref("browser.contentblocking.report.show_mobile_app", false);
++pref("browser.contentblocking.report.monitor.enabled", false);
++pref("browser.contentblocking.report.hide_vpn_banner", true);
++pref("browser.vpn_promo.enabled", false);
++pref("browser.promo.pin.enabled", false);
++pref("browser.promo.relay.enabled", false);
++pref("browser.promo.syncPromo.bookmarks.signin.dismissed", true);
++pref("browser.promo.syncPromo.bookmarks.turnonsync.dismissed", true);
++pref("browser.promo.syncPromo.bookmarks.connectdevice.dismissed", true);
++pref("browser.promo.syncPromo.history.connectdevice.dismissed", true);
++pref("browser.promo.syncPromo.history.signin.dismissed", true);
++pref("browser.promo.syncPromo.history.turnonsync.dismissed", true);
++pref("identity.fxaccounts.toolbar.appMenuSignInPromo.dismissed", true);
++pref("browser.uitour.enabled", false);
++pref("browser.uitour.url", "");
++
++// Top Sites / New Tab: no sponsored, remote or search-engine tiles.
++// Frequently visited sites are controlled by NimbusFox's own pref below.
++pref("browser.topsites.useRemoteSetting", false);
++pref("browser.topsites.contile.enabled", false);
++pref("browser.newtabpage.activity-stream.unifiedAds.tiles.enabled", false);
++pref("browser.newtabpage.activity-stream.unifiedAds.spocs.enabled", false);
++pref("browser.newtabpage.activity-stream.unifiedAds.endpoint", "");
++pref("browser.newtabpage.activity-stream.default.sites", "");
++pref("browser.newtabpage.activity-stream.improvesearch.topSiteSearchShortcuts", false);
++pref("browser.newtabpage.activity-stream.showWeather", false);
++pref("browser.newtabpage.activity-stream.weather.locationSearchEnabled", false);
++pref("browser.newtabpage.activity-stream.discoverystream.shortcuts.personalization.enabled", false);
++pref("browser.newtabpage.activity-stream.mobileDownloadModal.enabled", false);
++pref("browser.newtabpage.activity-stream.mobileDownloadModal.variant-a", false);
++pref("browser.newtabpage.activity-stream.mobileDownloadModal.variant-b", false);
++pref("browser.newtabpage.activity-stream.mobileDownloadModal.variant-c", false);
++// NimbusFox: New Tab shows only user-pinned/added shortcuts by default.
++pref("browser.personal.newtab.showFrequentShortcuts", false);
++
++// Address bar remote suggestions (Merino/trending/add-ons/MDN) off.
++pref("browser.urlbar.quicksuggest.settingsUi", 0);
++pref("browser.urlbar.trending.featureGate", false);
++pref("browser.urlbar.suggest.weather", false);
++pref("browser.urlbar.suggest.trending", false);
++pref("browser.urlbar.suggest.addons", false);
++pref("browser.urlbar.suggest.mdn", false);
++pref("browser.urlbar.suggest.quicksuggest.all", false);
++pref("browser.urlbar.merino.providers", "");
++
++// NimbusFox: no Mozilla links / promos in the protection report and Add-ons.
++pref("browser.contentblocking.report.social.url", "");
++pref("browser.contentblocking.report.cookie.url", "");
++pref("browser.contentblocking.report.tracker.url", "");
++pref("browser.contentblocking.report.fingerprinter.url", "");
++pref("browser.contentblocking.report.cryptominer.url", "");
++pref("extensions.recommendations.privacyPolicyUrl", "");
++pref("extensions.recommendations.themeRecommendationUrl", "");
++
++// Background Mozilla endpoints and support URLs.
++pref("security.certerrors.mitm.priming.enabled", false);
++pref("security.certerrors.mitm.priming.endpoint", "");
++pref("app.support.baseURL", "");
++pref("app.feedback.baseURL", "");
++pref("toolkit.datacollection.infoURL", "");
++pref("browser.geolocation.warning.infoURL", "");
++pref("browser.xr.warning.infoURL", "");
++pref("browser.lna.warning.infoURL", "");
++pref("browser.smartwindow.firstrun.explainerURL", "");
++
++// NimbusFox: do not sync removed/disabled Mozilla prefs in Personal Sync.
++pref("services.sync.prefs.sync.app.shield.optoutstudies.enabled", false);
++pref("services.sync.prefs.sync.browser.crashReports.unsubmittedCheck.autoSubmit2", false);
++pref("services.sync.prefs.sync.browser.firefox-view.feature-tour", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.showSponsored", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.showSponsoredTopSites", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.feeds.section.topstories", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.section.topstories.rows", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.feeds.section.highlights", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.section.highlights.includeVisited", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.section.highlights.includeBookmarks", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.section.highlights.includeDownloads", false);
++pref("services.sync.prefs.sync.browser.newtabpage.activity-stream.section.highlights.rows", false);
++pref("services.sync.prefs.sync.browser.urlbar.suggest.quicksuggest.all", false);
++pref("services.sync.prefs.sync.browser.urlbar.suggest.quicksuggest.sponsored", false);
++pref("services.sync.prefs.sync.browser.urlbar.quicksuggest.online.enabled", false);
++pref("services.sync.prefs.sync.nimbus.rollouts.enabled", false);
+diff --git a/browser/base/content/aboutDialog.js b/browser/base/content/aboutDialog.js
+index 897e63a7402f..d73e37e76fa1 100644
+--- a/browser/base/content/aboutDialog.js
++++ b/browser/base/content/aboutDialog.js
+@@ -4,7 +4,6 @@
+ 
+ "use strict";
+ 
+-/* import-globals-from aboutDialog-appUpdater.js */
+ /* import-globals-from utilityOverlay.js */
+ 
+ // Services = object with smart getters for common XPCOM services
+@@ -12,11 +11,6 @@ var { AppConstants } = ChromeUtils.importESModule(
+   "resource://gre/modules/AppConstants.sys.mjs"
+ );
+ 
+-const lazy = {};
+-ChromeUtils.defineESModuleGetters(lazy, {
+-  Referrals: "moz-src:///browser/components/referrals/Referrals.sys.mjs",
+-});
+-
+ function init() {
+   let defaults = Services.prefs.getDefaultBranch(null);
+   let distroId = defaults.getCharPref("distribution.id", "");
+@@ -67,110 +61,32 @@ function init() {
+     let day = buildID.slice(6, 8);
+     versionAttributes.isodate = `${year}-${month}-${day}`;
+ 
+-    document.getElementById("experimental").hidden = false;
+-    document.getElementById("communityDesc").hidden = true;
++    let experimental = document.getElementById("experimental");
++    if (experimental) {
++      experimental.hidden = false;
++    }
+   }
+ 
+   // Use Fluent arguments for append version and the architecture of the build
+   let versionField = document.getElementById("version");
+-
+   document.l10n.setAttributes(
+     versionField,
+     versionIdMap.get(versionIdKey),
+     versionAttributes
+   );
+ 
+-  // Show a release notes link if we have a URL.
+-  let relNotesLink = document.getElementById("releasenotes");
+-  let relNotesPrefType = Services.prefs.getPrefType(
+-    "app.releaseNotesURL.aboutDialog"
+-  );
+-  if (relNotesPrefType != Services.prefs.PREF_INVALID) {
+-    let relNotesURL = Services.urlFormatter.formatURLPref(
+-      "app.releaseNotesURL.aboutDialog"
+-    );
+-    if (relNotesURL != "about:blank") {
+-      relNotesLink.href = relNotesURL;
+-      relNotesLink.hidden = false;
+-    }
+-  }
+-
+-  if (AppConstants.MOZ_UPDATER) {
+-    // Personal browser: no update UI or background update status in About.
+-    let updateDeck = document.getElementById("updateDeck");
+-    if (updateDeck) {
+-      updateDeck.hidden = true;
+-    }
+-    let channelLabel = document.getElementById("currentChannelText");
+-    if (channelLabel) {
+-      channelLabel.hidden = true;
+-    }
+-  }
+-
+-  // contributeDescReferrals contains the Share Firefox link, so we
+-  // toggle which description based on the referrals config flag
+-  let referralsEnabled = Services.prefs.getBoolPref(
+-    "browser.referrals.enabled",
+-    false
+-  );
+-  document.getElementById("contributeDesc").hidden = referralsEnabled;
+-  let contributeDescReferrals = document.getElementById(
+-    "contributeDescReferrals"
+-  );
+-  contributeDescReferrals.hidden = !referralsEnabled;
+-
+-  // An element named directly by aria-describedby is still read out while it
+-  // is hidden, so the list has to name whichever blurb is shown. Rewrite
+-  // either id to the shown one so this holds whatever state we started from.
+-  let shownContributeDescId = referralsEnabled
+-    ? "contributeDescReferrals"
+-    : "contributeDesc";
+-  let describedBy = document.documentElement
+-    .getAttribute("aria-describedby")
+-    .split(" ")
+-    .map(id =>
+-      id == "contributeDesc" || id == "contributeDescReferrals"
+-        ? shownContributeDescId
+-        : id
+-    );
+-  document.documentElement.setAttribute(
+-    "aria-describedby",
+-    [...new Set(describedBy)].join(" ")
+-  );
+-
+-  if (referralsEnabled) {
+-    contributeDescReferrals.addEventListener(
+-      "click",
+-      event => {
+-        if (
+-          event.target.closest('[data-l10n-name="helpus-shareFirefoxLink"]')
+-        ) {
+-          event.preventDefault();
+-          lazy.Referrals.openReferralsTab(window, "about_dialog");
+-        }
+-      },
+-      true
+-    );
+-  }
+-
+   if (AppConstants.IS_ESR) {
+-    document.getElementById("release").hidden = false;
++    let release = document.getElementById("release");
++    if (release) {
++      release.hidden = false;
++    }
+   }
+ 
+-  document
+-    .getElementById("aboutDialogEscapeKey")
+-    .addEventListener("command", () => {
++  let escapeKey = document.getElementById("aboutDialogEscapeKey");
++  if (escapeKey) {
++    escapeKey.addEventListener("command", () => {
+       window.close();
+     });
+-  let helpLink = document.getElementById("aboutDialogHelpLink");
+-  if (helpLink) {
+-    helpLink.addEventListener("click", () => {
+-      openHelpLink("firefox-help");
+-    });
+-  }
+-  let feedbackLink = document.getElementById("submit-feedback");
+-  if (feedbackLink) {
+-    feedbackLink.addEventListener("click", openFeedbackPage);
+   }
+ }
+ 
+diff --git a/browser/base/content/aboutDialog.xhtml b/browser/base/content/aboutDialog.xhtml
+index 6effd7760903..9d4265c12c83 100644
+--- a/browser/base/content/aboutDialog.xhtml
++++ b/browser/base/content/aboutDialog.xhtml
+@@ -14,7 +14,7 @@
+         data-l10n-id="aboutDialog-title"
+ #endif
+         role="dialog"
+-        aria-describedby="version distribution distributionId communityDesc contributeDesc trademark"
++        aria-describedby="version developer distribution distributionId trademark"
+         >
+ #ifdef XP_MACOSX
+ #include macWindow.inc.xhtml
+@@ -45,107 +45,23 @@
+         <!-- This string is explicitly not translated -->
+           Extended Support Release
+         </label>
+-#ifndef MOZ_UPDATER
+-        <!-- This HBOX is duplicated below with class="update" -->
+         <hbox align="baseline">
+           <label id="version"/>
+-          <label id="releasenotes" is="text-link" hidden="true" data-l10n-id="releaseNotes-link"/>
+         </hbox>
+-#endif
+-
++        <label id="developer" class="text-blurb" data-l10n-id="aboutDialog-developer"/>
+         <label id="distribution" class="text-blurb"/>
+         <label id="distributionId" class="text-blurb"/>
+ 
+         <vbox id="detailsBox">
+-          <hbox id="updateBox">
+-#ifdef MOZ_UPDATER
+-            <html:img id="updateIcon" role="presentation"/>
+-            <vbox id="updateInfo">
+-              <deck id="updateDeck" orient="vertical">
+-                <description id="checkForUpdates">
+-                  <button id="checkForUpdatesButton"
+-                          data-l10n-id="update-checkForUpdatesButton"/>
+-                </description>
+-                <description id="downloadAndInstall">
+-                  <button id="downloadAndInstallButton"/>
+-                </description>
+-                <description id="apply">
+-                  <button id="updateButton"
+-                          data-l10n-id="update-updateButton"/>
+-                </description>
+-                <description id="checkingForUpdates" data-l10n-id="update-checkingForUpdates"/>
+-                <description id="downloading" data-l10n-id="aboutdialog-update-downloading" data-l10n-args='{"transfer":""}'>
+-                  <label data-l10n-name="download-status"/>
+-                </description>
+-                <description id="applying" data-l10n-id="update-applying"/>
+-                <description id="downloadFailed" data-l10n-id="update-failed">
+-                  <label id="failedLink" is="text-link" data-l10n-name="failed-link"/>
+-                </description>
+-                <description id="policyDisabled" data-l10n-id="update-policy-disabled"/>
+-                <description id="noUpdatesFound" data-l10n-id="update-noUpdatesFound"/>
+-                <description id="checkingFailed" data-l10n-id="aboutdialog-update-checking-failed"/>
+-                <description id="otherInstanceHandlingUpdates" data-l10n-id="update-otherInstanceHandlingUpdates"/>
+-                <description id="manualUpdate" data-l10n-id="aboutdialog-update-manual-with-link" data-l10n-args='{"displayUrl":""}'>
+-                  <label class="manualLink" is="text-link" data-l10n-name="manual-link"/>
+-                </description>
+-                <description id="unsupportedSystem" data-l10n-id="update-unsupported">
+-                  <label id="unsupportedLink" is="text-link" data-l10n-name="unsupported-link"/>
+-                </description>
+-                <description id="restarting" data-l10n-id="update-restarting"/>
+-                <description id="internalError" data-l10n-id="update-internal-error2" data-l10n-args='{"displayUrl":""}'>
+-                  <label class="manualLink" is="text-link" data-l10n-name="manual-link"/>
+-                </description>
+-                <description id="noUpdater"/>
+-              </deck>
+-              <!-- This HBOX is duplicated above without class="update" -->
+-              <hbox align="baseline">
+-                <label id="version" class="update"/>
+-                <label id="releasenotes" is="text-link" hidden="true" data-l10n-id="releaseNotes-link"/>
+-              </hbox>
+-              <description class="text-blurb">
+-                <label id="aboutDialogHelpLink" is="text-link" data-l10n-id="aboutdialog-help-user"/>
+-                <label id="submit-feedback" is="text-link" data-l10n-id="aboutdialog-submit-feedback"/>
+-              </description>
+-            </vbox>
+-#endif
+-          </hbox>
+-
+-#ifdef MOZ_UPDATER
+-          <description class="text-blurb" id="currentChannelText"
+-                       data-l10n-id="aboutdialog-channel-description"
+-                       data-l10n-attrs="{&quot;channel&quot;: &quot;&quot;}">
+-            <label id="currentChannel" data-l10n-name="current-channel"/>
+-          </description>
+-#endif
+           <vbox id="experimental" hidden="true">
+             <description class="text-blurb" id="warningDesc" data-l10n-id="warningDesc-version"></description>
+-            <description class="text-blurb" id="communityExperimentalDesc" data-l10n-id="community-exp">
+-              <label is="text-link" href="https://www.mozilla.org/?utm_source=firefox-browser&#38;utm_medium=firefox-desktop&#38;utm_campaign=about-dialog" data-l10n-name="community-exp-mozillaLink"/>
+-              <label is="text-link" useoriginprincipal="true" href="about:credits" data-l10n-name="community-exp-creditsLink"/>
+-            </description>
+           </vbox>
+-          <description class="text-blurb" id="communityDesc" data-l10n-id="community-2">
+-            <label is="text-link" href="https://www.mozilla.org/?utm_source=firefox-browser&#38;utm_medium=firefox-desktop&#38;utm_campaign=about-dialog" data-l10n-name="community-mozillaLink"/>
+-            <label is="text-link" useoriginprincipal="true" href="about:credits" data-l10n-name="community-creditsLink"/>
+-          </description>
+-          <description class="text-blurb" id="contributeDesc" data-l10n-id="helpus">
+-            <label is="text-link" href="https://foundation.mozilla.org/?form=firefox-about" data-l10n-name="helpus-donateLink"/>
+-            <label is="text-link" href="https://www.mozilla.org/contribute/?utm_source=firefox-browser&#38;utm_medium=firefox-desktop&#38;utm_campaign=about-dialog" data-l10n-name="helpus-getInvolvedLink"/>
+-          </description>
+-          <description class="text-blurb" id="contributeDescReferrals" data-l10n-id="helpus-referrals2" hidden="true">
+-            <label is="text-link" href="https://foundation.mozilla.org/?form=firefox-about" data-l10n-name="helpus-donateLink"/>
+-            <label is="text-link" useoriginprincipal="true" href="about:referrals" data-l10n-name="helpus-shareFirefoxLink"/>
+-            <label is="text-link" href="https://www.mozilla.org/contribute/?utm_source=firefox-browser&#38;utm_medium=firefox-desktop&#38;utm_campaign=about-dialog" data-l10n-name="helpus-getInvolvedLink"/>
+-          </description>
+-
+         </vbox>
+       </vbox>
+     </hbox>
+     <vbox id="bottomBox">
+       <hbox pack="center">
+         <label is="text-link" class="bottom-link" useoriginprincipal="true" href="about:license" data-l10n-id="bottomLinks-license"/>
+-        <label is="text-link" class="bottom-link" href="https://www.mozilla.org/about/legal/terms/firefox/" data-l10n-id="bottom-links-terms"/>
+-        <label is="text-link" class="bottom-link" href="https://www.mozilla.org/privacy/firefox/?utm_source=firefox-browser&#38;utm_medium=firefox-desktop&#38;utm_campaign=about-dialog" data-l10n-id="bottom-links-privacy"/>
+       </hbox>
+       <description id="trademark" data-l10n-id="trademarkInfo"></description>
+     </vbox>
+diff --git a/browser/base/content/browser-menubar.inc.xhtml b/browser/base/content/browser-menubar.inc.xhtml
+index bbb7092bd481..3b4e835172d3 100644
+--- a/browser/base/content/browser-menubar.inc.xhtml
++++ b/browser/base/content/browser-menubar.inc.xhtml
+@@ -390,6 +390,7 @@
+                 data-l10n-id="menu-tools-fxa-re-auth"/>
+ 
+       <menuitem id="menu_openFirefoxView"
++                hidden="true"
+                 data-l10n-id="menu-tools-firefox-view"/>
+       <menuitem id="menu_editPDF"
+                 command="cmd_editPDF" data-l10n-id="menu-tools-edit-pdf"/>
+@@ -440,15 +441,18 @@
+       <!-- Note: Items under here are cloned to the AppMenu Help submenu.
+            The cloned items have their strings defined by appmenu-data-l10n-id. -->
+       <menuitem id="menu_openHelp"
++                hidden="true"
+                 data-l10n-id="menu-get-help"
+                 appmenu-data-l10n-id="appmenu-get-help"
+                 />
+       <menuitem id="help_reportBrokenSite"
++                hidden="true"
+                 command="cmd_reportBrokenSite"
+                 data-l10n-id="menu-report-broken-site"
+                 disabled="true"
+                 appmenu-data-l10n-id="appmenuitem-report-broken-site"/>
+       <menuitem id="feedbackPage"
++                hidden="true"
+                 data-l10n-id="menu-help-share-ideas"
+                 appmenu-data-l10n-id="appmenu-help-share-ideas"/>
+       <menuitem id="helpSafeMode"
+@@ -468,10 +472,12 @@
+                 appmenu-data-l10n-id="appmenu-help-not-deceptive"
+                 hidden="true"/>
+       <menuitem id="helpSwitchDevice"
++                hidden="true"
+                 data-l10n-id="menu-help-switch-device"
+                 appmenu-data-l10n-id="appmenu-help-switch-device"/>
+ #ifndef XP_MACOSX
+       <menuitem id="menu_referralsPage"
++                hidden="true"
+                 image="chrome://browser/content/logos/share-firefox.svg"
+                 data-l10n-id="menu-referrals2"
+                 appmenu-data-l10n-id="appmenu-referrals2"/>
+diff --git a/browser/base/content/default-bookmarks.html b/browser/base/content/default-bookmarks.html
+index a182468fce7b..30a30134426e 100644
+--- a/browser/base/content/default-bookmarks.html
++++ b/browser/base/content/default-bookmarks.html
+@@ -28,26 +28,6 @@
+ <h1 data-l10n-id="default-bookmarks-heading">default-bookmarks-heading</h1>
+ 
+ <dl><p>
+-#ifndef NIGHTLY_BUILD
+-    <dt><h3 data-l10n-id="default-bookmarks-firefox-heading">default-bookmarks-firefox-heading</h3></dt>
+-        <dl><p>
+-            <dt><a href="https://support.mozilla.org/products/firefox" icon="@firefox_icon@" data-l10n-id="default-bookmarks-firefox-get-help">default-bookmarks-firefox-get-help</a></dt>
+-            <dt><a href="https://support.mozilla.org/kb/customize-firefox-controls-buttons-and-toolbars?utm_source=firefox-browser&utm_medium=default-bookmarks&utm_campaign=customize" icon="@firefox_icon@" data-l10n-id="default-bookmarks-firefox-customize">default-bookmarks-firefox-customize</a></dt>
+-            <dt><a href="https://www.mozilla.org/contribute/" icon="@mozilla_icon@" data-l10n-id="default-bookmarks-firefox-community">default-bookmarks-firefox-community</a></dt>
+-            <dt><a href="https://www.mozilla.org/about/" icon="@mozilla_icon@" data-l10n-id="default-bookmarks-firefox-about">default-bookmarks-firefox-about</a></dt>
+-        </dl><p>
+-#else
+-    <dt><h3 data-l10n-id="default-bookmarks-nightly-heading">default-bookmarks-nightly-heading</h3></dt>
+-        <dl><p>
+-            <dt><a href="https://www.mozilla.org/contribute/?utm_medium=firefox-desktop&utm_source=bookmarks-toolbar&utm_campaign=new-users-nightly&utm_content=-global" icon="@mozilla_icon@" data-l10n-id="default-bookmarks-firefox-community">default-bookmarks-firefox-community</a></dt>
+-            <dt><a href="https://blog.nightly.mozilla.org/" icon="@mozilla_icon@" data-l10n-id="default-bookmarks-nightly-blog">default-bookmarks-nightly-blog</a></dt>
+-            <dt><a href="https://bugzilla.mozilla.org/" icon="@bugzilla_icon@" shortcuturl="bz" data-l10n-id="default-bookmarks-bugzilla">default-bookmarks-bugzilla</a></dt>
+-            <dt><a href="https://developer.mozilla.org/" icon="@mdn_icon@" shortcuturl="mdn" data-l10n-id="default-bookmarks-mdn">default-bookmarks-mdn</a></dt>
+-            <dt><a href="https://addons.mozilla.org/firefox/addon/nightly-tester-tools/" icon="@addon_icon@" data-l10n-id="default-bookmarks-nightly-tester-tools">default-bookmarks-nightly-tester-tools</a></dt>
+-            <dt><a href="about:crashes" icon="@mozilla_icon@" data-l10n-id="default-bookmarks-crashes">default-bookmarks-crashes</a></dt>
+-            <dt><a href="https://planet.mozilla.org/" icon="@mozilla_icon@" data-l10n-id="default-bookmarks-planet">default-bookmarks-planet</a></dt>
+-        </dl><p>
+-#endif
+ </dl>
+ </body>
+ </html>
+diff --git a/browser/base/content/utilityOverlay.js b/browser/base/content/utilityOverlay.js
+index 397864627f0c..4cf673b3c373 100644
+--- a/browser/base/content/utilityOverlay.js
++++ b/browser/base/content/utilityOverlay.js
+@@ -572,6 +572,23 @@ function buildHelpMenu() {
+   if (typeof gSafeBrowsing != "undefined") {
+     gSafeBrowsing.setReportPhishingMenu();
+   }
++
++  // NimbusFox: never show Mozilla help, feedback, referral or Safe Browsing
++  // reporting items in the Help menu (and the App menu Help view cloned from it).
++  for (const id of [
++    "menu_openHelp",
++    "help_reportBrokenSite",
++    "feedbackPage",
++    "helpSwitchDevice",
++    "menu_referralsPage",
++    "menu_HelpPopup_reportPhishingtoolmenu",
++    "menu_HelpPopup_reportPhishingErrortoolmenu",
++  ]) {
++    let item = document.getElementById(id);
++    if (item) {
++      item.hidden = true;
++    }
++  }
+ }
+ 
+ function isElementVisible(aElement) {
+diff --git a/browser/branding/official/locales/en-US/brand.ftl b/browser/branding/official/locales/en-US/brand.ftl
+index 71e2096f7684..ff22bfcaa987 100644
+--- a/browser/branding/official/locales/en-US/brand.ftl
++++ b/browser/branding/official/locales/en-US/brand.ftl
+@@ -24,4 +24,5 @@
+ # remain unchanged across different versions (Nightly, Beta, etc.).
+ -brand-product-name = NimbusFox
+ -vendor-short-name = Mozilla
++aboutDialog-developer = Developer: Val030
+ trademarkInfo = NimbusFox is a custom browser based on Mozilla Firefox. Firefox and the Firefox logos are trademarks of the Mozilla Foundation.
+diff --git a/browser/branding/official/pref/firefox-branding.js b/browser/branding/official/pref/firefox-branding.js
+index 6fb89554be5b..e794b2a9f141 100644
+--- a/browser/branding/official/pref/firefox-branding.js
++++ b/browser/branding/official/pref/firefox-branding.js
+@@ -5,34 +5,20 @@
+ // This file contains branding-specific prefs.
+ 
+ pref("startup.homepage_override_url", "");
+-pref("startup.homepage_welcome_url", "about:welcome");
++pref("startup.homepage_welcome_url", "");
+ pref("startup.homepage_welcome_url.additional", "");
+ // Interval: Time between checks for a new version (in seconds)
+ pref("app.update.interval", 21600); // 6 hours
+ // Give the user x seconds to react before showing the big UI. default=192 hours
+ pref("app.update.promptWaitTime", 691200);
+-// app.update.url.manual: URL user can browse to manually if for some reason
+-// all update installation attempts fail.
+-// app.update.url.details: a default value for the "More information about this
+-// update" link supplied in the "An update is available" page of the update
+-// wizard.
+-#if MOZ_UPDATE_CHANNEL == beta
+-  pref("app.update.url.manual", "https://www.mozilla.org/%LOCALE%/firefox/beta?reason=manual-update");
+-  pref("app.update.url.details", "https://www.mozilla.org/%LOCALE%/firefox/beta/notes");
+-  pref("app.releaseNotesURL", "https://www.firefox.com/%LOCALE%/firefox/%VERSION%beta/releasenotes/?utm_source=firefox-browser&utm_medium=firefox-desktop&utm_campaign=whatsnew");
+-  pref("app.releaseNotesURL.aboutDialog", "https://www.firefox.com/%LOCALE%/firefox/%VERSION%beta/releasenotes/?utm_source=firefox-browser&utm_medium=firefox-desktop&utm_campaign=about-dialog");
+-#elifdef MOZ_ESR
+-  pref("app.update.url.manual", "https://www.mozilla.org/%LOCALE%/firefox/enterprise?reason=manual-update");
+-  pref("app.update.url.details", "https://www.mozilla.org/%LOCALE%/firefox/organizations/notes");
+-  pref("app.releaseNotesURL", "https://www.firefox.com/%LOCALE%/firefox/%VERSION%/releasenotes/?utm_source=firefox-browser&utm_medium=firefox-desktop&utm_campaign=whatsnew");
+-  pref("app.releaseNotesURL.aboutDialog", "https://www.firefox.com/%LOCALE%/firefox/%VERSION%/releasenotes/?utm_source=firefox-browser&utm_medium=firefox-desktop&utm_campaign=about-dialog");
+-#else
+-  pref("app.update.url.manual", "https://www.mozilla.org/%LOCALE%/firefox/new?reason=manual-update");
+-  pref("app.update.url.details", "https://www.mozilla.org/%LOCALE%/firefox/notes");
+-  pref("app.releaseNotesURL", "https://www.firefox.com/%LOCALE%/firefox/%VERSION%/releasenotes/?utm_source=firefox-browser&utm_medium=firefox-desktop&utm_campaign=whatsnew");
+-  pref("app.releaseNotesURL.aboutDialog", "https://www.firefox.com/%LOCALE%/firefox/%VERSION%/releasenotes/?utm_source=firefox-browser&utm_medium=firefox-desktop&utm_campaign=about-dialog");
++// NimbusFox: updates are disabled; do not ship Mozilla update/release-notes URLs.
++#ifdef MOZ_UPDATE_CHANNEL
++  pref("app.update.url.manual", "");
++  pref("app.update.url.details", "");
++  pref("app.releaseNotesURL", "");
++  pref("app.releaseNotesURL.aboutDialog", "");
++  pref("app.releaseNotesURL.prompt", "");
+ #endif
+-pref("app.releaseNotesURL.prompt", "https://www.firefox.com/%LOCALE%/firefox/%VERSION%/releasenotes/?utm_source=firefox-browser&utm_medium=firefox-desktop&utm_campaign=updateprompt");
+ 
+ // The number of days a binary is permitted to be old
+ // without checking for an update.  This assumes that
+diff --git a/browser/components/customizableui/CustomizableUI.sys.mjs b/browser/components/customizableui/CustomizableUI.sys.mjs
+index 5fbe159bff42..50da3ca4f004 100644
+--- a/browser/components/customizableui/CustomizableUI.sys.mjs
++++ b/browser/components/customizableui/CustomizableUI.sys.mjs
+@@ -777,18 +777,6 @@ var CustomizableUIInternal = {
+       }
+     }
+ 
+-    // Add firefox-view if not present
+-    if (currentVersion < 18) {
+-      let tabstripPlacements =
+-        gSavedState.placements[CustomizableUI.AREA_TABSTRIP];
+-      if (
+-        tabstripPlacements &&
+-        !tabstripPlacements.includes("firefox-view-button")
+-      ) {
+-        tabstripPlacements.unshift("firefox-view-button");
+-      }
+-    }
+-
+     // Unified Extensions addon button migration, which puts any browser action
+     // buttons in the overflow menu into the addons panel instead.
+     if (currentVersion < 19) {
+diff --git a/browser/components/customizableui/CustomizableWidgets.sys.mjs b/browser/components/customizableui/CustomizableWidgets.sys.mjs
+index 712d404b5a37..8ae974a7f072 100644
+--- a/browser/components/customizableui/CustomizableWidgets.sys.mjs
++++ b/browser/components/customizableui/CustomizableWidgets.sys.mjs
+@@ -1161,15 +1161,6 @@ if (Services.prefs.getBoolPref("browser.toolbars.tab-groups.enabled", false)) {
+   });
+ }
+ 
+-CustomizableWidgets.push({
+-  id: "firefox-view-button",
+-  l10nId: "toolbar-button-firefox-view-3",
+-  onCreated(node) {
+-    node.setAttribute("role", "button");
+-    node.setAttribute("aria-pressed", "false");
+-  },
+-});
+-
+ if (Services.prefs.getBoolPref("browser.mini-window.enabled", false)) {
+   CustomizableWidgets.push({
+     id: "mini-window-button",
+diff --git a/browser/components/personal/content/personal-context-menus-data.mjs b/browser/components/personal/content/personal-context-menus-data.mjs
+index 46b0bca37425..316c8cee31f7 100644
+--- a/browser/components/personal/content/personal-context-menus-data.mjs
++++ b/browser/components/personal/content/personal-context-menus-data.mjs
+@@ -184,7 +184,6 @@ export const CONTEXT_MENU_GROUPS = [
+     items: [
+       { id: "fill-login", l10nId: "personal-context-menu-item-fill-login", fallback: "Fill login" },
+       { id: "fill-login-generated-password", l10nId: "main-context-menu-suggest-strong-password", fallback: "Suggest Strong Password…" },
+-      { id: "use-relay-mask", l10nId: "main-context-menu-use-relay-mask", fallback: "Use Relay Email Mask" },
+       { id: "manage-saved-logins", l10nId: "main-context-menu-manage-passwords", fallback: "Manage Passwords" },
+       { id: "context-reveal-password", l10nId: "main-context-menu-reveal-password", fallback: "Reveal Password" },
+     ],
+@@ -306,7 +305,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context_reopenInContainer", l10nId: "tab-context-open-in-new-container-tab", fallback: "Open in New Container Tab" },
+       { id: "context_selectAllTabs", l10nId: "select-all-tabs", fallback: "Select All Tabs" },
+       { id: "context_shareSelectedTabs", l10nId: "tab-context-share-selected-tabs", fallback: "Create Shareable Link" },
+-      { id: "context_sendTabToDevice", l10nId: "tab-context-send-to-device", fallback: "Send Tab to Device", args: {"tabCount": 1} },
+       { id: "context_closeTab", l10nId: "tab-context-close-n-tabs", fallback: "Close Tab", args: {"tabCount": 1} },
+       { id: "context_closeDuplicateTabs", l10nId: "tab-context-close-duplicate-tabs", fallback: "Close Duplicate Tabs" },
+       { id: "context_closeTabOptions", l10nId: "tab-context-close-multiple-tabs", fallback: "Close Multiple Tabs" },
+@@ -353,7 +351,7 @@ export const CONTEXT_MENU_GROUPS = [
+     l10nId: "personal-context-menus-group-sidebar",
+     items: [
+       { id: "sidebar-context-menu-manage-extension", l10nId: "sidebar-context-menu-manage-extension", fallback: "Manage extension" },
+-      { id: "sidebar-context-menu-remove-extension2", l10nId: "sidebar-context-menu-remove-extension2", fallback: "Remove from Firefox" },
++      { id: "sidebar-context-menu-remove-extension2", l10nId: "sidebar-context-menu-remove-extension2", fallback: "Remove from NimbusFox" },
+       { id: "sidebar-context-menu-report-extension", l10nId: "sidebar-context-menu-report-extension", fallback: "Report extension" },
+       { id: "sidebar-context-menu-unpin-extension", l10nId: "sidebar-context-menu-unpin-extension", fallback: "Remove from Sidebar" },
+       { id: "sidebar-context-menu-hide-sidebar", l10nId: "sidebar-context-menu-hide-sidebar", fallback: "Hide Sidebar" },
+diff --git a/browser/components/preferences/config/aiFeatures.mjs b/browser/components/preferences/config/aiFeatures.mjs
+index 783e2c7aa58c..b141b9ef82d0 100644
+--- a/browser/components/preferences/config/aiFeatures.mjs
++++ b/browser/components/preferences/config/aiFeatures.mjs
+@@ -1343,12 +1343,6 @@ SettingGroupManager.registerGroups({
+               },
+             ],
+           },
+-          {
+-            control: "img",
+-            controlAttrs: {
+-              src: "chrome://browser/skin/preferences/fox-ai.svg",
+-            },
+-          },
+         ],
+       },
+     ],
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 679e8867a03d..af3bf5d14fd4 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -116,6 +116,7 @@ Preferences.addAll([
+   { id: PREF_GESTURES_BLACKLIST, type: "string" },
+   { id: PREF_GESTURES_MAP, type: "string" },
+   { id: "browser.personal.qr.autoScanVideo", type: "bool" },
++  { id: "browser.personal.newtab.showFrequentShortcuts", type: "bool" },
+ ]);
+ 
+ // The Privacy pane registers this pref too; allow either pane to load first.
+@@ -176,6 +177,11 @@ Preferences.addSetting({
+   pref: "browser.tabs.closeTabByDblclick",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxNewTabShowFrequent",
++  pref: "browser.personal.newtab.showFrequentShortcuts",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabSuspendEnabled",
+   pref: PREF_TAB_SUSPEND_ENABLED,
+@@ -561,6 +567,17 @@ SettingGroupManager.registerGroups({
+       },
+     ],
+   },
++  nimbusFoxNewTab: {
++    l10nId: "personal-nimbusfox-newtab-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxNewTabShowFrequent",
++        l10nId: "personal-nimbusfox-newtab-show-frequent",
++        control: "moz-checkbox",
++      },
++    ],
++  },
+   nimbusFoxTabSuspend: {
+     l10nId: "personal-nimbusfox-tab-suspend-group",
+     headingLevel: 2,
+diff --git a/browser/components/preferences/config/privacy.mjs b/browser/components/preferences/config/privacy.mjs
+index 83558b00b88b..058a7b26ba57 100644
+--- a/browser/components/preferences/config/privacy.mjs
++++ b/browser/components/preferences/config/privacy.mjs
+@@ -2433,7 +2433,8 @@ Preferences.addSetting({
+   id: "relayIntegration",
+   deps: ["savePasswords", "relayFeature"],
+   visible: () => {
+-    return lazy.FirefoxRelay.isAvailable;
++    // NimbusFox: Relay is disabled, so do not advertise its email masks.
++    return lazy.FirefoxRelay.isAvailable && !lazy.FirefoxRelay.isDisabled;
+   },
+   disabled: ({ savePasswords, relayFeature }) => {
+     return !savePasswords.value || relayFeature.pref.locked;
+diff --git a/browser/components/preferences/main.js b/browser/components/preferences/main.js
+index 413d74d5d150..8758dac127e5 100644
+--- a/browser/components/preferences/main.js
++++ b/browser/components/preferences/main.js
+@@ -53,9 +53,6 @@ ChromeUtils.defineESModuleGetters(this, {
+ importIntoWindow(
+   "chrome://browser/content/preferences/config/accessibility.mjs"
+ );
+-importIntoWindow(
+-  "chrome://browser/content/preferences/config/about-firefox.mjs"
+-);
+ importIntoWindow("chrome://browser/content/preferences/config/appearance.mjs");
+ importIntoWindow(
+   "chrome://browser/content/preferences/config/tabs-browsing.mjs"
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index ae63a92b762e..04dba8883593 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -237,13 +237,6 @@ var gCurrentHistoryEntryId = null;
+  * @type {Record<string, SettingPaneConfig>}
+  */
+ const CONFIG_PANES = Object.freeze({
+-  about: {
+-    l10nId: "about-firefox-header",
+-    iconSrc: "chrome://browser/skin/sidebar/firefox.svg",
+-    groupIds: ["support", "newsletter"],
+-    module: "chrome://browser/content/preferences/config/about-firefox.mjs",
+-    visible: () => srdSectionPrefs.all,
+-  },
+   accessibility: {
+     l10nId: "preferences-accessibility-header",
+     groupIds: [
+@@ -312,12 +305,6 @@ const CONFIG_PANES = Object.freeze({
+     l10nId: "preferences-etp-customize-header",
+     groupIds: ["etpCustomize", "etpReset"],
+   },
+-  experimental: {
+-    l10nId: "settings-pane-labs-header",
+-    iconSrc: "chrome://browser/skin/labs-16.svg",
+-    groupIds: ["firefoxLabsFeatures"],
+-    module: "chrome://browser/content/preferences/config/firefoxLabs.mjs",
+-  },
+   general: {
+     l10nId: "pane-general-title",
+     groupIds: [],
+@@ -403,6 +390,7 @@ const CONFIG_PANES = Object.freeze({
+     groupIds: [
+       "nimbusFoxTabs",
+       "nimbusFoxTabBehavior",
++      "nimbusFoxNewTab",
+       "nimbusFoxTabSuspend",
+       "nimbusFoxTopBar",
+       "nimbusFoxVideo",
+@@ -456,7 +444,6 @@ const CONFIG_PANES = Object.freeze({
+       "securityPrivacyStatus",
+       "securityPrivacyWarnings",
+       "etpStatus",
+-      "ipprotection",
+       "cookiesAndSiteData",
+       "history",
+       "nonTechnicalPrivacy",
+@@ -488,14 +475,6 @@ const CONFIG_PANES = Object.freeze({
+     ],
+     module: "chrome://browser/content/preferences/config/general.mjs",
+   },
+-  moreFromMozilla: {
+-    l10nId: "more-from-moz-page-header",
+-    iconSrc: "chrome://browser/skin/preferences/mozilla-16.svg",
+-    groupIds: ["moreFromMozillaPromo", "moreFromMozillaProducts"],
+-    module: "chrome://browser/content/preferences/config/moreFromMozilla.mjs",
+-    visible: () => NimbusFeatures.moreFromMozilla.getVariable("enabled"),
+-    replaces: "moreFromMozilla",
+-  },
+   tabsBrowsing: {
+     l10nId: "tabs-browsing-section",
+     groupIds: [
+@@ -593,18 +572,6 @@ function init_all() {
+     document.getElementById("nav-separator").hidden = true;
+   }
+ 
+-  // Restore the cached Firefox Labs nav button visibility so it shows
+-  // immediately when recipes are expected to be available, before
+-  // firefoxLabs.mjs loads on first navigation. The module itself updates
+-  // this cache when features are (un)available.
+-  if (ExperimentAPI.labsEnabled) {
+-    document.getElementById("category-experimental").hidden =
+-      Services.prefs.getBoolPref(
+-        "browser.preferences.experimental.hidden",
+-        false
+-      );
+-  }
+-
+   register_module("paneSearchResults", gSearchResultsPane);
+   for (let [id, config] of Object.entries(CONFIG_PANES)) {
+     if (!redesignEnabled && config.replaces) {
+diff --git a/browser/components/preferences/preferences.xhtml b/browser/components/preferences/preferences.xhtml
+index 718291d2ae1b..88a0c953751f 100644
+--- a/browser/components/preferences/preferences.xhtml
++++ b/browser/components/preferences/preferences.xhtml
+@@ -191,24 +191,6 @@
+         iconsrc="chrome://browser/skin/permissions.svg"
+         data-l10n-id="pane-permissions-data-title2">
+       </html:moz-page-nav-button>
+-      <html:moz-page-nav-button id="category-experimental"
+-        hidden="true"
+-        view="paneExperimental"
+-        iconsrc="chrome://browser/skin/labs-16.svg"
+-        data-l10n-id="settings-pane-labs-title2">
+-      </html:moz-page-nav-button>
+-      <html:moz-page-nav-button id="category-about-firefox"
+-        view="paneAbout"
+-        iconsrc="chrome://browser/skin/sidebar/firefox.svg"
+-        data-l10n-id="pane-about-firefox-title">
+-      </html:moz-page-nav-button>
+-      <html:moz-page-nav-button id="category-more-from-mozilla"
+-        hidden="true"
+-        view="paneMoreFromMozilla"
+-        iconsrc="chrome://browser/skin/preferences/mozilla-16.svg"
+-        data-l10n-id="more-from-moz-title2">
+-      </html:moz-page-nav-button>
+-
+       <!-- Hidden sub-page entries (CSS display:none via .hidden-category).
+            These keep gotoPref() routing working for sub-pages that are
+            navigated to from within other panes. -->
+@@ -223,12 +205,6 @@
+         href="about:addons"
+       >
+       </html:moz-page-nav-button>
+-      <html:moz-page-nav-button id="helpButton"
+-        slot="secondary-nav"
+-        support-page="preferences"
+-        iconsrc="chrome://global/skin/icons/help.svg"
+-        data-l10n-id="help-button-label2">
+-      </html:moz-page-nav-button>
+     </html:moz-page-nav>
+ 
+     <keyset>
+diff --git a/browser/components/protections/content/protections.mjs b/browser/components/protections/content/protections.mjs
+index f6e6ac5fda29..d000ce3bf5ae 100644
+--- a/browser/components/protections/content/protections.mjs
++++ b/browser/components/protections/content/protections.mjs
+@@ -229,9 +229,15 @@ document.addEventListener("DOMContentLoaded", () => {
+       document.querySelector(`label[data-type=${type}] span`).textContent =
+         weekTypeCounts[type];
+       const learnMoreLink = document.getElementById(`${type}-link`);
+-      learnMoreLink.href = RPMGetFormatURLPref(
++      const learnMoreUrl = RPMGetFormatURLPref(
+         `browser.contentblocking.report.${type}.url`
+       );
++      if (!learnMoreUrl) {
++        // NimbusFox: no SUMO "Learn more" links in the protection report.
++        learnMoreLink.hidden = true;
++        continue;
++      }
++      learnMoreLink.href = learnMoreUrl;
+       learnMoreLink.addEventListener("click", () => {
+         document.sendTelemetryEvent("clickTrackersAboutLink", type);
+       });
+diff --git a/browser/components/urlbar/QuickActionsLoaderDefault.sys.mjs b/browser/components/urlbar/QuickActionsLoaderDefault.sys.mjs
+index 1208f16c8c9b..60e7f8cf8cc1 100644
+--- a/browser/components/urlbar/QuickActionsLoaderDefault.sys.mjs
++++ b/browser/components/urlbar/QuickActionsLoaderDefault.sys.mjs
+@@ -132,22 +132,6 @@ const DEFAULT_ACTIONS = {
+     label: "quickactions-extensions",
+     onPick: openAddonsUrl("addons://list/extension"),
+   },
+-  help: {
+-    l10nCommands: ["quickactions-cmd-help"],
+-    icon: "chrome://global/skin/icons/help.svg",
+-    label: "quickactions-help",
+-    onPick: openUrlFun(
+-      "https://support.mozilla.org/products/firefox?as=u&utm_source=inproduct"
+-    ),
+-  },
+-  firefoxview: {
+-    l10nCommands: ["quickactions-cmd-firefoxview"],
+-    icon: "chrome://browser/skin/firefox-view.svg",
+-    label: "quickactions-firefoxview",
+-    onPick: (_queryContext, controller) => {
+-      controller.browserWindow.FirefoxViewHandler.openTab();
+-    },
+-  },
+   inspect: {
+     l10nCommands: ["quickactions-cmd-inspector2"],
+     icon: "chrome://devtools/skin/images/open-inspector.svg",
+@@ -334,13 +318,6 @@ const DEFAULT_ACTIONS = {
+         controller.browserWindow
+       ),
+   },
+-  labs: {
+-    l10nCommands: ["quickactions-cmd-labs"],
+-    icon: "chrome://global/skin/icons/experiments.svg",
+-    label: "quickactions-labs",
+-    isUnsupported: () => !lazy.ExperimentAPI.labsEnabled,
+-    onPick: openUrlFun("about:preferences#experimental"),
+-  },
+ };
+ 
+ function openInspector(window) {
+diff --git a/browser/extensions/newtab/lib/TopSitesFeed.sys.mjs b/browser/extensions/newtab/lib/TopSitesFeed.sys.mjs
+index 823b29676725..ddfe06c2910c 100644
+--- a/browser/extensions/newtab/lib/TopSitesFeed.sys.mjs
++++ b/browser/extensions/newtab/lib/TopSitesFeed.sys.mjs
+@@ -76,6 +76,8 @@ ChromeUtils.defineLazyGetter(lazy, "log", () => {
+ 
+ const DEFAULT_SITES_PREF = "default.sites";
+ const SHOWN_ON_NEWTAB_PREF = "feeds.topsites";
++const SHOW_FREQUENT_SHORTCUTS_PREF =
++  "browser.personal.newtab.showFrequentShortcuts";
+ export const DEFAULT_TOP_SITES = [];
+ const MIN_FAVICON_SIZE = 96;
+ const CACHED_LINK_PROPS_TO_MIGRATE = ["screenshot", "customScreenshot"];
+@@ -1788,35 +1790,48 @@ export class TopSitesFeed {
+       // available.
+     }
+ 
+-    // Get all frecent sites from history.
+-    let frecent = [];
+-    const cache = await this.frecentCache.request({
+-      // We need to overquery due to the top 5 alexa search + default search possibly being removed
+-      numItems: numFetch + SEARCH_FILTERS.length + 1,
+-      // 30 days ago, 5 visits. The threshold avoids one non-typed visit from
+-      // immediately being included in recent history to mimic the original
+-      // threshold which aimed to prevent first-run visits from being included in
+-      // Top Sites.
+-      topsiteFrecency: lazy.PlacesUtils.history.pageFrecencyThreshold(
+-        30,
+-        5,
++    // Get all frecent sites from history. NimbusFox: only when the user has
++    // enabled frequently visited shortcuts; by default only pinned/added
++    // shortcuts are shown.
++    let showFrequentShortcuts = false;
++    try {
++      showFrequentShortcuts = Services.prefs.getBoolPref(
++        SHOW_FREQUENT_SHORTCUTS_PREF,
+         false
+-      ),
+-    });
+-    for (let link of cache) {
+-      const hostname = lazy.NewTabUtils.shortURL(link);
+-      if (!this.shouldFilterSearchTile(hostname)) {
+-        frecent.push({
+-          ...(searchShortcutsExperiment
+-            ? await this.topSiteToSearchTopSite(link)
+-            : link),
+-          hostname,
+-        });
+-        // LinksCache can return the previous cached result
+-        // if it's equal to or greater than the requested amount.
+-        // In this case we can just take what we need.
+-        if (frecent.length >= numFetch) {
+-          break;
++      );
++    } catch (error) {
++      showFrequentShortcuts = false;
++    }
++    let frecent = [];
++    if (showFrequentShortcuts) {
++      const cache = await this.frecentCache.request({
++        // We need to overquery due to the top 5 alexa search + default search possibly being removed
++        numItems: numFetch + SEARCH_FILTERS.length + 1,
++        // 30 days ago, 5 visits. The threshold avoids one non-typed visit from
++        // immediately being included in recent history to mimic the original
++        // threshold which aimed to prevent first-run visits from being included in
++        // Top Sites.
++        topsiteFrecency: lazy.PlacesUtils.history.pageFrecencyThreshold(
++          30,
++          5,
++          false
++        ),
++      });
++      for (let link of cache) {
++        const hostname = lazy.NewTabUtils.shortURL(link);
++        if (!this.shouldFilterSearchTile(hostname)) {
++          frecent.push({
++            ...(searchShortcutsExperiment
++              ? await this.topSiteToSearchTopSite(link)
++              : link),
++            hostname,
++          });
++          // LinksCache can return the previous cached result
++          // if it's equal to or greater than the requested amount.
++          // In this case we can just take what we need.
++          if (frecent.length >= numFetch) {
++            break;
++          }
+         }
+       }
+     }
+@@ -1886,7 +1901,10 @@ export class TopSitesFeed {
+     // Insert search shortcuts if we need to.
+     // _maybeInsertSearchShortcuts returns true if any search shortcuts are
+     // inserted, meaning we need to expire and refresh the pinnedCache
+-    if (await this._maybeInsertSearchShortcuts(plainPinned)) {
++    if (
++      showFrequentShortcuts &&
++      (await this._maybeInsertSearchShortcuts(plainPinned))
++    ) {
+       this.pinnedCache.expire();
+       plainPinned = await this.pinnedCache.request();
+     }
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index ef25d257be9e..81019aa8ec32 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -164,6 +164,12 @@ personal-nimbusfox-tabs-always-show-close-buttons =
+ personal-nimbusfox-tabs-close-on-double-click =
+     .label = Close tab on double-click
+     .description = Double-click the active tab to close it. Double-clicking a background tab selects it first.
++personal-nimbusfox-newtab-group =
++    .label = New Tab
++    .description = Shortcuts shown on the New Tab page. Changes apply immediately.
++personal-nimbusfox-newtab-show-frequent =
++    .label = Show frequently visited sites
++    .description = Automatically add sites you visit often to New Tab shortcuts. When off, only shortcuts you pin or add yourself are shown.
+ personal-nimbusfox-tab-suspend-group =
+     .label = Suspend tabs
+     .description = Unloads tabs from memory to save RAM. Changes apply immediately. The timer below is optional; manual suspension and memory-pressure unloading still respect the protection settings below.
+@@ -210,7 +216,7 @@ personal-nimbusfox-tab-suspend-allow-pinned =
+     .description = Allow the timer and memory-pressure unloading to suspend pinned tabs (regular and in groups). Manual suspension from the tab or page context menu is always available.
+ personal-nimbusfox-tab-suspend-allow-audio =
+     .label = Suspend tabs playing audio
+-    .description = Allow the timer to suspend tabs that are playing audio. Manual suspension from the tab or page context menu is always available. Playback stops until the tab is restored. Firefox never unloads audio tabs on memory pressure.
++    .description = Allow the timer to suspend tabs that are playing audio. Manual suspension from the tab or page context menu is always available. Playback stops until the tab is restored. { -brand-short-name } never unloads audio tabs on memory pressure.
+ personal-nimbusfox-tab-suspend-keep-on-select =
+     .label = Do not activate a tab when switching to it
+     .description = When a suspended tab is selected, keep it unloaded and show a placeholder instead. Click the page to restore it. In Split View the placeholder is shown in that tab's own pane.
+@@ -375,7 +381,7 @@ personal-local-extensions-reload = Reload
+ personal-local-extensions-remove = Remove
+ personal-local-extensions-repick = Choose folder…
+ personal-local-extensions-pick-title = Choose extension folder
+-personal-local-extensions-hint = The folder must contain a Firefox extension (manifest.json with browser_specific_settings.gecko.id). Folders load on every start; replace files in the folder and press Reload (or restart the browser) to update.
++personal-local-extensions-hint = The folder must contain a { -brand-short-name } extension (manifest.json with browser_specific_settings.gecko.id). Folders load on every start; replace files in the folder and press Reload (or restart the browser) to update.
+ personal-local-extensions-empty = No local extensions yet.
+ personal-local-extensions-status-ok = Loaded
+ personal-local-extensions-status-loading = Loading…
+diff --git a/browser/themes/BuiltInThemeConfig.sys.mjs b/browser/themes/BuiltInThemeConfig.sys.mjs
+index 2c9f94f405c2..0f2b8a9694ab 100644
+--- a/browser/themes/BuiltInThemeConfig.sys.mjs
++++ b/browser/themes/BuiltInThemeConfig.sys.mjs
+@@ -37,13 +37,6 @@ export const BuiltInThemeConfig = new Map([
+       inApp: true,
+     },
+   ],
+-  [
+-    "firefox-alpenglow@mozilla.org",
+-    {
+-      version: "1.5.3",
+-      path: "resource://builtin-themes/alpenglow/",
+-    },
+-  ],
+   [
+     "nimbusfox-chrome@mozilla.org",
+     {
+diff --git a/browser/themes/addons/jar.mn b/browser/themes/addons/jar.mn
+index 1e5301a6148d..528026d6a681 100644
+--- a/browser/themes/addons/jar.mn
++++ b/browser/themes/addons/jar.mn
+@@ -5,9 +5,6 @@
+ browser.jar:
+ %  resource builtin-themes %content/builtin-themes/
+ 
+-  content/builtin-themes/alpenglow                 (alpenglow/*.svg)
+-  content/builtin-themes/alpenglow/manifest.json   (alpenglow/manifest.json)
+-
+   content/builtin-themes/dark/preview.svg          (dark/preview.svg)
+   content/builtin-themes/dark/icon.svg             (dark/icon.svg)
+   content/builtin-themes/dark/manifest.json        (dark/manifest.json)
+diff --git a/toolkit/content/widgets/moz-support-link/moz-support-link.mjs b/toolkit/content/widgets/moz-support-link/moz-support-link.mjs
+index 20d93a76e59d..87b5d6f564f0 100644
+--- a/toolkit/content/widgets/moz-support-link/moz-support-link.mjs
++++ b/toolkit/content/widgets/moz-support-link/moz-support-link.mjs
+@@ -59,19 +59,8 @@ export class MozSupportLink extends StylesMixin(HTMLAnchorElement, styles) {
+   }
+ 
+   connectedCallback() {
+-    super.connectedCallback();
+-    this.#register();
+-    this.#setHref();
+-    this.setAttribute("target", "_blank");
+-    this.addEventListener("click", this);
+-    if (
+-      !this.getAttribute("data-l10n-id") &&
+-      !this.getAttribute("data-l10n-name") &&
+-      !this.childElementCount
+-    ) {
+-      document.l10n.setAttributes(this, "moz-support-link-text");
+-    }
+-    document.l10n.translateFragment(this);
++    // NimbusFox: do not expose SUMO (support.mozilla.org) links in the UI.
++    this.hidden = true;
+   }
+ 
+   disconnectedCallback() {
+diff --git a/toolkit/locales/en-US/toolkit/about/aboutAddons.ftl b/toolkit/locales/en-US/toolkit/about/aboutAddons.ftl
+index 3b7cce7f4355..a13d2f1be71e 100644
+--- a/toolkit/locales/en-US/toolkit/about/aboutAddons.ftl
++++ b/toolkit/locales/en-US/toolkit/about/aboutAddons.ftl
+@@ -328,7 +328,7 @@ discopane-intro3 =
+     Extensions and themes let you customize { -brand-product-name }. They can boost privacy,
+     enhance productivity, improve media, change the way { -brand-product-name } looks, and
+     so much more. These small software programs are often developed by a third party. Here’s
+-    a selection Firefox <a data-l10n-name="learn-more-trigger">recommends</a> for
++    a selection { -brand-shorter-name } <a data-l10n-name="learn-more-trigger">recommends</a> for
+     exceptional security, performance, and functionality.
+ 
+ # Notice to make user aware that the recommendations are personalized.
+@@ -493,7 +493,7 @@ addon-detail-group-label-quarantined-domains =
+ # recommendation. As such, we hard code "Firefox" and avoid personalising
+ # language like the words "our" or "we".
+ addon-badge-recommended4 =
+-  .title = Firefox only recommends extensions that meet standards for security and performance
++  .title = { -brand-shorter-name } only recommends extensions that meet standards for security and performance
+ # We hard code "Mozilla" in the string below because the extensions are built
+ # by Mozilla and we don't want forks to display "by Fork".
+ addon-badge-line4 =
+diff --git a/toolkit/locales/en-US/toolkit/branding/brandings.ftl b/toolkit/locales/en-US/toolkit/branding/brandings.ftl
+index 5a6374deafea..d0702d83762b 100644
+--- a/toolkit/locales/en-US/toolkit/branding/brandings.ftl
++++ b/toolkit/locales/en-US/toolkit/branding/brandings.ftl
+@@ -47,7 +47,7 @@
+ 
+ # ”Home" can be localized, “Firefox” must be treated as a brand
+ # and kept in English.
+--firefox-home-brand-name = Firefox Home
++-firefox-home-brand-name = NimbusFox Home
+ 
+ # View" can be localized, “Firefox” must be treated as a brand
+ # and kept in English.
+diff --git a/toolkit/mozapps/extensions/content/components/recommended-footer.mjs b/toolkit/mozapps/extensions/content/components/recommended-footer.mjs
+index ffe88d722709..dbb1d859a6dc 100644
+--- a/toolkit/mozapps/extensions/content/components/recommended-footer.mjs
++++ b/toolkit/mozapps/extensions/content/components/recommended-footer.mjs
+@@ -43,8 +43,19 @@ export class RecommendedFooter extends AboutAddonsHTMLElement {
+   connectedCallback() {
+     if (this.childElementCount == 0) {
+       this.appendChild(this.constructor.fragment);
+-      this.querySelector(".privacy-policy-link").href =
+-        Services.prefs.getStringPref(PREF_PRIVACY_POLICY_URL);
++      let privacyLink = this.querySelector(".privacy-policy-link");
++      let privacyUrl = Services.prefs.getStringPref(PREF_PRIVACY_POLICY_URL, "");
++      if (privacyLink) {
++        if (privacyUrl) {
++          privacyLink.href = privacyUrl;
++        }
++        // NimbusFox: do not show a Mozilla privacy policy link in Add-ons.
++        privacyLink.hidden = true;
++        let footerItem = privacyLink.closest(".view-footer-item");
++        if (footerItem) {
++          footerItem.hidden = true;
++        }
++      }
+       this.addEventListener("click", this);
+     }
+   }
+diff --git a/toolkit/mozapps/extensions/internal/ThemesBundledLocalization.sys.mjs b/toolkit/mozapps/extensions/internal/ThemesBundledLocalization.sys.mjs
+index c772c16258c1..b87de4ee291b 100644
+--- a/toolkit/mozapps/extensions/internal/ThemesBundledLocalization.sys.mjs
++++ b/toolkit/mozapps/extensions/internal/ThemesBundledLocalization.sys.mjs
+@@ -52,13 +52,6 @@ const THEME_L10N_IDS = new Map([
+       description: "extension-firefox-compact-dark-description",
+     },
+   ],
+-  [
+-    "firefox-alpenglow@mozilla.org",
+-    {
+-      name: "extension-firefox-alpenglow-name",
+-      description: "extension-firefox-alpenglow-description",
+-    },
+-  ],
+   [
+     "nimbusfox-chrome@mozilla.org",
+     {

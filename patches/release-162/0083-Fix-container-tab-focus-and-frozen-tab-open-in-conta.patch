@@ -1,0 +1,90 @@
+From 7e1c6f49a88a68ea68f17d6c865f3fe1107eaa0f Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 22 Dec 2026 20:52:53 +0300
+Subject: [PATCH 083/158] Fix container tab focus and frozen tab
+ open-in-container URL
+
+---
+ .../personal/content/personal-tab-groups.mjs  | 19 +++++++++++++------
+ .../tabbrowser/content/tab-context-menu.js    | 14 +++++++++++++-
+ 2 files changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 3a9db8b28810..b7d0df60fa0b 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -555,9 +555,6 @@ class PersonalTabGroupsManager {
+         try {
+           target.addTabs([tab]);
+           this.#sortPinnedTabs(target);
+-          if (selected) {
+-            this.activateGroup(target, { skipSelect: true });
+-          }
+         } catch (error) {
+           console.error(
+             "PersonalTabGroups: cannot move container tab to its group",
+@@ -567,6 +564,14 @@ class PersonalTabGroupsManager {
+           this.suppressEvents--;
+           this.switching = false;
+         }
++        if (
++          selected &&
++          target.isConnected &&
++          gBrowser.selectedTab === tab &&
++          target !== this.activeGroup
++        ) {
++          this.activateGroup(target, { skipSelect: true });
++        }
+         this.lastTabByGroup.set(target.id, tab);
+         this.sync?.notifyLocalChange();
+         this.ui?.scheduleUpdate();
+@@ -1843,19 +1848,21 @@ class PersonalTabGroupsManager {
+     if (!group) {
+       return;
+     }
++    let activateAfter = false;
+     this.suppressEvents++;
+     this.switching = true;
+     try {
+       group.addTabs([tab]);
+-      if (shouldActivate && group !== this.activeGroup) {
+-        this.activateGroup(group, { skipSelect: true });
+-      }
++      activateAfter = shouldActivate && group !== this.activeGroup;
+     } catch (error) {
+       console.error("PersonalTabGroups: cannot adopt tab", error);
+     } finally {
+       this.suppressEvents--;
+       this.switching = false;
+     }
++    if (activateAfter && gBrowser.selectedTab === tab) {
++      this.activateGroup(group, { skipSelect: true });
++    }
+     if (gBrowser.selectedTab === tab) {
+       this.lastTabByGroup.set(group.id, tab);
+     }
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index 077e3b93ba7a..d7e612bb5051 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -1386,7 +1386,19 @@ var TabContextMenu = {
+         );
+       }
+ 
+-      let newTab = gBrowser.addTab(tab.linkedBrowser.currentURI.spec, {
++      let tabURL = tab.linkedBrowser.currentURI.spec;
++      try {
++        const personalWindow = gBrowser.ownerDocument?.defaultView;
++        const resolvedURL =
++          personalWindow?.PersonalTabSuspension?.getTabPageURL?.(tab);
++        if (resolvedURL) {
++          tabURL = resolvedURL;
++        }
++      } catch (error) {
++        // Fall back to the browser's current URI.
++      }
++
++      let newTab = gBrowser.addTab(tabURL, {
+         userContextId,
+         pinned: tab.pinned,
+         tabIndex: tab.index + 1,

@@ -1,0 +1,176 @@
+From 4f26a563c822d781601a8c30391fe012334485e0 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 15:55:47 +0300
+Subject: [PATCH 128/158] Show shared context menu items in every applicable
+ section
+
+---
+ .../content/personal-context-menus-data.mjs   | 41 ++++++++++++++++++-
+ .../nimbus-fox-context-menus.css              | 14 +++++++
+ .../nimbus-fox-context-menus.mjs              | 11 ++++-
+ browser/locales/en-US/browser/personal.ftl    |  2 +
+ 4 files changed, 66 insertions(+), 2 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-context-menus-data.mjs b/browser/components/personal/content/personal-context-menus-data.mjs
+index 4f28a0b5db62..8078ebd913e8 100644
+--- a/browser/components/personal/content/personal-context-menus-data.mjs
++++ b/browser/components/personal/content/personal-context-menus-data.mjs
+@@ -32,7 +32,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-selectall", l10nId: "text-action-select-all", fallback: "Select All" },
+       { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
+       { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
+-      { id: "context-add-engine", l10nId: "main-context-menu-add-engine", fallback: "Add Search Engine" },
+       { id: "context-viewsource", l10nId: "main-context-menu-view-page-source", fallback: "View Page Source" },
+       { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+       { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+@@ -66,6 +65,12 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-copylink", l10nId: "main-context-menu-copy-link-simple", fallback: "Copy Link" },
+       { id: "context-stripOnShareLink", l10nId: "main-context-menu-copy-clean-link", fallback: "Copy Clean Link" },
+       { id: "context-sendlinktodevice", l10nId: "main-context-menu-link-send-to-device", fallback: "Send Link to Device" },
++      { id: "context-searchselect", l10nId: "personal-context-menu-item-search", fallback: "Search with…" },
++      { id: "context-searchselect-private", l10nId: "personal-context-menu-item-search-private", fallback: "Search in private window with…" },
++      { id: "context-translate-selection", l10nId: "main-context-menu-translate-selection", fallback: "Translate Selection…" },
++      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
++      { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
++      { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+     ],
+   },
+   {
+@@ -84,6 +89,11 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-viewimagedesc", l10nId: "main-context-menu-image-desc", fallback: "View Description" },
+       { id: "context-visual-search", l10nId: "personal-context-menu-item-visual-search", fallback: "Search image with…" },
+       { id: "context-setDesktopBackground", l10nId: "main-context-menu-image-set-image-as-background", fallback: "Set Image as Desktop Background…" },
++      { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
++      { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
++      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
++      { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
++      { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+     ],
+   },
+   {
+@@ -116,6 +126,11 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-sendvideo", l10nId: "main-context-menu-video-email", fallback: "Email Video…" },
+       { id: "context-sendaudio", l10nId: "main-context-menu-audio-email", fallback: "Email Audio…" },
+       { id: "context-media-eme-learnmore", l10nId: "main-context-menu-eme-learn-more", fallback: "Learn more about DRM…" },
++      { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
++      { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
++      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
++      { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
++      { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+     ],
+   },
+   {
+@@ -132,6 +147,13 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-remove-highlight", l10nId: "text-action-remove-highlight-2", fallback: "Remove Highlight" },
+       { id: "context-viewpartialsource-selection", l10nId: "main-context-menu-view-selection-source", fallback: "View Selection Source" },
+       { id: "context-turn-on-highlight-menu", l10nId: "main-context-menu-turn-on-actions-menu", fallback: "Turn On Actions Menu" },
++      { id: "context-copy", l10nId: "text-action-copy", fallback: "Copy" },
++      { id: "context-selectall", l10nId: "text-action-select-all", fallback: "Select All" },
++      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
++      { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
++      { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
++      { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
++      { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+     ],
+   },
+   {
+@@ -147,6 +169,10 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-paste-no-formatting", l10nId: "text-action-paste-no-formatting", fallback: "Paste Without Formatting" },
+       { id: "context-delete", l10nId: "text-action-delete", fallback: "Delete" },
+       { id: "context-bidi-text-direction-toggle", l10nId: "main-context-menu-bidi-switch-text", fallback: "Switch Text Direction" },
++      { id: "context-selectall", l10nId: "text-action-select-all", fallback: "Select All" },
++      { id: "context-add-engine", l10nId: "main-context-menu-add-engine", fallback: "Add Search Engine" },
++      { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
++      { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+     ],
+   },
+   {
+@@ -377,6 +403,19 @@ export const CONTEXT_MENU_ICON_ONLY_IDS = new Set(
+   )
+ );
+ 
++export const CONTEXT_MENU_SHARED_IDS = new Set([
++  "context-ask-chat",
++  "context-copy",
++  "context-inspect",
++  "context-inspect-a11y",
++  "context-searchselect",
++  "context-searchselect-private",
++  "context-selectall",
++  "context-take-screenshot",
++  "context-translate-selection",
++  "context-use-mini-window",
++]);
++
+ export function parseContextMenuConfig(raw) {
+   let data = raw;
+   if (typeof raw === "string") {
+diff --git a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css
+index d0c01aa4f521..48cfc0fb40b6 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css
++++ b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.css
+@@ -225,6 +225,20 @@
+   line-height: 1.3;
+ }
+ 
++.ctx-menu-shared {
++  display: inline-block;
++  margin-inline-start: 6px;
++  padding: 0 5px;
++  border: 1px solid
++    var(--border-color-deemphasized, color-mix(in srgb, currentColor 25%, transparent));
++  border-radius: 999px;
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.78em;
++  line-height: 1.5;
++  white-space: nowrap;
++  vertical-align: 1px;
++}
++
+ .ctx-menu-modes {
+   display: inline-flex;
+   flex: 0 0 auto;
+diff --git a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
+index f3e449aa2011..41d6dc64fc1c 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
+@@ -8,6 +8,7 @@ import {
+   CONTEXT_MENU_GROUPS,
+   CONTEXT_MENU_ICON_ONLY_IDS,
+   CONTEXT_MENU_MODE,
++  CONTEXT_MENU_SHARED_IDS,
+   PREF_CONTEXT_MENUS_CONFIG,
+   getContextMenuItemMode,
+   parseContextMenuConfig,
+@@ -252,9 +253,17 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+       { hidden: this._hidden, marked: this._marked },
+       item.id
+     );
++    const shared = CONTEXT_MENU_SHARED_IDS.has(item.id);
+     return html`
+       <div class="ctx-menu-row" data-item-id=${item.id}>
+-        <span class="ctx-menu-item-label" title=${item.id}>${label}</span>
++        <span class="ctx-menu-item-label" title=${item.id}
++          >${label}${shared
++            ? html`<span
++                class="ctx-menu-shared"
++                data-l10n-id="personal-context-menus-shared"
++              ></span>`
++            : nothing}</span
++        >
+         <div class="ctx-menu-modes">
+           ${this.#renderModeButton(
+             item,
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 46f2983d75f7..99e3e2c18c1e 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -692,6 +692,8 @@ personal-context-menus-mode-marked = Dashed
+ personal-context-menus-reset-section = Reset section
+ personal-context-menus-reset-all = Reset all
+ personal-context-menus-empty = Nothing found
++personal-context-menus-shared = Shared
++    .title = This item appears in several menus; the setting applies everywhere
+ personal-context-menus-badge-hidden = Hidden: { $count }
+ personal-context-menus-badge-marked = Dashed: { $count }
+ personal-context-menus-parent-page = Page

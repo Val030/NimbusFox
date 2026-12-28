@@ -1,0 +1,165 @@
+From 574fee6cca5da4950a34e7c5021162b7d86a00b6 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 19 Dec 2026 22:47:48 +0300
+Subject: [PATCH 045/158] Add tab width presets and custom width to NimbusFox
+ settings
+
+---
+ .../preferences/config/nimbus-fox.mjs         | 64 +++++++++++++++++--
+ browser/locales/en-US/browser/personal.ftl    | 11 +++-
+ .../themes/shared/preferences/preferences.css |  5 ++
+ browser/themes/shared/tabbrowser/tabs.css     |  2 +-
+ 4 files changed, 74 insertions(+), 8 deletions(-)
+
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 97eba65b42ab..27478265dbaa 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -10,9 +10,15 @@ import { SettingGroupManager } from "chrome://browser/content/preferences/config
+ 
+ const PERSONAL_UI_FONT_SIZES = [10, 11, 12, 13, 14, 15, 16];
+ 
++const TAB_MIN_WIDTH_PREF = "browser.tabs.tabMinWidth";
++const TAB_MIN_WIDTH_DEFAULT = 76;
++const TAB_MIN_WIDTH_NO_SHRINK = 225;
++const TAB_MIN_WIDTH_MIN = 50;
++const TAB_MIN_WIDTH_MAX = 225;
++
+ Preferences.addAll([
+   { id: "browser.personal.tabs.style", type: "string" },
+-  { id: "browser.tabs.tabMinWidth", type: "int" },
++  { id: TAB_MIN_WIDTH_PREF, type: "int" },
+   { id: "browser.personal.ui.fontSize", type: "int" },
+ ]);
+ 
+@@ -23,19 +29,48 @@ Preferences.addSetting({
+ 
+ Preferences.addSetting({
+   id: "nimbusFoxTabMinWidth",
+-  pref: "browser.tabs.tabMinWidth",
++  pref: TAB_MIN_WIDTH_PREF,
+   get(value) {
+-    return String(value ?? 76);
++    return String(value ?? TAB_MIN_WIDTH_DEFAULT);
+   },
+   set(value) {
+     const width = Number.parseInt(value, 10);
+     if (!Number.isFinite(width)) {
+-      return 76;
++      return TAB_MIN_WIDTH_DEFAULT;
+     }
+-    return Math.min(200, Math.max(50, width));
++    return Math.min(TAB_MIN_WIDTH_MAX, Math.max(TAB_MIN_WIDTH_MIN, width));
+   },
+ });
+ 
++function tabWidthPresetSetting(id, width) {
++  return {
++    id,
++    deps: ["nimbusFoxTabMinWidth"],
++    onUserClick() {
++      Services.prefs.setIntPref(TAB_MIN_WIDTH_PREF, width);
++    },
++    getControlConfig(config, deps) {
++      const active = deps.nimbusFoxTabMinWidth.value === String(width);
++      return {
++        ...config,
++        controlAttrs: {
++          ...config.controlAttrs,
++          class: "nimbus-fox-tab-width-button",
++          type: active ? "primary" : "default",
++        },
++      };
++    },
++  };
++}
++
++Preferences.addSetting({ id: "nimbusFoxTabWidthPresets" });
++Preferences.addSetting(
++  tabWidthPresetSetting("nimbusFoxTabWidthDefault", TAB_MIN_WIDTH_DEFAULT)
++);
++Preferences.addSetting(
++  tabWidthPresetSetting("nimbusFoxTabWidthNoShrink", TAB_MIN_WIDTH_NO_SHRINK)
++);
++
+ Preferences.addSetting({
+   id: "personalTopBarFontSize",
+   pref: "browser.personal.ui.fontSize",
+@@ -93,6 +128,25 @@ SettingGroupManager.registerGroups({
+           },
+         ],
+       },
++      {
++        id: "nimbusFoxTabWidthPresets",
++        l10nId: "personal-nimbusfox-tabs-width",
++        control: "moz-box-item",
++        items: [
++          {
++            id: "nimbusFoxTabWidthDefault",
++            l10nId: "personal-nimbusfox-tabs-width-default",
++            control: "moz-button",
++            slot: "actions",
++          },
++          {
++            id: "nimbusFoxTabWidthNoShrink",
++            l10nId: "personal-nimbusfox-tabs-width-no-shrink",
++            control: "moz-button",
++            slot: "actions",
++          },
++        ],
++      },
+       {
+         id: "nimbusFoxTabMinWidth",
+         l10nId: "personal-nimbusfox-tabs-min-width",
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 834e3373d0ab..8ff7dcfb9ec7 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -110,9 +110,16 @@ personal-nimbusfox-tabs-style-classic =
+ personal-nimbusfox-tabs-style-square =
+     .label = Square (retro)
+     .description = Sharp corners, flat rectangular tabs with dividers
++personal-nimbusfox-tabs-width =
++    .label = Tab width
++    .description = Default follows the browser (76 px). No shrink keeps the standard tab width (225 px) and scrolls the tab strip.
++personal-nimbusfox-tabs-width-default =
++    .label = Default
++personal-nimbusfox-tabs-width-no-shrink =
++    .label = No shrink
+ personal-nimbusfox-tabs-min-width =
+-    .label = Minimum tab width
+-    .description = How narrow tabs can shrink when many are open (50–200 px)
++    .label = Custom tab width
++    .description = Minimum tab width in pixels (50–225)
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips.
+diff --git a/browser/themes/shared/preferences/preferences.css b/browser/themes/shared/preferences/preferences.css
+index 47ae0e36f3fd..fed7f0b39309 100644
+--- a/browser/themes/shared/preferences/preferences.css
++++ b/browser/themes/shared/preferences/preferences.css
+@@ -792,6 +792,11 @@ richlistitem .text-link:hover {
+   margin-block-end: var(--space-large);
+ }
+ 
++/** NimbusFox tab width preset buttons **/
++.nimbus-fox-tab-width-button {
++  white-space: nowrap;
++}
++
+ /** SRD setting-chooser control START **/
+ .setting-chooser-item {
+   flex: 1;
+diff --git a/browser/themes/shared/tabbrowser/tabs.css b/browser/themes/shared/tabbrowser/tabs.css
+index aecaa1a6577d..dbf6618b1cb1 100644
+--- a/browser/themes/shared/tabbrowser/tabs.css
++++ b/browser/themes/shared/tabbrowser/tabs.css
+@@ -300,7 +300,7 @@ tab-split-view-wrapper[dragtarget] {
+     }
+ 
+     &[fadein] {
+-      min-width: calc(var(--tab-min-width-pref, var(--tab-min-width)) + var(--tab-min-width-extra-icons) + var(--tab-min-width-uidensity));
++      min-width: min(var(--tab-max-width), calc(var(--tab-min-width-pref, var(--tab-min-width)) + var(--tab-min-width-extra-icons) + var(--tab-min-width-uidensity)));
+       &:is([muted], [soundplaying], [activemedia-blocked]):not([tab-note]) {
+         --tab-min-width-extra-icons: 24px;
+       }

@@ -1,0 +1,77 @@
+From e3844d25ca7343d08e0569d7f6987562fc55246f Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 26 Dec 2026 17:13:31 +0300
+Subject: [PATCH 118/158] Fix vertical folder accent line gap and width
+ alignment
+
+---
+ .../personal/content/personal-groups.css      | 28 ++++++++++++++-----
+ 1 file changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 7c05eb93e1d8..2c4af4e219d5 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1948,8 +1948,8 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   inset-inline-start: 0;
+   width: var(--personal-stack-underline-height);
+   height: auto;
+-  border-start-end-radius: calc(var(--personal-stack-underline-height) / 2);
+-  border-end-end-radius: calc(var(--personal-stack-underline-height) / 2);
++  border-start-end-radius: 0;
++  border-end-end-radius: 0;
+ }
+ 
+ #tabbrowser-tabs[orient="vertical"]
+@@ -1960,7 +1960,7 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   position: absolute;
+   z-index: 4;
+   inset-block: calc(-1 * var(--tab-margin-block-vertical, 2px));
+-  inset-inline-start: calc(-1 * var(--tab-margin-overflow-clip, 2px));
++  inset-inline-start: calc(6px - var(--space-medium, 0px));
+   width: var(--personal-stack-underline-height);
+   background-color: color-mix(
+     in srgb,
+@@ -1970,6 +1970,22 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   pointer-events: none;
+ }
+ 
++#tabbrowser-tabs[orient="vertical"]:not([expanded])
++  tab-group
++  > .tabbrowser-tab[personal-stack-edge]
++  > .tab-stack::before {
++  inset-inline-start: 6px;
++}
++
++#tabbrowser-tabs[orient="vertical"][expanded]
++  tab-group
++  > .tabbrowser-tab[personal-stack-edge]:not([dragtarget]) {
++  overflow-clip-margin: max(
++    var(--tab-margin-overflow-clip, 2px),
++    calc(var(--space-medium, 0px) - 6px + 1px)
++  );
++}
++
+ #tabbrowser-tabs[orient="vertical"]
+   tab-group
+   > .tabbrowser-tab[personal-stack-edge="first"]
+@@ -1978,9 +1994,7 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   tab-group
+   > .tabbrowser-tab[personal-stack-edge="only"]
+   > .tab-stack::before {
+-  inset-block-start: var(--tab-margin-block-vertical, 2px);
+-  border-start-start-radius: calc(var(--personal-stack-underline-height) / 2);
+-  border-start-end-radius: calc(var(--personal-stack-underline-height) / 2);
++  inset-block-start: calc(-1 * var(--tab-margin-block-vertical, 2px));
+ }
+ 
+ #tabbrowser-tabs[orient="vertical"]
+@@ -1992,7 +2006,7 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   > .tabbrowser-tab[personal-stack-edge="only"]
+   > .tab-stack::before {
+   inset-block-end: var(--tab-margin-block-vertical, 2px);
+-  border-end-start-radius: calc(var(--personal-stack-underline-height) / 2);
++  border-end-start-radius: 0;
+   border-end-end-radius: calc(var(--personal-stack-underline-height) / 2);
+ }
+ 

@@ -1,0 +1,535 @@
+From 54dc406efcba75cd40168c1b5f723cc6491be9b4 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 22 Dec 2026 17:29:51 +0300
+Subject: [PATCH 079/158] Retry transient Yandex.Disk API errors with backoff
+
+Add exponential retry/backoff for transient Yandex.Disk errors (429/423/5xx/network) with Retry-After support and configurable base delay/max retries. Use the system timer module so the provider also works outside window globals.
+---
+ browser/app/profile/firefox.js                |   2 +
+ .../personal/content/personal-sync-store.mjs  |   7 +
+ .../personal/content/personal-sync-yandex.mjs | 387 +++++++++++-------
+ .../personal/content/personal-sync.mjs        |   2 +
+ 4 files changed, 261 insertions(+), 137 deletions(-)
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 8790a71ba097..ab01a61d414a 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1286,6 +1286,8 @@ pref(
+   "http://127.0.0.1:17893/callback"
+ );
+ pref("browser.personal.sync.yandex.apiBase", "https://cloud-api.yandex.net/v1/disk");
++pref("browser.personal.sync.yandex.retryBaseDelayMs", 1000);
++pref("browser.personal.sync.yandex.maxRetries", 4);
+ pref("browser.personal.sync.pushDelayMs", 1200);
+ pref("browser.personal.sync.autoSyncIntervalSeconds", 60);
+ pref("browser.personal.sync.categories.bookmarks", true);
+diff --git a/browser/components/personal/content/personal-sync-store.mjs b/browser/components/personal/content/personal-sync-store.mjs
+index a09ac7ea2f5c..364a528ed09e 100644
+--- a/browser/components/personal/content/personal-sync-store.mjs
++++ b/browser/components/personal/content/personal-sync-store.mjs
+@@ -32,6 +32,8 @@ export const SYNC_PREFS = {
+   yandexTokenUrl: "browser.personal.sync.yandex.oauthTokenUrl",
+   yandexRedirectUri: "browser.personal.sync.yandex.redirectUri",
+   yandexApiBase: "browser.personal.sync.yandex.apiBase",
++  yandexRetryBaseDelayMs: "browser.personal.sync.yandex.retryBaseDelayMs",
++  yandexMaxRetries: "browser.personal.sync.yandex.maxRetries",
+   pushDelayMs: "browser.personal.sync.pushDelayMs",
+   autoSyncIntervalSeconds: "browser.personal.sync.autoSyncIntervalSeconds",
+ };
+@@ -153,6 +155,11 @@ export function getSyncPrefs() {
+       prefString(SYNC_PREFS.yandexRedirectUri, YANDEX_LOOPBACK_REDIRECT_URI) ||
+       YANDEX_LOOPBACK_REDIRECT_URI,
+     yandexApiBase: prefString(SYNC_PREFS.yandexApiBase, YANDEX_API_BASE),
++    yandexRetryBaseDelayMs: Math.max(
++      0,
++      prefInt(SYNC_PREFS.yandexRetryBaseDelayMs, 1000)
++    ),
++    yandexMaxRetries: Math.max(0, prefInt(SYNC_PREFS.yandexMaxRetries, 4)),
+     pushDelayMs: Math.max(100, prefInt(SYNC_PREFS.pushDelayMs, 1200)),
+     autoSyncIntervalSeconds: Math.max(
+       0,
+diff --git a/browser/components/personal/content/personal-sync-yandex.mjs b/browser/components/personal/content/personal-sync-yandex.mjs
+index b3c72fbaceaa..5e5a4f63cd2a 100644
+--- a/browser/components/personal/content/personal-sync-yandex.mjs
++++ b/browser/components/personal/content/personal-sync-yandex.mjs
+@@ -12,6 +12,10 @@ import {
+   sha256Base64Url,
+ } from "chrome://browser/content/personal/personal-sync-crypto.mjs";
+ 
++const { setTimeout: timerSetTimeout } = ChromeUtils.importESModule(
++  "resource://gre/modules/Timer.sys.mjs"
++);
++
+ export const DEFAULT_YANDEX_CLIENT_ID = "8934195046f447caa2cbeb6a781e18d4";
+ export const DEFAULT_YANDEX_AUTHORIZE_URL = "https://oauth.yandex.ru/authorize";
+ export const DEFAULT_YANDEX_TOKEN_URL = "https://oauth.yandex.ru/token";
+@@ -71,6 +75,58 @@ function yandexError(code, status = 0, cause = null) {
+   return error;
+ }
+ 
++function isTransientStatus(status) {
++  return (
++    status === 0 ||
++    status === 408 ||
++    status === 423 ||
++    status === 425 ||
++    status === 429 ||
++    status === 500 ||
++    status === 502 ||
++    status === 503 ||
++    status === 504 ||
++    status === 509
++  );
++}
++
++function isRetryableYandexError(error) {
++  if (!error) {
++    return false;
++  }
++  const code = error.code || error.message || "";
++  if (
++    code === "yandex-rate-limited" ||
++    code === "yandex-network" ||
++    code === "yandex-operation-failed" ||
++    code === "yandex-operation-timeout"
++  ) {
++    return true;
++  }
++  if (
++    code === "yandex-api-error" ||
++    code === "yandex-download-failed" ||
++    code === "yandex-upload-failed" ||
++    code === "yandex-invalid-response"
++  ) {
++    return isTransientStatus(Number(error.status) || 0);
++  }
++  return false;
++}
++
++function attachRetryAfter(error, response) {
++  try {
++    const header = response?.headers?.get?.("Retry-After");
++    const seconds = Number(header);
++    if (Number.isFinite(seconds) && seconds > 0) {
++      error.retryAfterMs = Math.min(60000, Math.round(seconds * 1000));
++    }
++  } catch (headerError) {
++    // Ignore malformed Retry-After headers.
++  }
++  return error;
++}
++
+ async function postTokenRequest(tokenUrl, params) {
+   let response;
+   try {
+@@ -152,6 +208,8 @@ export class YandexDiskProvider {
+     tokenUrl = DEFAULT_YANDEX_TOKEN_URL,
+     fetchImpl = null,
+     onTokenUpdated = null,
++    retryBaseDelayMs = 1000,
++    maxRetries = 4,
+   }) {
+     if (!token?.accessToken) {
+       throw yandexError("yandex-auth-required");
+@@ -166,6 +224,37 @@ export class YandexDiskProvider {
+     this._fetch = fetchImpl || globalThis.fetch.bind(globalThis);
+     this.onTokenUpdated = onTokenUpdated;
+     this._ensuredDirs = new Set();
++    const baseDelay = Number(retryBaseDelayMs);
++    this.retryBaseDelayMs =
++      Number.isFinite(baseDelay) && baseDelay >= 0 ? baseDelay : 1000;
++    const retries = Number(maxRetries);
++    this.maxRetries =
++      Number.isFinite(retries) && retries >= 0 ? Math.floor(retries) : 4;
++  }
++
++  async #withRetry(operation) {
++    let attempt = 0;
++    for (;;) {
++      try {
++        return await operation();
++      } catch (error) {
++        if (attempt >= this.maxRetries || !isRetryableYandexError(error)) {
++          throw error;
++        }
++        const backoff = Math.min(
++          15000,
++          this.retryBaseDelayMs * 2 ** attempt
++        );
++        const delay = Math.min(
++          60000,
++          Math.max(backoff, Number(error.retryAfterMs) || 0)
++        );
++        attempt++;
++        if (delay > 0) {
++          await new Promise(resolve => timerSetTimeout(resolve, delay));
++        }
++      }
++    }
+   }
+ 
+   get container() {
+@@ -283,7 +372,10 @@ export class YandexDiskProvider {
+     } else if (response.status === 507) {
+       code = "yandex-quota-exceeded";
+     }
+-    const error = yandexError(code, response.status);
++    const error = attachRetryAfter(
++      yandexError(code, response.status),
++      response
++    );
+     error.apiError = apiError;
+     error.description =
+       payload?.description || payload?.message || payload?.error || "";
+@@ -350,7 +442,7 @@ export class YandexDiskProvider {
+       if (status === "failed") {
+         throw yandexError("yandex-operation-failed");
+       }
+-      await new Promise(resolve => setTimeout(resolve, 250));
++      await new Promise(resolve => timerSetTimeout(resolve, 250));
+     }
+     throw yandexError("yandex-operation-timeout");
+   }
+@@ -386,172 +478,193 @@ export class YandexDiskProvider {
+   }
+ 
+   async testConnection() {
+-    await this.#apiRequest("GET", "/resources", {
+-      query: { path: this.container },
++    return this.#withRetry(async () => {
++      await this.#apiRequest("GET", "/resources", {
++        query: { path: this.container },
++      });
++      return true;
+     });
+-    return true;
+   }
+ 
+   async list(rel = "") {
+-    const path = this.#fullPath(rel);
+-    const items = [];
+-    let offset = 0;
+-    const limit = 200;
+-    for (let page = 0; page < 20; page++) {
++    return this.#withRetry(async () => {
++      const path = this.#fullPath(rel);
++      const items = [];
++      let offset = 0;
++      const limit = 200;
++      for (let page = 0; page < 20; page++) {
++        const { response, notFound } = await this.#apiRequest(
++          "GET",
++          "/resources",
++          {
++            query: {
++              path,
++              limit,
++              offset,
++              sort: "name",
++              fields:
++                "_embedded.items.name,_embedded.items.type,_embedded.items.md5,_embedded.items.modified,_embedded.items.size",
++            },
++            allowNotFound: true,
++          }
++        );
++        if (notFound) {
++          return [];
++        }
++        const payload = await response.json().catch(() => null);
++        const embedded = payload?._embedded?.items || [];
++        for (const item of embedded) {
++          if (item?.name) {
++            items.push({
++              name: String(item.name),
++              isDir: item.type === "dir",
++              md5: item.md5 || null,
++              modified: item.modified || 0,
++              size: Number(item.size) || 0,
++            });
++          }
++        }
++        if (embedded.length < limit) {
++          break;
++        }
++        offset += limit;
++      }
++      return items;
++    });
++  }
++
++  async getText(rel) {
++    return this.#withRetry(async () => {
++      const path = this.#fullPath(rel);
+       const { response, notFound } = await this.#apiRequest(
+         "GET",
+-        "/resources",
++        "/resources/download",
+         {
+-          query: {
+-            path,
+-            limit,
+-            offset,
+-            sort: "name",
+-            fields:
+-              "_embedded.items.name,_embedded.items.type,_embedded.items.md5,_embedded.items.modified,_embedded.items.size",
+-          },
++          query: { path },
+           allowNotFound: true,
+         }
+       );
+       if (notFound) {
+-        return [];
++        return null;
+       }
+       const payload = await response.json().catch(() => null);
+-      const embedded = payload?._embedded?.items || [];
+-      for (const item of embedded) {
+-        if (item?.name) {
+-          items.push({
+-            name: String(item.name),
+-            isDir: item.type === "dir",
+-            md5: item.md5 || null,
+-            modified: item.modified || 0,
+-            size: Number(item.size) || 0,
+-          });
+-        }
++      const href = payload?.href;
++      if (!href) {
++        throw yandexError("yandex-invalid-response", response.status);
+       }
+-      if (embedded.length < limit) {
+-        break;
++      let downloadUrl;
++      try {
++        downloadUrl = new URL(href, this.apiBase).href;
++      } catch (error) {
++        throw yandexError("yandex-invalid-response", response.status, error);
+       }
+-      offset += limit;
+-    }
+-    return items;
+-  }
+-
+-  async getText(rel) {
+-    const path = this.#fullPath(rel);
+-    const { response, notFound } = await this.#apiRequest(
+-      "GET",
+-      "/resources/download",
+-      {
+-        query: { path },
+-        allowNotFound: true,
++      const download = await this.#plainFetch(downloadUrl, {
++        method: payload.method || "GET",
++      });
++      if (download.status === 404) {
++        return null;
+       }
+-    );
+-    if (notFound) {
+-      return null;
+-    }
+-    const payload = await response.json().catch(() => null);
+-    const href = payload?.href;
+-    if (!href) {
+-      throw yandexError("yandex-invalid-response", response.status);
+-    }
+-    let downloadUrl;
+-    try {
+-      downloadUrl = new URL(href, this.apiBase).href;
+-    } catch (error) {
+-      throw yandexError("yandex-invalid-response", response.status, error);
+-    }
+-    const download = await this.#plainFetch(downloadUrl, {
+-      method: payload.method || "GET",
++      if (!download.ok) {
++        throw attachRetryAfter(
++          yandexError("yandex-download-failed", download.status),
++          download
++        );
++      }
++      return download.text();
+     });
+-    if (download.status === 404) {
+-      return null;
+-    }
+-    if (!download.ok) {
+-      throw yandexError("yandex-download-failed", download.status);
+-    }
+-    return download.text();
+   }
+ 
+   async putText(rel, text) {
+-    const parent = String(rel)
+-      .split("/")
+-      .slice(0, -1)
+-      .join("/");
+-    await this.#ensureDirPath(parent);
+-    const path = this.#fullPath(rel);
+-    const { response } = await this.#apiRequest("GET", "/resources/upload", {
+-      query: { path, overwrite: "true" },
+-    });
+-    const payload = await response.json().catch(() => null);
+-    const href = payload?.href;
+-    if (!href) {
+-      throw yandexError("yandex-invalid-response", response.status);
+-    }
+-    let uploadUrl;
+-    try {
+-      uploadUrl = new URL(href, this.apiBase).href;
+-    } catch (error) {
+-      throw yandexError("yandex-invalid-response", response.status, error);
+-    }
+-    let upload = await this.#plainFetch(uploadUrl, {
+-      method: payload.method || "PUT",
+-      headers: { "Content-Type": "application/octet-stream" },
+-      body: String(text),
+-    });
+-    if (upload.status === 409 || upload.status === 410) {
+-      // The pre-signed URL expired; request a fresh one once.
+-      const retry = await this.#apiRequest("GET", "/resources/upload", {
++    return this.#withRetry(async () => {
++      const parent = String(rel)
++        .split("/")
++        .slice(0, -1)
++        .join("/");
++      await this.#ensureDirPath(parent);
++      const path = this.#fullPath(rel);
++      const { response } = await this.#apiRequest("GET", "/resources/upload", {
+         query: { path, overwrite: "true" },
+       });
+-      const retryPayload = await retry.response.json().catch(() => null);
+-      if (!retryPayload?.href) {
+-        throw yandexError("yandex-invalid-response", retry.response.status);
++      const payload = await response.json().catch(() => null);
++      const href = payload?.href;
++      if (!href) {
++        throw yandexError("yandex-invalid-response", response.status);
+       }
+-      upload = await this.#plainFetch(
+-        new URL(retryPayload.href, this.apiBase).href,
+-        {
+-          method: retryPayload.method || "PUT",
+-          headers: { "Content-Type": "application/octet-stream" },
+-          body: String(text),
++      let uploadUrl;
++      try {
++        uploadUrl = new URL(href, this.apiBase).href;
++      } catch (error) {
++        throw yandexError("yandex-invalid-response", response.status, error);
++      }
++      let upload = await this.#plainFetch(uploadUrl, {
++        method: payload.method || "PUT",
++        headers: { "Content-Type": "application/octet-stream" },
++        body: String(text),
++      });
++      if (upload.status === 409 || upload.status === 410) {
++        // The pre-signed URL expired; request a fresh one once.
++        const retry = await this.#apiRequest("GET", "/resources/upload", {
++          query: { path, overwrite: "true" },
++        });
++        const retryPayload = await retry.response.json().catch(() => null);
++        if (!retryPayload?.href) {
++          throw yandexError(
++            "yandex-invalid-response",
++            retry.response.status
++          );
+         }
+-      );
+-    }
+-    if (!upload.ok) {
+-      throw yandexError("yandex-upload-failed", upload.status);
+-    }
+-    return true;
++        upload = await this.#plainFetch(
++          new URL(retryPayload.href, this.apiBase).href,
++          {
++            method: retryPayload.method || "PUT",
++            headers: { "Content-Type": "application/octet-stream" },
++            body: String(text),
++          }
++        );
++      }
++      if (!upload.ok) {
++        throw attachRetryAfter(
++          yandexError("yandex-upload-failed", upload.status),
++          upload
++        );
++      }
++      return true;
++    });
+   }
+ 
+   async delete(rel) {
+-    const path = this.#fullPath(rel);
+-    const { response, notFound } = await this.#apiRequest(
+-      "DELETE",
+-      "/resources",
+-      {
+-        query: { path, permanently: "true" },
+-        allowNotFound: true,
++    return this.#withRetry(async () => {
++      const path = this.#fullPath(rel);
++      const { response, notFound } = await this.#apiRequest(
++        "DELETE",
++        "/resources",
++        {
++          query: { path, permanently: "true" },
++          allowNotFound: true,
++        }
++      );
++      if (!notFound) {
++        await this.#waitOperation(response);
+       }
+-    );
+-    if (!notFound) {
+-      await this.#waitOperation(response);
+-    }
+-    return true;
++      return true;
++    });
+   }
+ 
+   async reset() {
+-    const { response, notFound } = await this.#apiRequest(
+-      "DELETE",
+-      "/resources",
+-      {
+-        query: { path: this.rootPath, permanently: "true" },
+-        allowNotFound: true,
++    return this.#withRetry(async () => {
++      const { response, notFound } = await this.#apiRequest(
++        "DELETE",
++        "/resources",
++        {
++          query: { path: this.rootPath, permanently: "true" },
++          allowNotFound: true,
++        }
++      );
++      if (!notFound) {
++        await this.#waitOperation(response);
+       }
+-    );
+-    if (!notFound) {
+-      await this.#waitOperation(response);
+-    }
+-    this._ensuredDirs.clear();
+-    return true;
++      this._ensuredDirs.clear();
++      return true;
++    });
+   }
+ }
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 1d93b1378e69..340b24d046a3 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -856,6 +856,8 @@ export class PersonalSync {
+       token,
+       apiBase: prefs.yandexApiBase,
+       tokenUrl: prefs.yandexTokenUrl,
++      retryBaseDelayMs: prefs.yandexRetryBaseDelayMs,
++      maxRetries: prefs.yandexMaxRetries,
+       onTokenUpdated: async newToken => {
+         try {
+           await this.store.setYandexToken(newToken);

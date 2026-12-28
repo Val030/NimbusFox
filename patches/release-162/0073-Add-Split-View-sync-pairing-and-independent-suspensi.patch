@@ -1,0 +1,927 @@
+From 03b7c706f98ceb5f303cbb7836665aede52b1b0d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 21 Dec 2026 18:14:26 +0300
+Subject: [PATCH 073/158] Add Split View sync pairing and independent
+ suspension protections
+
+---
+ browser/app/profile/00-personal.js            |   6 +
+ browser/app/profile/firefox.js                |   2 +-
+ .../personal/content/personal-sync-engine.mjs |   6 +-
+ .../personal/content/personal-sync-groups.mjs | 220 +++++++++++++++++-
+ .../personal/content/personal-sync.mjs        |  16 +-
+ .../personal/content/personal-tab-groups.mjs  |  96 ++++++--
+ .../content/personal-tab-suspension.mjs       |  68 +++++-
+ .../preferences/config/nimbus-fox.mjs         |  12 +
+ .../sessionstore/SessionStore.sys.mjs         |   3 +
+ .../components/tabbrowser/TabUnloader.sys.mjs |   4 +
+ .../tabbrowser/content/tab-context-menu.js    |  11 +-
+ browser/locales/en-US/browser/personal.ftl    |  21 +-
+ 12 files changed, 416 insertions(+), 49 deletions(-)
+
+diff --git a/browser/app/profile/00-personal.js b/browser/app/profile/00-personal.js
+index 6dbd3c738e74..d34a95ad5c79 100644
+--- a/browser/app/profile/00-personal.js
++++ b/browser/app/profile/00-personal.js
+@@ -91,6 +91,12 @@ pref("browser.region.update.enabled", false);
+ // lets the active tab group create a replacement tab in place.
+ pref("browser.tabs.closeWindowWithLastTab", false);
+ 
++// Personal tab groups replace native tab-group management; disable the
++// native automatic/smart tab grouping UI to avoid creating unmanaged groups.
++pref("browser.tabs.groups.smart.enabled", false);
++pref("browser.tabs.groups.smart.userEnabled", false);
++pref("browser.tabs.groups.smart.searchTopicEnabled", false);
++
+ // Localization: enable the native Firefox language picker for bundled
+ // language packs, but never download langpacks from Mozilla servers.
+ // An empty requested-locales list follows the operating system language;
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 1e15e65765ba..201ee150e811 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1228,7 +1228,7 @@ pref("browser.personal.tabs.style", "classic");
+ pref("browser.personal.tabs.protectPinned", true);
+ 
+ // Personal browser: automatic/manual suspension of inactive tabs.
+-pref("browser.personal.tabs.suspend.enabled", true);
++pref("browser.personal.tabs.suspend.enabled", false);
+ pref("browser.personal.tabs.suspend.timeoutSeconds", 1800);
+ pref("browser.personal.tabs.suspend.allowActive", false);
+ pref("browser.personal.tabs.suspend.allowPinned", false);
+diff --git a/browser/components/personal/content/personal-sync-engine.mjs b/browser/components/personal/content/personal-sync-engine.mjs
+index 18db5adbef92..7792a1c75a94 100644
+--- a/browser/components/personal/content/personal-sync-engine.mjs
++++ b/browser/components/personal/content/personal-sync-engine.mjs
+@@ -81,6 +81,7 @@ function normalizeTabEntry(entry) {
+     url: String(entry.url ?? "about:blank"),
+     pinned: Boolean(entry.pinned),
+     order: Number.isFinite(order) ? Math.max(0, Math.floor(order)) : 0,
++    splitKey: String(entry.splitKey || ""),
+     deleted: false,
+     updatedAt,
+     deviceId,
+@@ -126,6 +127,7 @@ function cloneTab(entry) {
+     url: String(entry.url ?? "about:blank"),
+     pinned: Boolean(entry.pinned),
+     order: Math.max(0, Math.floor(Number(entry.order) || 0)),
++    splitKey: String(entry.splitKey || ""),
+     deleted: false,
+     updatedAt: numberOrZero(entry.updatedAt),
+     deviceId: String(entry.deviceId || ""),
+@@ -282,6 +284,7 @@ function tabFieldsFromSnapshot(tab) {
+     url: String(tab.url || "about:blank"),
+     pinned: Boolean(tab.pinned),
+     order: Math.max(0, Math.floor(Number(tab.order) || 0)),
++    splitKey: String(tab.splitKey || ""),
+   };
+ }
+ 
+@@ -303,7 +306,8 @@ function tabFieldsEqual(entry, fields) {
+     !entry.deleted &&
+     entry.url === fields.url &&
+     entry.pinned === fields.pinned &&
+-    entry.order === fields.order
++    entry.order === fields.order &&
++    String(entry.splitKey || "") === String(fields.splitKey || "")
+   );
+ }
+ 
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 011ba9fb80dd..7e011c9f7596 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -80,7 +80,31 @@ export function getTabSyncedUrl(tab) {
+     if (suspendedURL) {
+       return suspendedURL;
+     }
+-    return tab?.linkedBrowser?.currentURI?.spec || "";
++    const direct = tab?.linkedBrowser?.currentURI?.spec || "";
++    if (direct && direct !== "about:blank") {
++      return direct;
++    }
++    // Session-restored lazy tabs (including tabs restored inside a Split View
++    // or a background group) may not have loaded their browser yet and expose
++    // about:blank as currentURI. Keep their saved URL so sync does not mistake
++    // them for blank tabs and tombstone them.
++    const stateText = globalThis.SessionStore?.getTabState?.(tab);
++    if (stateText) {
++      const state = JSON.parse(stateText);
++      const entries = state.entries || [];
++      if (entries.length) {
++        let index = Number(state.index) - 1;
++        if (!Number.isFinite(index) || index < 0) {
++          index = entries.length - 1;
++        }
++        index = Math.min(index, entries.length - 1);
++        const savedURL = entries[index]?.url || "";
++        if (savedURL) {
++          return savedURL;
++        }
++      }
++    }
++    return direct;
+   } catch (error) {
+     return "";
+   }
+@@ -176,9 +200,35 @@ export function collectLocalSnapshot(manager) {
+     }
+     ensureTabSyncIds(group);
+     const defaultLabel = group.hasAttribute(ATTR_DEFAULT_LABEL);
++    const groupTabs = [...group.tabs];
++    const splitKeys = new Map();
++    for (const tab of groupTabs) {
++      const splitview = tab.splitview;
++      if (!splitview || splitKeys.has(tab)) {
++        continue;
++      }
++      const allMembers = splitview.tabs.filter(
++        member => member.group === group
++      );
++      if (allMembers.some(member => member.hasAttribute(ATTR_PINNED))) {
++        continue;
++      }
++      const members = allMembers.filter(member => isSyncableTab(member));
++      const syncIds = members
++        .map(member => member.getAttribute(ATTR_SYNC_ID))
++        .filter(Boolean)
++        .sort();
++      if (syncIds.length < 2 || syncIds.length !== members.length) {
++        continue;
++      }
++      const key = `split:${syncIds.join("+")}`;
++      for (const member of members) {
++        splitKeys.set(member, key);
++      }
++    }
+     const tabs = [];
+     let order = 0;
+-    for (const tab of group.tabs) {
++    for (const tab of groupTabs) {
+       if (!isSyncableTab(tab)) {
+         continue;
+       }
+@@ -194,6 +244,7 @@ export function collectLocalSnapshot(manager) {
+         syncId,
+         url,
+         pinned: tab.hasAttribute(ATTR_PINNED),
++        splitKey: splitKeys.get(tab) || "",
+         order: order++,
+       });
+     }
+@@ -349,6 +400,12 @@ function removeCloudGroup(manager, group) {
+   }
+ }
+ 
++function getGroupSplitWrappers(group) {
++  return Array.from(group?.children || []).filter(
++    node => node.localName === "tab-split-view-wrapper"
++  );
++}
++
+ function reconcileGroupTabs(manager, group, record) {
+   const desired = tabsInOrder(record);
+   const desiredIds = new Set(desired.map(entry => entry.syncId));
+@@ -359,7 +416,7 @@ function reconcileGroupTabs(manager, group, record) {
+       localById.set(syncId, tab);
+     }
+   }
+-  const orderedTabs = [];
++  const orderedEntries = [];
+   for (const entry of desired) {
+     const { syncId, url, pinned } = entry;
+     let tab = localById.get(syncId) || null;
+@@ -438,7 +495,7 @@ function reconcileGroupTabs(manager, group, record) {
+         // Keep the existing document when the remote URL cannot be loaded.
+       }
+     }
+-    orderedTabs.push(tab);
++    orderedEntries.push({ entry, tab });
+   }
+ 
+   for (const [syncId, tab] of [...localById.entries()]) {
+@@ -454,24 +511,112 @@ function reconcileGroupTabs(manager, group, record) {
+     }
+   }
+ 
+-  if (orderedTabs.length) {
++  if (orderedEntries.length) {
+     for (const tab of [...group.tabs]) {
+       if (tab.hasAttribute(ATTR_CLOSE_PLACEHOLDER)) {
+         removeTabQuietly(tab);
+       }
+     }
++
++    const blockEntries = new Map();
++    for (const { entry, tab } of orderedEntries) {
++      if (
++        !entry.splitKey ||
++        entry.pinned ||
++        !tab?.isConnected ||
++        tab.group !== group
++      ) {
++        continue;
++      }
++      if (!blockEntries.has(entry.splitKey)) {
++        blockEntries.set(entry.splitKey, []);
++      }
++      blockEntries.get(entry.splitKey).push({ entry, tab });
++    }
++    for (const [key, items] of [...blockEntries.entries()]) {
++      if (items.length < 2) {
++        blockEntries.delete(key);
++      }
++    }
++
++    const units = [];
++    const placedBlocks = new Set();
++    for (const { entry, tab } of orderedEntries) {
++      const key = entry.splitKey;
++      if (key && blockEntries.has(key)) {
++        if (placedBlocks.has(key)) {
++          continue;
++        }
++        placedBlocks.add(key);
++        const tabs = blockEntries
++          .get(key)
++          .map(item => item.tab)
++          .filter(tabItem => tabItem?.isConnected && tabItem.group === group);
++        if (tabs.length >= 2) {
++          units.push({ splitKey: key, tabs });
++        }
++      } else if (tab?.isConnected && tab.group === group) {
++        units.push({ splitKey: "", tabs: [tab] });
++      }
++    }
++
++    const desiredTabs = units.flatMap(unit => unit.tabs);
++    const desiredBlocks = new Map();
++    for (const unit of units) {
++      if (unit.splitKey && unit.tabs.length >= 2) {
++        desiredBlocks.set(unit.splitKey, unit.tabs);
++      }
++    }
++    const desiredTabBlockKey = new Map();
++    for (const [key, tabs] of desiredBlocks) {
++      for (const tab of tabs) {
++        desiredTabBlockKey.set(tab, key);
++      }
++    }
++
+     const currentSynced = [...group.tabs].filter(tab =>
+       desiredIds.has(tab.getAttribute(ATTR_SYNC_ID))
+     );
+     const alreadyOrdered =
+-      currentSynced.length === orderedTabs.length &&
+-      currentSynced.every((tab, index) => tab === orderedTabs[index]);
++      currentSynced.length === desiredTabs.length &&
++      currentSynced.every((tab, index) => tab === desiredTabs[index]);
++
++    const localWrappers = getGroupSplitWrappers(group).filter(wrapper =>
++      wrapper.tabs.some(tab => tab.hasAttribute(ATTR_SYNC_ID))
++    );
++    let hasIncompatibleWrapper = false;
++    for (const wrapper of localWrappers) {
++      const tabs = wrapper.tabs.slice();
++      const key = desiredTabBlockKey.get(tabs[0]);
++      const expected = key ? desiredBlocks.get(key) || [] : [];
++      if (
++        !key ||
++        expected.length !== tabs.length ||
++        !expected.every((tab, index) => tab === tabs[index])
++      ) {
++        hasIncompatibleWrapper = true;
++        break;
++      }
++    }
++
++    if (hasIncompatibleWrapper || (!alreadyOrdered && localWrappers.length)) {
++      // Split View wrappers keep tabs out of the direct group child list;
++      // detach them before reordering and rebuild the desired pairs below.
++      for (const wrapper of localWrappers) {
++        try {
++          wrapper.unsplitTabs();
++        } catch (error) {
++          console.error("PersonalSync: cannot unsplit local split view", error);
++        }
++      }
++    }
++
+     if (!alreadyOrdered) {
+       // Reorder only the synced tabs, moving a tab right after its predecessor
+       // when needed. Unsynced tabs (new tab page, blank tabs, container tabs,
+       // closes in progress) stay in place instead of drifting to the front.
+       let previous = null;
+-      for (const tab of orderedTabs) {
++      for (const tab of desiredTabs) {
+         if (!tab?.isConnected || tab.group !== group) {
+           continue;
+         }
+@@ -495,6 +640,65 @@ function reconcileGroupTabs(manager, group, record) {
+         }
+         previous = tab;
+       }
++      for (const tabs of desiredBlocks.values()) {
++        for (let index = 1; index < tabs.length; index++) {
++          const previousTab = tabs[index - 1];
++          const tab = tabs[index];
++          if (
++            !previousTab?.isConnected ||
++            !tab?.isConnected ||
++            previousTab.group !== group ||
++            tab.group !== group
++          ) {
++            continue;
++          }
++          if (tab.previousElementSibling !== previousTab) {
++            try {
++              group.insertBefore(tab, previousTab.nextSibling);
++            } catch (error) {
++              // Keep current order if the native group rejects the move.
++            }
++          }
++        }
++      }
++    }
++
++    for (const tabs of desiredBlocks.values()) {
++      const liveTabs = tabs.filter(
++        tab => tab?.isConnected && tab.group === group
++      );
++      if (liveTabs.length < 2) {
++        continue;
++      }
++      const firstWrapper = liveTabs[0].splitview;
++      if (
++        firstWrapper &&
++        firstWrapper.tabs.length === liveTabs.length &&
++        liveTabs.every((tab, index) => firstWrapper.tabs[index] === tab)
++      ) {
++        continue;
++      }
++      const wrappersToSplit = new Set(
++        liveTabs.map(tab => tab.splitview).filter(Boolean)
++      );
++      for (const wrapper of wrappersToSplit) {
++        try {
++          wrapper.unsplitTabs();
++        } catch (error) {
++          console.error("PersonalSync: cannot replace split view pair", error);
++        }
++      }
++      const readyTabs = liveTabs.filter(
++        tab => tab?.isConnected && tab.group === group && !tab.splitview
++      );
++      if (readyTabs.length < 2) {
++        continue;
++      }
++      try {
++        gBrowser.addTabSplitView(readyTabs, { insertBefore: readyTabs[0] });
++      } catch (error) {
++        console.error("PersonalSync: cannot create split view", error);
++      }
+     }
+   }
+ }
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 1f9c0c95386d..8b9676624586 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -214,6 +214,9 @@ export class PersonalSync {
+       TabMove: onMutation,
+       TabAttrModified: onMutation,
+       TabBrowserInserted: onMutation,
++      SplitViewCreated: onMutation,
++      SplitViewRemoved: onMutation,
++      SplitViewTabChange: onMutation,
+       unload: () => this.destroy(),
+     };
+     for (const [type, listener] of Object.entries(this._windowHandlers)) {
+@@ -1186,7 +1189,15 @@ export class PersonalSync {
+   }
+ 
+   notifyLocalChange() {
+-    if (!this.active || this._destroyed || this._applying || this._resetting) {
++    if (
++      !this.active ||
++      this._destroyed ||
++      this._applying ||
++      this._resetting
++    ) {
++      return;
++    }
++    if (Services.startup.shuttingDown) {
+       return;
+     }
+     const prefs = getSyncPrefs();
+@@ -1259,6 +1270,9 @@ export class PersonalSync {
+     if (this._destroyed || !this.active) {
+       return { ok: false, code: "inactive" };
+     }
++    if (Services.startup.shuttingDown) {
++      return { ok: false, code: "shutting-down" };
++    }
+     if (this._resetting) {
+       return { ok: false, code: "reset-in-progress" };
+     }
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 684238357a94..cecbf85b9cbf 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -339,6 +339,13 @@ class PersonalTabGroupsManager {
+     const wasSelected = tab === gBrowser.selectedTab;
+     const wasPinned = tab.hasAttribute(PERSONAL_PINNED);
+     const focusUrlbar = wasSelected && window.gURLBar?.focused;
++    if (tab.splitview) {
++      try {
++        tab.splitview.unsplitTabs();
++      } catch (error) {
++        // Keep going; the tab will still be recreated if a wrapper remains.
++      }
++    }
+     if (!privateTab && destGroup === sourceGroup) {
+       const currentContext = isPrivateTab(tab)
+         ? PRIVATE_CONTAINER_ID
+@@ -1266,6 +1273,7 @@ class PersonalTabGroupsManager {
+       TabGroupCollapse: event => this.#handleTabGroupCollapse(event.target),
+       TabGroupExpand: () => this.ui?.scheduleUpdate(),
+       TabMove: event => this.#handleTabMove(event.target),
++      SplitViewCreated: () => this.#handleSplitViewCreated(),
+       unload: () => {
+         this.sync?.destroy();
+         this.#detachListeners();
+@@ -1851,39 +1859,70 @@ class PersonalTabGroupsManager {
+     );
+   }
+ 
++  #handleSplitViewCreated() {
++    // Pinned tabs (even personal-pinned ones) are not supported inside a
++    // Split View: keep the pinned rail and wrapper ordering unambiguous.
++    let changed = false;
++    for (const tab of gBrowser.tabs) {
++      if (tab.splitview && tab.hasAttribute(PERSONAL_PINNED)) {
++        tab.removeAttribute(PERSONAL_PINNED);
++        changed = true;
++      }
++    }
++    if (changed) {
++      this.normalizePinnedTabOrder();
++      this.sync?.notifyLocalChange();
++      this.ui?.scheduleUpdate();
++    }
++  }
++
+   #moveTabToGroupEdge(tab, edge, { metricsContext } = {}) {
+     const group = tab?.group;
+     if (!group?.isConnected) {
+       return false;
+     }
++    const element = tab.splitview || tab;
+     const tabs = group.tabs;
+     const pinned = tab.hasAttribute(PERSONAL_PINNED);
+     const section = tabs.filter(
+       item => item.hasAttribute(PERSONAL_PINNED) === pinned
+     );
+-    if (!section.length) {
++    const elements = [];
++    for (const item of section) {
++      const itemElement = item.splitview || item;
++      if (!elements.includes(itemElement)) {
++        elements.push(itemElement);
++      }
++    }
++    if (!elements.length) {
+       return true;
+     }
+     const atEdge =
+-      edge === "start" ? section[0] === tab : section.at(-1) === tab;
++      edge === "start" ? elements[0] === element : elements.at(-1) === element;
+     if (atEdge) {
+       return true;
+     }
+-    const remaining = section.filter(item => item !== tab);
++    const remaining = elements.filter(item => item !== element);
+     let reference = null;
+     if (edge === "start" && remaining.length) {
+       reference = remaining[0];
+     } else if (pinned) {
+-      reference =
+-        tabs.find(item => !item.hasAttribute(PERSONAL_PINNED)) || null;
++      const firstUnpinned = tabs.find(
++        item => !item.hasAttribute(PERSONAL_PINNED)
++      );
++      reference = firstUnpinned ? firstUnpinned.splitview || firstUnpinned : null;
+     }
+     gBrowser.handleTabMove(
+-      tab,
++      element,
+       () => {
+-        if (reference?.isConnected && reference.group === group) {
+-          group.insertBefore(tab, reference);
++        if (
++          reference?.isConnected &&
++          reference.closest("tab-group") === group &&
++          reference !== element
++        ) {
++          group.insertBefore(element, reference);
+         } else {
+-          group.appendChild(tab);
++          group.appendChild(element);
+         }
+       },
+       { metricsContext }
+@@ -1901,16 +1940,30 @@ class PersonalTabGroupsManager {
+     if (!firstUnpinned) {
+       return;
+     }
++    const firstUnpinnedElement = firstUnpinned.splitview || firstUnpinned;
+     const firstIndex = tabs.indexOf(firstUnpinned);
+-    const toMove = tabs.filter(
+-      (tab, index) =>
+-        index > firstIndex && tab.hasAttribute(PERSONAL_PINNED)
+-    );
++    const seenElements = new Set();
++    const toMove = tabs.filter((tab, index) => {
++      if (index <= firstIndex || !tab.hasAttribute(PERSONAL_PINNED)) {
++        return false;
++      }
++      const element = tab.splitview || tab;
++      if (seenElements.has(element)) {
++        return false;
++      }
++      seenElements.add(element);
++      return true;
++    });
+     if (!toMove.length) {
+       return;
+     }
+     for (const tab of toMove) {
+-      group.insertBefore(tab, firstUnpinned);
++      const element = tab.splitview || tab;
++      try {
++        group.insertBefore(element, firstUnpinnedElement);
++      } catch (error) {
++        // Keep native order if a wrapper cannot be moved directly.
++      }
+     }
+     gBrowser.tabContainer._invalidateCachedTabs?.();
+   }
+@@ -2204,7 +2257,10 @@ class PersonalTabGroupsManager {
+ 
+   setTabsPinned(tabs, pinned) {
+     const groupTabs = (tabs || []).filter(
+-      tab => tab?.group && tab.isConnected
++      tab =>
++        tab?.group &&
++        tab.isConnected &&
++        !(pinned && tab.splitview)
+     );
+     if (!groupTabs.length) {
+       return false;
+@@ -2224,6 +2280,7 @@ class PersonalTabGroupsManager {
+     const group = tab?.group;
+     if (
+       !tab?.isConnected ||
++      tab.splitview ||
+       !tab.hasAttribute(PERSONAL_PINNED) ||
+       !group?.isConnected
+     ) {
+@@ -2249,13 +2306,16 @@ class PersonalTabGroupsManager {
+     if (insertIndex === -1 || insertIndex === currentIndex) {
+       return true;
+     }
+-    let reference = target;
++    let reference = target ? target.splitview || target : null;
+     if (!reference) {
+-      reference =
++      const firstUnpinned =
+         group.tabs.find(item => !item.hasAttribute(PERSONAL_PINNED)) || null;
++      reference = firstUnpinned
++        ? firstUnpinned.splitview || firstUnpinned
++        : null;
+     }
+     gBrowser.handleTabMove(tab, () => {
+-      if (reference?.isConnected && reference.group === group) {
++      if (reference?.isConnected && reference.closest("tab-group") === group) {
+         group.insertBefore(tab, reference);
+       } else {
+         group.appendChild(tab);
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index 93db2aa4ac1d..01c571415d44 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -63,6 +63,7 @@ const ACTOR_NAME = "PersonalTabSuspension";
+ const STATE_TIMEOUT_MS = 20_000;
+ const STATE_POLL_MS = 300;
+ const ACTOR_QUERY_TIMEOUT_MS = 1_500;
++const NATIVE_STATE_QUERY_TIMEOUT_MS = 600;
+ 
+ export class PersonalTabSuspensionManager {
+   constructor(win) {
+@@ -72,6 +73,7 @@ export class PersonalTabSuspensionManager {
+     this._pageMenuCandidate = null;
+     this._tabState = new Map();
+     this._dirtyFormTabs = new Set();
++    this._nativePreparedState = new Map();
+     this._tabsProgressListener = null;
+     this._initialized = false;
+     this._onTabSelect = null;
+@@ -264,6 +266,7 @@ export class PersonalTabSuspensionManager {
+     this._onTabClose = event => {
+       this._tabState.delete(event.target);
+       this._dirtyFormTabs.delete(event.target);
++      this._nativePreparedState.delete(event.target);
+       this.#updatePlaceholder();
+     };
+     this._onSSTabRestored = event => this.#handleSSTabRestored(event.target);
+@@ -380,6 +383,9 @@ export class PersonalTabSuspensionManager {
+     if (!tab?.isConnected || tab.closing) {
+       return false;
+     }
++    if (tab.splitview?.hasActiveTab) {
++      return true;
++    }
+     if (this.protectForms && this._dirtyFormTabs.has(tab)) {
+       return true;
+     }
+@@ -392,6 +398,42 @@ export class PersonalTabSuspensionManager {
+     return false;
+   }
+ 
++  /**
++   * Collects scroll/video state before Firefox's built-in memory-pressure
++   * unloader discards a tab, so the restore preferences apply there too.
++   *
++   * @param {MozTabbrowserTab} tab
++   */
++  async collectStateForNativeUnload(tab) {
++    if (
++      !tab?.isConnected ||
++      tab.closing ||
++      tab.hasAttribute(ATTR_TAB_SUSPENDED)
++    ) {
++      return;
++    }
++    if (!this.restoreScroll && !this.keepYouTubeTime) {
++      return;
++    }
++    const contentState = await this.#collectTabState(
++      tab,
++      NATIVE_STATE_QUERY_TIMEOUT_MS
++    );
++    if (!tab.isConnected || tab.closing || !contentState) {
++      return;
++    }
++    this._nativePreparedState.set(tab, {
++      scrollY: this.restoreScroll ? contentState.scrollY || 0 : 0,
++      videoTime: this.keepYouTubeTime
++        ? contentState.youtubeTime ?? null
++        : null,
++    });
++  }
++
++  clearStateForNativeUnload(tab) {
++    this._nativePreparedState.delete(tab);
++  }
++
+   destroy() {
+     if (this._timer) {
+       this.win.clearInterval(this._timer);
+@@ -460,6 +502,7 @@ export class PersonalTabSuspensionManager {
+     this._menuCandidates = [];
+     this._tabState.clear();
+     this._dirtyFormTabs.clear();
++    this._nativePreparedState.clear();
+   }
+ 
+   #setupPlaceholder() {
+@@ -544,7 +587,16 @@ export class PersonalTabSuspensionManager {
+ 
+   #handleTabSelected() {
+     const tab = this.gBrowser.selectedTab;
+-    if (
++    if (tab?.splitview) {
++      // Split View tabs restore together and never use the full-content
++      // placeholder, even when keepSuspendedOnSelect is enabled.
++      for (const splitTab of tab.splitview.tabs) {
++        if (splitTab.hasAttribute(ATTR_TAB_SUSPENDED)) {
++          clearSuspendedTabData(splitTab);
++          this.#scheduleRestoreState(splitTab);
++        }
++      }
++    } else if (
+       tab?.hasAttribute(ATTR_TAB_SUSPENDED) &&
+       (!this.keepSuspendedOnSelect || !tab.hasAttribute("pending"))
+     ) {
+@@ -606,6 +658,8 @@ export class PersonalTabSuspensionManager {
+   }
+ 
+   #handleTabBrowserDiscarded(tab) {
++    const prepared = this._nativePreparedState.get(tab) || null;
++    this._nativePreparedState.delete(tab);
+     if (
+       !tab ||
+       tab.personalSuspendInProgress ||
+@@ -624,8 +678,8 @@ export class PersonalTabSuspensionManager {
+       this._tabState.set(tab, {
+         url,
+         title,
+-        scrollY: 0,
+-        videoTime: null,
++        scrollY: this.restoreScroll ? prepared?.scrollY || 0 : 0,
++        videoTime: this.keepYouTubeTime ? prepared?.videoTime ?? null : null,
+         restoreScheduled: false,
+       });
+     }
+@@ -641,6 +695,7 @@ export class PersonalTabSuspensionManager {
+     const shouldShow = Boolean(
+       tab &&
+         tab.isConnected &&
++        !tab.splitview &&
+         tab.hasAttribute(ATTR_TAB_SUSPENDED) &&
+         tab.hasAttribute("pending") &&
+         this.keepSuspendedOnSelect
+@@ -762,7 +817,7 @@ export class PersonalTabSuspensionManager {
+     }, 150);
+   }
+ 
+-  async #collectTabState(tab) {
++  async #collectTabState(tab, timeoutMs = ACTOR_QUERY_TIMEOUT_MS) {
+     const browser = tab?.linkedBrowser;
+     const actor =
+       browser?.browsingContext?.currentWindowGlobal?.getActor?.(ACTOR_NAME);
+@@ -774,10 +829,7 @@ export class PersonalTabSuspensionManager {
+       const result = await Promise.race([
+         actor.sendQuery("PersonalTabSuspension:GetState"),
+         new Promise(resolve => {
+-          timer = this.win.setTimeout(
+-            () => resolve(null),
+-            ACTOR_QUERY_TIMEOUT_MS
+-          );
++          timer = this.win.setTimeout(() => resolve(null), timeoutMs);
+         }),
+       ]);
+       return result;
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 74530ad2f94b..25c7ed723f07 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -195,6 +195,10 @@ Preferences.addSetting({
+   pref: PREF_TAB_SUSPEND_PROTECT_FORMS,
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendCommonHeading",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabSuspendExtraHeading",
+ });
+@@ -495,6 +499,14 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-tab-suspend-allow-active",
+         control: "moz-checkbox",
+       },
++      {
++        id: "nimbusFoxTabSuspendCommonHeading",
++        l10nId: "personal-nimbusfox-tab-suspend-common-heading",
++        control: "h3",
++        controlAttrs: {
++          class: "personal-settings-subheading",
++        },
++      },
+       {
+         id: "nimbusFoxTabSuspendAllowPinned",
+         l10nId: "personal-nimbusfox-tab-suspend-allow-pinned",
+diff --git a/browser/components/sessionstore/SessionStore.sys.mjs b/browser/components/sessionstore/SessionStore.sys.mjs
+index 2766daed6a8c..ddaeaabd7229 100644
+--- a/browser/components/sessionstore/SessionStore.sys.mjs
++++ b/browser/components/sessionstore/SessionStore.sys.mjs
+@@ -3539,6 +3539,9 @@ class _SessionStore {
+    */
+   #shouldKeepSuspendedTab(tab) {
+     try {
++      if (tab.splitview) {
++        return false;
++      }
+       return (
+         tab.hasAttribute("personal-suspended") &&
+         Services.prefs.getBoolPref(
+diff --git a/browser/components/tabbrowser/TabUnloader.sys.mjs b/browser/components/tabbrowser/TabUnloader.sys.mjs
+index c35bca3c9b10..af64528a2b10 100644
+--- a/browser/components/tabbrowser/TabUnloader.sys.mjs
++++ b/browser/components/tabbrowser/TabUnloader.sys.mjs
+@@ -337,7 +337,10 @@ export var TabUnloader = {
+       }
+ 
+       const remoteType = tabInfo.tab?.linkedBrowser?.remoteType;
++      const win = tabInfo.tab?.documentGlobal;
++      const suspension = win?.PersonalTabSuspension;
+       await tabInfo.gBrowser.prepareDiscardBrowser(tabInfo.tab);
++      await suspension?.collectStateForNativeUnload?.(tabInfo.tab);
+       if (tabInfo.gBrowser.discardBrowser(tabInfo.tab)) {
+         Services.console.logStringMessage(
+           `TabUnloader discarded <${remoteType}>`
+@@ -345,6 +348,7 @@ export var TabUnloader = {
+         tabInfo.tab.updateLastUnloadedByTabUnloader();
+         return true;
+       }
++      suspension?.clearStateForNativeUnload?.(tabInfo.tab);
+     }
+     return false;
+   },
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index d766352af63b..077e3b93ba7a 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -914,18 +914,23 @@ var TabContextMenu = {
+     );
+     let isPersonalPinned = tab =>
+       tab.hasAttribute("personal-pinned") || tab.pinned;
++    let isSplitViewTab = Boolean(this.contextTab.splitview);
+     let contextPinTab = document.getElementById("context_pinTab");
+     contextPinTab.hidden =
++      isSplitViewTab ||
+       isPersonalPinned(this.contextTab) ||
+       this.multiselected ||
+       hasAboutOpenTabsTab;
+     let contextUnpinTab = document.getElementById("context_unpinTab");
+     contextUnpinTab.hidden =
+-      !isPersonalPinned(this.contextTab) || this.multiselected;
++      isSplitViewTab ||
++      !isPersonalPinned(this.contextTab) ||
++      this.multiselected;
+     let contextPinSelectedTabs = document.getElementById(
+       "context_pinSelectedTabs"
+     );
+     contextPinSelectedTabs.hidden =
++      isSplitViewTab ||
+       isPersonalPinned(this.contextTab) ||
+       !this.multiselected ||
+       hasAboutOpenTabsTab;
+@@ -933,7 +938,9 @@ var TabContextMenu = {
+       "context_unpinSelectedTabs"
+     );
+     contextUnpinSelectedTabs.hidden =
+-      !isPersonalPinned(this.contextTab) || !this.multiselected;
++      isSplitViewTab ||
++      !isPersonalPinned(this.contextTab) ||
++      !this.multiselected;
+ 
+     // Build Ask Chat items. The classic layout shows the full ask-chat submenu
+     // (#context_askChat); the alt layout shows only a flat "Summarize Page" item
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 4b377484995d..7cb92ca0b590 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -137,13 +137,13 @@ personal-nimbusfox-tabs-protect-pinned =
+     .description = Do not close pinned tabs (regular and in groups) with the mouse wheel or Ctrl+W. Unpin them to close.
+ personal-nimbusfox-tab-suspend-group =
+     .label = Suspend tabs
+-    .description = Unloads tabs from memory to save RAM. Changes apply immediately.
++    .description = Unloads tabs from memory to save RAM. Changes apply immediately. The timer below is optional; manual suspension and memory-pressure unloading still respect the protection settings below.
+ personal-nimbusfox-tab-suspend-enabled =
+     .label = Suspend inactive tabs
+-    .description = Automatically unloads inactive tabs after the selected time. Loading tabs, picture-in-picture, sharing and private tabs are never suspended; the rest is configurable below.
++    .description = Automatically unloads inactive tabs after the selected time (timer only). Loading tabs, picture-in-picture, sharing and private tabs are never suspended; the rest is configurable below.
+ personal-nimbusfox-tab-suspend-timeout =
+     .label = Inactivity time
+-    .description = How long an inactive tab waits before being suspended.
++    .description = How long an inactive tab waits before being suspended by the timer.
+ personal-tab-suspend-timeout-15s =
+     .label = 15 seconds
+ personal-tab-suspend-timeout-30s =
+@@ -174,26 +174,27 @@ personal-tab-suspend-timeout-24h =
+     .label = 24 hours
+ personal-nimbusfox-tab-suspend-allow-active =
+     .label = Suspend active tabs
+-    .description = Allow suspending the active tab too when the computer has been idle for the selected time. Focus switches to another tab first.
++    .description = Allow the timer to suspend the active tab too when the computer has been idle for the selected time. Focus switches to another tab first.
++personal-nimbusfox-tab-suspend-common-heading = Shared rules
+ personal-nimbusfox-tab-suspend-allow-pinned =
+     .label = Suspend pinned tabs
+-    .description = Allow suspending pinned tabs (regular and in groups).
++    .description = Allow suspending pinned tabs (regular and in groups) manually, by timer, and by memory-pressure unloading.
+ personal-nimbusfox-tab-suspend-allow-audio =
+     .label = Suspend tabs playing audio
+-    .description = Allow suspending tabs that are playing audio. Playback stops until the tab is restored.
++    .description = Allow suspending tabs that are playing audio manually or by timer. Playback stops until the tab is restored. Firefox never unloads audio tabs on memory pressure.
+ personal-nimbusfox-tab-suspend-keep-on-select =
+     .label = Do not activate a tab when switching to it
+-    .description = When a suspended tab is selected, keep it unloaded and show a placeholder instead. Click the page to restore it.
++    .description = When a suspended tab is selected, keep it unloaded and show a placeholder instead. Click the page to restore it. Split View tabs restore immediately without a placeholder.
+ personal-nimbusfox-tab-suspend-extra-heading = Advanced
+ personal-nimbusfox-tab-suspend-restore-scroll =
+     .label = Restore scroll position
+-    .description = Return the page to the same scroll position after restoring the tab.
++    .description = Return the page to the same scroll position after restoring the tab (manual, timer, and memory-pressure unloading).
+ personal-nimbusfox-tab-suspend-keep-youtube-time =
+     .label = Save YouTube timestamp
+-    .description = Remember the video position on YouTube and return to it after restoring the tab.
++    .description = Remember the video position on YouTube and return to it after restoring the tab (manual, timer, and memory-pressure unloading).
+ personal-nimbusfox-tab-suspend-protect-forms =
+     .label = Do not suspend tabs with unsaved forms
+-    .description = Skip tabs that contain changed but unsubmitted input fields.
++    .description = Skip tabs that contain changed but unsubmitted input fields, including memory-pressure unloading.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips, and address bar display.

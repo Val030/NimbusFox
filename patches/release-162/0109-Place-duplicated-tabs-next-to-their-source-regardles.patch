@@ -1,0 +1,127 @@
+From 60ec7320869386f25c24fcca52f22808e1ea31b3 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 18:45:28 +0300
+Subject: [PATCH 109/158] Place duplicated tabs next to their source regardless
+ of insertAfterCurrent
+
+---
+ browser/base/content/browser.js               | 14 ++++-
+ .../personal/content/personal-tab-groups.mjs  | 54 +++++++++++++++++--
+ 2 files changed, 63 insertions(+), 5 deletions(-)
+
+diff --git a/browser/base/content/browser.js b/browser/base/content/browser.js
+index 33cd85589e5b..68319e4ff0fe 100644
+--- a/browser/base/content/browser.js
++++ b/browser/base/content/browser.js
+@@ -4298,7 +4298,12 @@ function duplicateTabIn(aTab, where, delta) {
+     }
+     case "tabshifted": {
+       const newTab = SessionStore.duplicateTab(window, aTab, delta);
+-      window.PersonalTabGroups?.placeDuplicatedTabInStack?.(aTab, newTab);
++      const personalGroups = window.PersonalTabGroups;
++      if (personalGroups?.placeDuplicatedTab) {
++        personalGroups.placeDuplicatedTab(aTab, newTab);
++      } else {
++        personalGroups?.placeDuplicatedTabInStack?.(aTab, newTab);
++      }
+       // A background tab has been opened, nothing else to do here.
+       break;
+     }
+@@ -4306,7 +4311,12 @@ function duplicateTabIn(aTab, where, delta) {
+       const newTab = SessionStore.duplicateTab(window, aTab, delta, true, {
+         inBackground: false,
+       });
+-      window.PersonalTabGroups?.placeDuplicatedTabInStack?.(aTab, newTab);
++      const personalGroups = window.PersonalTabGroups;
++      if (personalGroups?.placeDuplicatedTab) {
++        personalGroups.placeDuplicatedTab(aTab, newTab);
++      } else {
++        personalGroups?.placeDuplicatedTabInStack?.(aTab, newTab);
++      }
+       break;
+     }
+   }
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 8d4a7dde405a..753e50f8438e 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -2249,12 +2249,58 @@ class PersonalTabGroupsManager {
+         options
+       );
+       if (newTab && !Number.isFinite(options?.tabIndex)) {
+-        this.placeDuplicatedTabInStack(aTab, newTab);
++        this.placeDuplicatedTab(aTab, newTab);
+       }
+       return newTab;
+     };
+   }
+ 
++  placeDuplicatedTab(sourceTab, newTab) {
++    const group = sourceTab?.group;
++    if (
++      !group?.isConnected ||
++      !sourceTab?.isConnected ||
++      !newTab?.isConnected ||
++      newTab === sourceTab ||
++      newTab.group !== group
++    ) {
++      return false;
++    }
++    const stackId = getTabStackId(sourceTab);
++    if (stackId) {
++      return this.placeDuplicatedTabInStack(sourceTab, newTab);
++    }
++    if (
++      sourceTab.pinned ||
++      sourceTab.hasAttribute(PERSONAL_PINNED) ||
++      newTab.pinned ||
++      newTab.hasAttribute(PERSONAL_PINNED) ||
++      sourceTab.parentNode !== group ||
++      newTab.parentNode !== group
++    ) {
++      return false;
++    }
++    if (getTabStackId(newTab)) {
++      setTabStackId(newTab, "");
++    }
++    try {
++      const reference = sourceTab.nextSibling;
++      if (reference !== newTab) {
++        gBrowser.handleTabMove(newTab, () => {
++          group.insertBefore(newTab, reference);
++        });
++      }
++    } catch (error) {
++      console.error(
++        "PersonalTabGroups: cannot place duplicated tab",
++        error
++      );
++      return false;
++    }
++    this.#notifyStacksChanged(group);
++    return true;
++  }
++
+   placeDuplicatedTabInStack(sourceTab, newTab) {
+     const stackId = getTabStackId(sourceTab);
+     const group = sourceTab?.group;
+@@ -2276,7 +2322,10 @@ class PersonalTabGroupsManager {
+         newTab.parentNode === group &&
+         sourceTab.nextSibling !== newTab
+       ) {
+-        group.insertBefore(newTab, sourceTab.nextSibling);
++        const reference = sourceTab.nextSibling;
++        gBrowser.handleTabMove(newTab, () => {
++          group.insertBefore(newTab, reference);
++        });
+       }
+     } catch (error) {
+       console.error(
+@@ -2284,7 +2333,6 @@ class PersonalTabGroupsManager {
+         error
+       );
+     }
+-    gBrowser.tabContainer._invalidateCachedTabs?.();
+     this.#notifyStacksChanged(group);
+     return true;
+   }

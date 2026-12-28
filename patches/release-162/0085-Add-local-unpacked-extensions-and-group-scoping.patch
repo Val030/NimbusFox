@@ -1,0 +1,2011 @@
+From 6bb8bcae85a58571efaa417905689a397282c235 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 22 Dec 2026 23:41:56 +0300
+Subject: [PATCH 085/158] Add local unpacked extensions and group scoping
+
+---
+ .../extensions/parent/ext-browser.js          |   7 +
+ .../components/extensions/parent/ext-menus.js |   8 +
+ .../components/extensions/parent/ext-tabs.js  |   8 +-
+ .../personal/PersonalLocalExtensions.sys.mjs  | 758 ++++++++++++++++++
+ .../personal/content/personal-tab-groups.mjs  |   6 +
+ browser/components/personal/moz.build         |   1 +
+ .../preferences/config/nimbus-fox.mjs         |  17 +
+ browser/components/preferences/jar.mn         |   2 +
+ browser/components/preferences/preferences.js |   1 +
+ .../nimbus-fox-local-extensions.css           | 230 ++++++
+ .../nimbus-fox-local-extensions.mjs           | 412 ++++++++++
+ browser/locales/en-US/browser/personal.ftl    |  38 +
+ .../components/extensions/Extension.sys.mjs   |  17 +-
+ .../extensions/ExtensionContent.sys.mjs       |  39 +
+ .../extensions/ExtensionParent.sys.mjs        |  10 +-
+ .../extensions/ExtensionPersonalScope.sys.mjs | 148 ++++
+ toolkit/components/extensions/moz.build       |   1 +
+ .../extensions/parent/ext-webRequest.js       |  23 +
+ 18 files changed, 1719 insertions(+), 7 deletions(-)
+ create mode 100644 browser/components/personal/PersonalLocalExtensions.sys.mjs
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
+ create mode 100644 toolkit/components/extensions/ExtensionPersonalScope.sys.mjs
+
+diff --git a/browser/components/extensions/parent/ext-browser.js b/browser/components/extensions/parent/ext-browser.js
+index 6dec79782f28..80df9de4aae6 100644
+--- a/browser/components/extensions/parent/ext-browser.js
++++ b/browser/components/extensions/parent/ext-browser.js
+@@ -11,6 +11,8 @@
+ ChromeUtils.defineESModuleGetters(this, {
+   AboutReaderParent: "resource:///actors/AboutReaderParent.sys.mjs",
+   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
++  ExtensionPersonalScope:
++    "resource://gre/modules/ExtensionPersonalScope.sys.mjs",
+   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+   Tabbrowser: "moz-src:///browser/components/tabbrowser/Tabbrowser.sys.mjs",
+ });
+@@ -1307,6 +1309,11 @@ class TabManager extends TabManagerBase {
+     ) {
+       return false;
+     }
++    if (
++      !ExtensionPersonalScope.isTabAllowed(this.extension.id, nativeTab)
++    ) {
++      return false;
++    }
+     return true;
+   }
+ 
+diff --git a/browser/components/extensions/parent/ext-menus.js b/browser/components/extensions/parent/ext-menus.js
+index 586ece495e23..7865df4acce9 100644
+--- a/browser/components/extensions/parent/ext-menus.js
++++ b/browser/components/extensions/parent/ext-menus.js
+@@ -7,6 +7,8 @@
+ ChromeUtils.defineESModuleGetters(this, {
+   assignAutoAccessKeys: "chrome://global/content/elements/auto-accesskey.mjs",
+   ExtensionMenus: "resource://gre/modules/ExtensionMenus.sys.mjs",
++  ExtensionPersonalScope:
++    "resource://gre/modules/ExtensionPersonalScope.sys.mjs",
+   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+ });
+@@ -109,6 +111,12 @@ var gMenuBuilder = {
+   },
+ 
+   canAccessContext(extension, contextData) {
++    if (
++      contextData.tab &&
++      !ExtensionPersonalScope.isTabAllowed(extension.id, contextData.tab)
++    ) {
++      return false;
++    }
+     if (!extension.privateBrowsingAllowed) {
+       let nativeTab = contextData.tab;
+       if (
+diff --git a/browser/components/extensions/parent/ext-tabs.js b/browser/components/extensions/parent/ext-tabs.js
+index 3e9302d1df37..a389be6915d0 100644
+--- a/browser/components/extensions/parent/ext-tabs.js
++++ b/browser/components/extensions/parent/ext-tabs.js
+@@ -437,6 +437,9 @@ this.tabs = class extends ExtensionAPIPersistent {
+         }
+ 
+         let tab = tabManager.getWrapper(updatedTab);
++        if (!tab) {
++          return;
++        }
+ 
+         let changeInfo = {};
+         for (let prop of needed) {
+@@ -450,7 +453,10 @@ this.tabs = class extends ExtensionAPIPersistent {
+         let { gBrowser } = browser.documentGlobal;
+         let tabElem = gBrowser.getTabForBrowser(browser);
+         if (tabElem) {
+-          if (!extension.canAccessWindow(tabElem.documentGlobal)) {
++          if (
++            !extension.canAccessWindow(tabElem.documentGlobal) ||
++            !tabManager.canAccessTab(tabElem)
++          ) {
+             return;
+           }
+ 
+diff --git a/browser/components/personal/PersonalLocalExtensions.sys.mjs b/browser/components/personal/PersonalLocalExtensions.sys.mjs
+new file mode 100644
+index 000000000000..f8088e2fee84
+--- /dev/null
++++ b/browser/components/personal/PersonalLocalExtensions.sys.mjs
+@@ -0,0 +1,758 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Personal Browser: manager for local unpacked extensions.
++//
++// Keeps a local-only list of folders in the profile, loads them as temporary
++// add-ons on startup, supports reload/remove/re-pick and group scoping.
++
++import { ExtensionPersonalScope } from "resource://gre/modules/ExtensionPersonalScope.sys.mjs";
++import { AddonManager } from "resource://gre/modules/AddonManager.sys.mjs";
++
++const { FileUtils } = ChromeUtils.importESModule(
++  "resource://gre/modules/FileUtils.sys.mjs"
++);
++
++const CONFIG_FILENAME = "personal-local-extensions.json";
++const CONFIG_VERSION = 1;
++const OBS_TOPIC = "personal-local-extensions-changed";
++const INTERNAL_PAGE_RE = /^(about|chrome|moz-extension|view-source):/i;
++
++function makeError(code, detail = "") {
++  const error = new Error(detail ? `${code}: ${detail}` : code);
++  error.code = code;
++  error.detail = detail;
++  return error;
++}
++
++function newEntryId() {
++  return Services.uuid.generateUUID().toString().replace(/[{}]/g, "");
++}
++
++function normalizePath(value) {
++  return String(value || "").trim();
++}
++
++function samePath(a, b) {
++  const norm = path =>
++    String(path || "")
++      .replace(/[\\/]+$/g, "")
++      .toLowerCase();
++  return norm(a) === norm(b);
++}
++
++function normalizeAllowedGroups(value) {
++  if (!Array.isArray(value)) {
++    return null;
++  }
++  const groups = [];
++  for (const item of value) {
++    const id = String(item || "").trim();
++    if (id && !groups.includes(id)) {
++      groups.push(id);
++    }
++  }
++  return groups;
++}
++
++class PersonalLocalExtensionsManager {
++  constructor() {
++    this._items = [];
++    this._states = new Map();
++    this._windows = new Map();
++    this._initPromise = null;
++    this._initialized = false;
++    this._writeChain = Promise.resolve();
++  }
++
++  get configPath() {
++    return PathUtils.join(PathUtils.profileDir, CONFIG_FILENAME);
++  }
++
++  get obsTopic() {
++    return OBS_TOPIC;
++  }
++
++  notifyChanged() {
++    try {
++      Services.obs.notifyObservers(null, OBS_TOPIC);
++    } catch (error) {
++      // Ignore observer failures.
++    }
++  }
++
++  async ensureInitialized() {
++    if (!this._initPromise) {
++      this._initPromise = this.#init().catch(error => {
++        Cu.reportError(error);
++        this._initialized = true;
++      });
++    }
++    await this._initPromise;
++  }
++
++  async #init() {
++    try {
++      await AddonManager.readyPromise;
++    } catch (error) {
++      Cu.reportError(error);
++    }
++    await this.#loadConfig();
++    this.#syncScopeHelper();
++    for (const item of this._items) {
++      this.#setState(item.entryId, {
++        status: "loading",
++        error: "",
++        detail: "",
++      });
++      await this.#loadEntry(item);
++    }
++    this._initialized = true;
++    this.notifyChanged();
++  }
++
++  async #loadConfig() {
++    let raw = null;
++    try {
++      if (await IOUtils.exists(this.configPath)) {
++        raw = await IOUtils.readJSON(this.configPath);
++      }
++    } catch (error) {
++      Cu.reportError(error);
++    }
++    this._items = this.#normalizeConfig(raw);
++  }
++
++  #normalizeConfig(raw) {
++    const items = [];
++    const seenEntryIds = new Set();
++    const seenExtensionIds = new Set();
++    const rawItems = Array.isArray(raw?.items) ? raw.items : [];
++    for (const rawItem of rawItems) {
++      const path = normalizePath(rawItem?.path);
++      const extensionId = String(rawItem?.extensionId || "").trim();
++      if (!path || !extensionId || seenExtensionIds.has(extensionId)) {
++        continue;
++      }
++      let entryId = String(rawItem?.entryId || "").trim();
++      if (!entryId || seenEntryIds.has(entryId)) {
++        entryId = newEntryId();
++      }
++      seenEntryIds.add(entryId);
++      seenExtensionIds.add(extensionId);
++      items.push({
++        entryId,
++        path,
++        extensionId,
++        allowedGroups: normalizeAllowedGroups(rawItem?.allowedGroups),
++      });
++    }
++    return items;
++  }
++
++  async #saveConfig() {
++    const snapshot = JSON.stringify(
++      { version: CONFIG_VERSION, items: this._items },
++      null,
++      2
++    );
++    this._writeChain = this._writeChain
++      .catch(() => {})
++      .then(async () => {
++        await IOUtils.writeUTF8(this.configPath, snapshot, {
++          tmpPath: `${this.configPath}.tmp`,
++        });
++      });
++    return this._writeChain;
++  }
++
++  #syncScopeHelper() {
++    ExtensionPersonalScope.setLocalExtensions(
++      this._items.map(item => ({
++        extensionId: item.extensionId,
++        allowedGroups: item.allowedGroups,
++      }))
++    );
++  }
++
++  #setState(entryId, patch) {
++    const previous = this._states.get(entryId) || {};
++    this._states.set(entryId, { ...previous, ...patch });
++  }
++
++  #findItem(entryId) {
++    return this._items.find(item => item.entryId === entryId) || null;
++  }
++
++  async #readManifest(folderPath) {
++    const folder = normalizePath(folderPath);
++    if (!folder) {
++      throw makeError("missing-folder");
++    }
++    let stat;
++    try {
++      stat = await IOUtils.stat(folder);
++    } catch (error) {
++      throw makeError("missing-folder");
++    }
++    if (stat.type !== "directory") {
++      throw makeError("missing-folder");
++    }
++    const manifestPath = PathUtils.join(folder, "manifest.json");
++    let manifestText;
++    try {
++      if (!(await IOUtils.exists(manifestPath))) {
++        throw makeError("manifest-missing");
++      }
++      manifestText = await IOUtils.readUTF8(manifestPath);
++    } catch (error) {
++      if (error?.code) {
++        throw error;
++      }
++      throw makeError("manifest-missing");
++    }
++    let manifest;
++    try {
++      manifest = JSON.parse(manifestText);
++    } catch (error) {
++      throw makeError("manifest-invalid", String(error?.message || error));
++    }
++    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
++      throw makeError("manifest-invalid");
++    }
++    const gecko =
++      manifest.browser_specific_settings?.gecko ||
++      manifest.applications?.gecko;
++    const id = typeof gecko?.id === "string" ? gecko.id.trim() : "";
++    if (!id) {
++      throw makeError("missing-gecko-id");
++    }
++    return {
++      folder,
++      id,
++      name: typeof manifest.name === "string" ? manifest.name : "",
++      version: typeof manifest.version === "string" ? manifest.version : "",
++    };
++  }
++
++  async #installFromFolder(item) {
++    let info;
++    try {
++      info = await this.#readManifest(item.path);
++    } catch (error) {
++      this.#setState(item.entryId, {
++        status: "error",
++        error: error.code || "invalid-manifest",
++        detail: error.detail || "",
++      });
++      return false;
++    }
++    if (info.id !== item.extensionId) {
++      this.#setState(item.entryId, {
++        status: "error",
++        error: "id-changed",
++        detail: info.id,
++      });
++      return false;
++    }
++    let addon;
++    try {
++      const file = new FileUtils.File(info.folder);
++      addon = await AddonManager.installTemporaryAddon(file);
++    } catch (error) {
++      this.#setState(item.entryId, {
++        status: "error",
++        error: "install-failed",
++        detail: String(error?.message || error),
++      });
++      return false;
++    }
++    if (!addon || addon.id !== item.extensionId) {
++      this.#setState(item.entryId, {
++        status: "error",
++        error: "install-failed",
++        detail: addon ? addon.id : "no-addon",
++      });
++      return false;
++    }
++    this.#setState(item.entryId, {
++      status: "ok",
++      error: "",
++      detail: "",
++      name: addon.name || info.name || item.extensionId,
++      version: addon.version || info.version || "",
++      iconURL: addon.iconURL || "",
++    });
++    return true;
++  }
++
++  async #loadEntry(item) {
++    return this.#installFromFolder(item);
++  }
++
++  async #getEntryView(item) {
++    const state = this._states.get(item.entryId) || {};
++    let name = state.name || "";
++    let version = state.version || "";
++    if (!name || !version) {
++      try {
++        const info = await this.#readManifest(item.path);
++        name = name || info.name;
++        version = version || info.version;
++      } catch (error) {
++        // Leave empty when the folder/manifest is not readable.
++      }
++    }
++    return {
++      entryId: item.entryId,
++      path: item.path,
++      extensionId: item.extensionId,
++      allowedGroups: Array.isArray(item.allowedGroups)
++        ? [...item.allowedGroups]
++        : null,
++      status: state.status || "idle",
++      error: state.error || "",
++      detail: state.detail || "",
++      name: name || item.extensionId,
++      version,
++      iconURL: state.iconURL || "",
++    };
++  }
++
++  registerWindow(win) {
++    if (!win || win.closed) {
++      return;
++    }
++    let bc;
++    try {
++      bc = win.docShell.browsingContext;
++    } catch (error) {
++      return;
++    }
++    if (!bc) {
++      return;
++    }
++    const windowKey = String(bc.id);
++    if (this._windows.has(windowKey)) {
++      return;
++    }
++    const winState = {
++      win,
++      windowKey,
++      tabsByBC: new Map(),
++      handlers: null,
++    };
++    const handler = event => this.#onWindowEvent(windowKey, event);
++    winState.handlers = handler;
++    const events = [
++      "TabOpen",
++      "TabClose",
++      "TabBrowserInserted",
++      "TabGrouped",
++      "TabUngrouped",
++      "TabGroupCreate",
++      "TabGroupRemoved",
++      "TabGroupUpdate",
++      "unload",
++    ];
++    for (const type of events) {
++      win.addEventListener(type, handler, type === "unload" ? { once: true } : false);
++    }
++    this._windows.set(windowKey, winState);
++    this.#refreshWindow(windowKey, { reload: false });
++    this.ensureInitialized().catch(error => {
++      Cu.reportError(error);
++    });
++  }
++
++  #onWindowEvent(windowKey, event) {
++    const winState = this._windows.get(windowKey);
++    if (!winState) {
++      return;
++    }
++    if (event.type === "unload") {
++      this.#unregisterWindow(windowKey);
++      return;
++    }
++    if (event.type === "TabGroupUpdate") {
++      this.notifyChanged();
++      return;
++    }
++    const deferred =
++      event.type === "TabGroupCreate" ||
++      event.type === "TabGroupRemoved" ||
++      event.type === "TabGrouped" ||
++      event.type === "TabUngrouped";
++    this.#refreshWindow(windowKey, { reload: true });
++    if (deferred) {
++      winState.win.setTimeout(() => {
++        this.#refreshWindow(windowKey, { reload: true });
++        this.notifyChanged();
++      }, 0);
++    }
++  }
++
++  #unregisterWindow(windowKey) {
++    const winState = this._windows.get(windowKey);
++    if (!winState) {
++      return;
++    }
++    if (winState.handlers) {
++      const events = [
++        "TabOpen",
++        "TabClose",
++        "TabBrowserInserted",
++        "TabGrouped",
++        "TabUngrouped",
++        "TabGroupCreate",
++        "TabGroupRemoved",
++        "TabGroupUpdate",
++      ];
++      for (const type of events) {
++        try {
++          winState.win.removeEventListener(type, winState.handlers);
++        } catch (error) {
++          // Window is going away.
++        }
++      }
++    }
++    this._windows.delete(windowKey);
++    ExtensionPersonalScope.removeWindow(windowKey);
++  }
++
++  #collectTabs(winState) {
++    const info = new Map();
++    const tabs = {};
++    let tabList;
++    try {
++      tabList = winState.win.gBrowser?.tabs || [];
++    } catch (error) {
++      tabList = [];
++    }
++    for (const tab of tabList) {
++      const browser = tab.linkedBrowser;
++      const bc = browser?.browsingContext;
++      if (!bc) {
++        continue;
++      }
++      const bcid = String(bc.id);
++      const groupId = ExtensionPersonalScope.getGroupScopeId(tab.group);
++      info.set(bcid, { tab, groupId });
++      tabs[bcid] = groupId;
++    }
++    return { info, tabs };
++  }
++
++  #shouldReloadForGroupChange(oldGroupId, newGroupId) {
++    if (!oldGroupId || oldGroupId === newGroupId) {
++      return false;
++    }
++    for (const extensionId of ExtensionPersonalScope.getScopedExtensionIds()) {
++      const allowed = ExtensionPersonalScope.getAllowedGroups(extensionId);
++      if (
++        Array.isArray(allowed) &&
++        allowed.includes(oldGroupId) &&
++        !allowed.includes(newGroupId)
++      ) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  #scheduleTabReload(winState, tab) {
++    const win = winState.win;
++    win.setTimeout(() => {
++      if (win.closed || !tab?.isConnected || tab.closing) {
++        return;
++      }
++      if (tab.hasAttribute("personal-suspended")) {
++        return;
++      }
++      let uri = "";
++      try {
++        uri =
++          tab.linkedBrowser?.currentURI?.spec ||
++          tab.linkedBrowser?.browsingContext?.currentWindowGlobal
++            ?.documentURI?.spec ||
++          "";
++      } catch (error) {
++        uri = "";
++      }
++      if (INTERNAL_PAGE_RE.test(uri)) {
++        return;
++      }
++      try {
++        win.gBrowser.reloadTab(tab);
++      } catch (error) {
++        try {
++          tab.linkedBrowser?.reload();
++        } catch (nestedError) {
++          Cu.reportError(nestedError);
++        }
++      }
++    }, 0);
++  }
++
++  #refreshWindow(windowKey, { reload = true } = {}) {
++    const winState = this._windows.get(windowKey);
++    if (!winState || winState.win.closed) {
++      return;
++    }
++    const { info, tabs } = this.#collectTabs(winState);
++    const previous = winState.tabsByBC;
++    const reloadTabs = [];
++    if (reload) {
++      for (const [bcid, next] of info) {
++        const old = previous.get(bcid);
++        if (old && old.tab === next.tab) {
++          const oldGroupId = old.groupId;
++          const newGroupId = next.groupId;
++          if (this.#shouldReloadForGroupChange(oldGroupId, newGroupId)) {
++            reloadTabs.push(next.tab);
++          }
++        }
++      }
++    }
++    winState.tabsByBC = info;
++    ExtensionPersonalScope.setWindowTabGroups(windowKey, tabs);
++    for (const tab of reloadTabs) {
++      this.#scheduleTabReload(winState, tab);
++    }
++  }
++
++  #reloadTabsForScopeChange(oldAllowed, newAllowed) {
++    for (const winState of this._windows.values()) {
++      if (winState.win.closed) {
++        continue;
++      }
++      for (const tab of winState.win.gBrowser?.tabs || []) {
++        const groupId = ExtensionPersonalScope.getGroupScopeId(tab.group);
++        const wasAllowed =
++          oldAllowed === null
++            ? true
++            : Array.isArray(oldAllowed) && oldAllowed.includes(groupId);
++        const nowAllowed =
++          newAllowed === null
++            ? true
++            : Array.isArray(newAllowed) && newAllowed.includes(groupId);
++        if (wasAllowed && !nowAllowed) {
++          this.#scheduleTabReload(winState, tab);
++        }
++      }
++    }
++  }
++
++  async getEntries() {
++    await this.ensureInitialized();
++    return Promise.all(this._items.map(item => this.#getEntryView(item)));
++  }
++
++  getGroups() {
++    const win = Services.wm.getMostRecentWindow("navigator:browser");
++    if (!win?.gBrowser?.tabGroups) {
++      return [];
++    }
++    const groups = [];
++    const manager = win.PersonalTabGroups;
++    for (const group of win.gBrowser.tabGroups) {
++      if (!group?.isConnected) {
++        continue;
++      }
++      const id = ExtensionPersonalScope.getGroupScopeId(group);
++      if (!id) {
++        continue;
++      }
++      const isMain = Boolean(
++        group.hasAttribute("personal-main-group") ||
++        group.hasAttribute("personal-default-label")
++      );
++      let label = "";
++      try {
++        label = manager?.getGroupLabel?.(group) || "";
++      } catch (error) {
++        label = "";
++      }
++      if (!label) {
++        label = group.label || group.defaultGroupName || "";
++      }
++      groups.push({
++        id,
++        label: label || (isMain ? "Main" : id),
++        color: group.color || "",
++        icon: group.getAttribute("personal-group-icon") || "",
++        isMain,
++        containerId: group.getAttribute("personal-container-id") || "",
++      });
++    }
++    return groups;
++  }
++
++  async addFolder(folderPath) {
++    await this.ensureInitialized();
++    const path = normalizePath(folderPath);
++    const info = await this.#readManifest(path);
++    if (this._items.some(item => item.extensionId === info.id)) {
++      throw makeError("duplicate-extension");
++    }
++    if (this._items.some(item => samePath(item.path, path))) {
++      throw makeError("duplicate-path");
++    }
++    const item = {
++      entryId: newEntryId(),
++      path,
++      extensionId: info.id,
++      allowedGroups: null,
++    };
++    this._items.push(item);
++    await this.#saveConfig();
++    this.#syncScopeHelper();
++    this.#setState(item.entryId, { status: "loading", error: "", detail: "" });
++    this.notifyChanged();
++    await this.#installFromFolder(item);
++    this.notifyChanged();
++    return this.#getEntryView(item);
++  }
++
++  async reloadEntry(entryId) {
++    await this.ensureInitialized();
++    const item = this.#findItem(entryId);
++    if (!item) {
++      throw makeError("not-found");
++    }
++    this.#setState(item.entryId, {
++      status: "loading",
++      error: "",
++      detail: "",
++    });
++    this.notifyChanged();
++    let info;
++    try {
++      info = await this.#readManifest(item.path);
++    } catch (error) {
++      this.#setState(item.entryId, {
++        status: "error",
++        error: error.code || "invalid-manifest",
++        detail: error.detail || "",
++      });
++      this.notifyChanged();
++      return this.#getEntryView(item);
++    }
++    if (info.id !== item.extensionId) {
++      this.#setState(item.entryId, {
++        status: "error",
++        error: "id-changed",
++        detail: info.id,
++      });
++      this.notifyChanged();
++      return this.#getEntryView(item);
++    }
++    let addon = null;
++    try {
++      addon = await AddonManager.getAddonByID(item.extensionId);
++    } catch (error) {
++      addon = null;
++    }
++    if (addon?.temporarilyInstalled && typeof addon.reload === "function") {
++      try {
++        await addon.reload();
++        const updated = await AddonManager.getAddonByID(item.extensionId);
++        this.#setState(item.entryId, {
++          status: "ok",
++          error: "",
++          detail: "",
++          name: updated?.name || info.name || item.extensionId,
++          version: updated?.version || info.version || "",
++          iconURL: updated?.iconURL || "",
++        });
++      } catch (error) {
++        this.#setState(item.entryId, {
++          status: "error",
++          error: "install-failed",
++          detail: String(error?.message || error),
++        });
++      }
++    } else {
++      await this.#installFromFolder(item);
++    }
++    this.notifyChanged();
++    return this.#getEntryView(item);
++  }
++
++  async repickFolder(entryId, folderPath) {
++    await this.ensureInitialized();
++    const item = this.#findItem(entryId);
++    if (!item) {
++      throw makeError("not-found");
++    }
++    const path = normalizePath(folderPath);
++    const info = await this.#readManifest(path);
++    if (info.id !== item.extensionId) {
++      throw makeError("id-mismatch");
++    }
++    if (
++      this._items.some(
++        other =>
++          other.entryId !== item.entryId && samePath(other.path, path)
++      )
++    ) {
++      throw makeError("duplicate-path");
++    }
++    item.path = path;
++    await this.#saveConfig();
++    this.#setState(item.entryId, {
++      status: "loading",
++      error: "",
++      detail: "",
++    });
++    this.notifyChanged();
++    await this.#installFromFolder(item);
++    this.notifyChanged();
++    return this.#getEntryView(item);
++  }
++
++  async removeEntry(entryId) {
++    await this.ensureInitialized();
++    const index = this._items.findIndex(item => item.entryId === entryId);
++    if (index === -1) {
++      throw makeError("not-found");
++    }
++    const [item] = this._items.splice(index, 1);
++    let addon = null;
++    try {
++      addon = await AddonManager.getAddonByID(item.extensionId);
++    } catch (error) {
++      addon = null;
++    }
++    if (addon?.temporarilyInstalled) {
++      try {
++        await addon.uninstall();
++      } catch (error) {
++        Cu.reportError(error);
++      }
++    }
++    this._states.delete(entryId);
++    await this.#saveConfig();
++    this.#syncScopeHelper();
++    this.notifyChanged();
++  }
++
++  async setAllowedGroups(entryId, allowedGroups) {
++    await this.ensureInitialized();
++    const item = this.#findItem(entryId);
++    if (!item) {
++      throw makeError("not-found");
++    }
++    const previous = item.allowedGroups;
++    const next = normalizeAllowedGroups(allowedGroups);
++    item.allowedGroups = next;
++    await this.#saveConfig();
++    this.#syncScopeHelper();
++    this.#reloadTabsForScopeChange(previous, next);
++    this.notifyChanged();
++    return this.#getEntryView(item);
++  }
++}
++
++export var PersonalLocalExtensions = new PersonalLocalExtensionsManager();
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 9b05672596a8..8413aaf446d8 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -22,6 +22,10 @@ import {
+ } from "chrome://browser/content/personal/personal-containers.mjs";
+ import { forgetContainerLocalId } from "chrome://browser/content/personal/personal-sync-containers.mjs";
+ 
++const { PersonalLocalExtensions } = ChromeUtils.importESModule(
++  "moz-src:///browser/components/personal/PersonalLocalExtensions.sys.mjs"
++);
++
+ const { SessionStore } = ChromeUtils.importESModule(
+   "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs"
+ );
+@@ -2689,6 +2693,8 @@ async function initPersonalTabGroups() {
+   let manager = new PersonalTabGroupsManager();
+   window.PersonalTabGroups = manager;
+   await manager.init();
++  window.PersonalLocalExtensions = PersonalLocalExtensions;
++  PersonalLocalExtensions.registerWindow(window);
+ }
+ 
+ function schedulePersonalTabGroupsInit() {
+diff --git a/browser/components/personal/moz.build b/browser/components/personal/moz.build
+index cf5019e55f97..3f68ec6f7ecc 100644
+--- a/browser/components/personal/moz.build
++++ b/browser/components/personal/moz.build
+@@ -14,4 +14,5 @@ MOZ_SRC_FILES += [
+     "actors/PersonalTabSuspensionParent.sys.mjs",
+     "actors/PersonalYandexAuthChild.sys.mjs",
+     "actors/PersonalYandexAuthParent.sys.mjs",
++    "PersonalLocalExtensions.sys.mjs",
+ ]
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index e9f8e6e5cddd..f320d7f2b355 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -52,6 +52,8 @@ import "chrome://browser/content/preferences/widgets/nimbus-fox-thickness-slider
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-color-picker.mjs";
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-suspend-exclusions.mjs";
++// eslint-disable-next-line import-x/no-unassigned-import
++import "chrome://browser/content/preferences/widgets/nimbus-fox-local-extensions.mjs";
+ 
+ const TAB_SUSPEND_TIMEOUT_L10N_IDS = new Map([
+   [15, "personal-tab-suspend-timeout-15s"],
+@@ -114,6 +116,10 @@ if (!Preferences.get("media.autoplay.default")) {
+   Preferences.add({ id: "media.autoplay.default", type: "int" });
+ }
+ 
++Preferences.addSetting({
++  id: "nimbusFoxLocalExtensions",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabsStyle",
+   pref: "browser.personal.tabs.style",
+@@ -677,4 +683,15 @@ SettingGroupManager.registerGroups({
+       },
+     ],
+   },
++  nimbusFoxExtensions: {
++    l10nId: "personal-nimbusfox-extensions-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxLocalExtensions",
++        l10nId: "personal-nimbusfox-local-extensions",
++        control: "nimbus-fox-local-extensions",
++      },
++    ],
++  },
+ });
+diff --git a/browser/components/preferences/jar.mn b/browser/components/preferences/jar.mn
+index 7c551474bc9e..457993b64b00 100644
+--- a/browser/components/preferences/jar.mn
++++ b/browser/components/preferences/jar.mn
+@@ -66,6 +66,8 @@ browser.jar:
+    content/browser/preferences/widgets/nimbus-fox-color-picker.css      (widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css)
+    content/browser/preferences/widgets/nimbus-fox-suspend-exclusions.mjs (widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs)
+    content/browser/preferences/widgets/nimbus-fox-suspend-exclusions.css (widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css)
++   content/browser/preferences/widgets/nimbus-fox-local-extensions.mjs (widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs)
++   content/browser/preferences/widgets/nimbus-fox-local-extensions.css (widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css)
+    content/browser/preferences/widgets/setting-control.css              (widgets/setting-control/setting-control.css)
+    content/browser/preferences/widgets/setting-control.mjs              (widgets/setting-control/setting-control.mjs)
+    content/browser/preferences/widgets/setting-group.mjs                (widgets/setting-group/setting-group.mjs)
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index 091c17025b81..9c9aeb9d1905 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -407,6 +407,7 @@ const CONFIG_PANES = Object.freeze({
+       "nimbusFoxTopBar",
+       "nimbusFoxVideo",
+       "nimbusFoxGestures",
++      "nimbusFoxExtensions",
+     ],
+     module: "chrome://browser/content/preferences/config/nimbus-fox.mjs",
+   },
+diff --git a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css
+new file mode 100644
+index 000000000000..931a6e482d48
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css
+@@ -0,0 +1,230 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++:host {
++  color: inherit;
++}
++
++.local-ext-manager {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-small, 8px);
++  margin-block-start: var(--space-small, 4px);
++}
++
++.local-ext-toolbar {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: var(--space-small, 8px);
++}
++
++.local-ext-toolbar-hint {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.92em;
++  line-height: 1.35;
++}
++
++.local-ext-button {
++  flex: 0 0 auto;
++  min-block-size: var(--input-height, 32px);
++  padding: 0 var(--space-medium, 12px);
++  border: 1px solid
++    var(--button-border-color, color-mix(in srgb, currentColor 22%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background-color: var(
++    --button-background-color,
++    color-mix(in srgb, currentColor 10%, transparent)
++  );
++  color: var(--button-text-color, inherit);
++  font: inherit;
++  cursor: pointer;
++}
++
++.local-ext-button:hover:not(:disabled) {
++  background-color: color-mix(in srgb, currentColor 16%, transparent);
++}
++
++.local-ext-button.is-primary {
++  border-color: var(
++    --button-primary-border-color,
++    color-mix(in srgb, AccentColor 60%, transparent)
++  );
++  background-color: var(
++    --button-primary-background-color,
++    color-mix(in srgb, AccentColor 22%, transparent)
++  );
++}
++
++.local-ext-button.is-danger {
++  color: var(--color-error-text, #ff8a8a);
++}
++
++.local-ext-button:focus-visible,
++.local-ext-checkbox-row input:focus-visible,
++.local-ext-group-row input:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: var(--focus-outline-offset, 2px);
++}
++
++.local-ext-button:disabled {
++  cursor: default;
++  opacity: var(--button-opacity-disabled, 0.5);
++}
++
++.local-ext-error {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  padding: var(--space-small, 8px) var(--space-medium, 12px);
++  border: 1px solid
++    var(--border-color-error, color-mix(in srgb, #ff6b6b 55%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background-color: color-mix(in srgb, #ff6b6b 12%, transparent);
++  color: var(--color-error-text, #ffb3b3);
++  font-size: 0.92em;
++}
++
++.local-ext-error-detail,
++.local-ext-status-detail {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.92em;
++  overflow-wrap: anywhere;
++}
++
++.local-ext-list {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-small, 8px);
++}
++
++.local-ext-card {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-small, 8px);
++  padding: var(--space-small, 8px) var(--space-medium, 12px);
++  border: 1px solid
++    var(--border-color-deemphasized, color-mix(in srgb, currentColor 14%, transparent));
++  border-radius: var(--border-radius-medium, 6px);
++}
++
++.local-ext-head {
++  display: flex;
++  align-items: flex-start;
++  gap: var(--space-small, 8px);
++}
++
++.local-ext-icon {
++  inline-size: 32px;
++  block-size: 32px;
++  flex: 0 0 auto;
++}
++
++.local-ext-title {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  min-inline-size: 0;
++  flex: 1 1 auto;
++}
++
++.local-ext-name-row {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 6px;
++}
++
++.local-ext-name {
++  font-weight: 600;
++}
++
++.local-ext-version {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.9em;
++}
++
++.local-ext-status {
++  font-size: 0.85em;
++  padding: 1px 6px;
++  border-radius: 999px;
++  border: 1px solid
++    var(--border-color-deemphasized, color-mix(in srgb, currentColor 18%, transparent));
++}
++
++.local-ext-status.is-ok {
++  color: var(--color-success-text, #7bd88f);
++}
++
++.local-ext-status.is-error {
++  color: var(--color-error-text, #ff8a8a);
++  border-color: color-mix(in srgb, #ff6b6b 50%, transparent);
++}
++
++.local-ext-status-detail {
++  display: block;
++  margin-block-start: 2px;
++}
++
++.local-ext-id,
++.local-ext-path {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.88em;
++  overflow-wrap: anywhere;
++}
++
++.local-ext-actions {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 6px;
++  justify-content: flex-end;
++}
++
++.local-ext-scope {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  padding-inline-start: 40px;
++}
++
++.local-ext-checkbox-row,
++.local-ext-group-row {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  cursor: pointer;
++  user-select: none;
++}
++
++.local-ext-scope-hint {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.9em;
++  line-height: 1.35;
++}
++
++.local-ext-scope-warning {
++  color: var(--color-warning-text, #ffb86b);
++  font-size: 0.9em;
++}
++
++.local-ext-groups {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  padding-inline-start: 8px;
++  max-block-size: 180px;
++  overflow-y: auto;
++  scrollbar-width: thin;
++}
++
++.local-ext-group-main {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.82em;
++}
++
++.local-ext-empty {
++  color: var(--text-color-deemphasized, inherit);
++  font-size: 0.92em;
++}
+diff --git a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
+new file mode 100644
+index 000000000000..79ede228737c
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
+@@ -0,0 +1,412 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { html, nothing } from "chrome://global/content/vendor/lit.all.mjs";
++import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
++
++const { PersonalLocalExtensions } = ChromeUtils.importESModule(
++  "moz-src:///browser/components/personal/PersonalLocalExtensions.sys.mjs"
++);
++
++const ERROR_L10N = {
++  "missing-folder": "personal-local-extensions-error-missing-folder",
++  "manifest-missing": "personal-local-extensions-error-manifest-missing",
++  "manifest-invalid": "personal-local-extensions-error-manifest-invalid",
++  "missing-gecko-id": "personal-local-extensions-error-missing-gecko-id",
++  "duplicate-extension": "personal-local-extensions-error-duplicate-extension",
++  "duplicate-path": "personal-local-extensions-error-duplicate-path",
++  "id-changed": "personal-local-extensions-error-id-changed",
++  "id-mismatch": "personal-local-extensions-error-id-mismatch",
++  "install-failed": "personal-local-extensions-error-install-failed",
++  "not-found": "personal-local-extensions-error-not-found",
++  "invalid-manifest": "personal-local-extensions-error-manifest-invalid",
++};
++
++function errorL10nId(code) {
++  return ERROR_L10N[code] || "personal-local-extensions-error-general";
++}
++
++/**
++ * Manager for local unpacked extensions in NimbusFox settings.
++ *
++ * @tagname nimbus-fox-local-extensions
++ */
++export class NimbusFoxLocalExtensions extends MozBaseInputElement {
++  static properties = {
++    _entries: { state: true },
++    _groups: { state: true },
++    _busy: { state: true },
++    _errorCode: { state: true },
++    _errorDetail: { state: true },
++  };
++
++  constructor() {
++    super();
++    this._entries = [];
++    this._groups = [];
++    this._busy = "";
++    this._errorCode = "";
++    this._errorDetail = "";
++    this._observer = null;
++    this._refreshQueued = false;
++  }
++
++  connectedCallback() {
++    super.connectedCallback();
++    this._observer = () => this.#queueRefresh();
++    Services.obs.addObserver(this._observer, PersonalLocalExtensions.obsTopic);
++    this.#refresh();
++  }
++
++  disconnectedCallback() {
++    super.disconnectedCallback();
++    if (this._observer) {
++      Services.obs.removeObserver(
++        this._observer,
++        PersonalLocalExtensions.obsTopic
++      );
++      this._observer = null;
++    }
++  }
++
++  inputStylesTemplate() {
++    return html`<link
++      rel="stylesheet"
++      href="chrome://browser/content/preferences/widgets/nimbus-fox-local-extensions.css"
++    />`;
++  }
++
++  #queueRefresh() {
++    if (this._refreshQueued) {
++      return;
++    }
++    this._refreshQueued = true;
++    queueMicrotask(() => {
++      this._refreshQueued = false;
++      this.#refresh();
++    });
++  }
++
++  async #refresh() {
++    try {
++      const [entries, groups] = await Promise.all([
++        PersonalLocalExtensions.getEntries(),
++        Promise.resolve(PersonalLocalExtensions.getGroups()),
++      ]);
++      this._entries = entries;
++      this._groups = groups;
++    } catch (error) {
++      this._errorCode = error?.code || "general";
++      this._errorDetail = String(error?.detail || error?.message || error);
++    }
++  }
++
++  #pickFolder() {
++    return new Promise(resolve => {
++      const fp = Cc["@mozilla.org/filepicker;1"].createInstance(
++        Ci.nsIFilePicker
++      );
++      let title = "Choose extension folder";
++      try {
++        title = document.l10n.formatValueSync(
++          "personal-local-extensions-pick-title"
++        );
++      } catch (error) {
++        // Use the fallback title.
++      }
++      fp.init(window.browsingContext, title, Ci.nsIFilePicker.modeGetFolder);
++      fp.appendFilters(Ci.nsIFilePicker.filterAll);
++      fp.open(result => {
++        if (result === Ci.nsIFilePicker.returnOK && fp.file?.path) {
++          resolve(fp.file.path);
++        } else {
++          resolve("");
++        }
++      });
++    });
++  }
++
++  async #runAction(entryId, action) {
++    if (this._busy) {
++      return;
++    }
++    this._busy = entryId || "global";
++    this._errorCode = "";
++    this._errorDetail = "";
++    try {
++      await action();
++    } catch (error) {
++      this._errorCode = error?.code || "general";
++      this._errorDetail = String(error?.detail || error?.message || error || "");
++    } finally {
++      this._busy = "";
++      await this.#refresh();
++    }
++  }
++
++  async #onAddFolder() {
++    if (this._busy) {
++      return;
++    }
++    const folder = await this.#pickFolder();
++    if (!folder) {
++      return;
++    }
++    await this.#runAction("", () => PersonalLocalExtensions.addFolder(folder));
++  }
++
++  #onReload(entry) {
++    return this.#runAction(entry.entryId, () =>
++      PersonalLocalExtensions.reloadEntry(entry.entryId)
++    );
++  }
++
++  #onRemove(entry) {
++    return this.#runAction(entry.entryId, () =>
++      PersonalLocalExtensions.removeEntry(entry.entryId)
++    );
++  }
++
++  async #onRepick(entry) {
++    if (this._busy) {
++      return;
++    }
++    const folder = await this.#pickFolder();
++    if (!folder) {
++      return;
++    }
++    await this.#runAction(entry.entryId, () =>
++      PersonalLocalExtensions.repickFolder(entry.entryId, folder)
++    );
++  }
++
++  #onToggleScope(entry, checked) {
++    const next = checked ? [] : null;
++    return this.#runAction(entry.entryId, () =>
++      PersonalLocalExtensions.setAllowedGroups(entry.entryId, next)
++    );
++  }
++
++  #onToggleGroup(entry, groupId, checked) {
++    const existingIds = new Set(this._groups.map(group => group.id));
++    const current = Array.isArray(entry.allowedGroups)
++      ? entry.allowedGroups
++      : [];
++    let next;
++    if (checked) {
++      next = [...new Set([...current.filter(id => existingIds.has(id)), groupId])];
++    } else {
++      next = current.filter(id => id !== groupId && existingIds.has(id));
++    }
++    return this.#runAction(entry.entryId, () =>
++      PersonalLocalExtensions.setAllowedGroups(entry.entryId, next)
++    );
++  }
++
++  #renderError() {
++    if (!this._errorCode) {
++      return nothing;
++    }
++    return html`
++      <div class="local-ext-error" role="alert">
++        <span data-l10n-id=${errorL10nId(this._errorCode)}></span>
++        ${this._errorDetail
++          ? html`<span class="local-ext-error-detail">${this._errorDetail}</span>`
++          : nothing}
++      </div>
++    `;
++  }
++
++  #renderStatus(entry) {
++    if (entry.status === "loading") {
++      return html`<span
++        class="local-ext-status is-loading"
++        data-l10n-id="personal-local-extensions-status-loading"
++      ></span>`;
++    }
++    if (entry.status === "error") {
++      return html`
++        <span class="local-ext-status is-error">
++          <span data-l10n-id=${errorL10nId(entry.error)}></span>
++          ${entry.detail
++            ? html`<span class="local-ext-status-detail">${entry.detail}</span>`
++            : nothing}
++        </span>
++      `;
++    }
++    return html`<span
++      class="local-ext-status is-ok"
++      data-l10n-id="personal-local-extensions-status-ok"
++    ></span>`;
++  }
++
++  #renderScope(entry) {
++    const scoped = Array.isArray(entry.allowedGroups);
++    const selected = scoped ? entry.allowedGroups : [];
++    const existingIds = new Set(this._groups.map(group => group.id));
++    const existingSelected = selected.filter(id => existingIds.has(id));
++    const hasMissing = scoped && existingSelected.length !== selected.length;
++    const isEmpty = scoped && selected.length === 0;
++    const allMissing = hasMissing && existingSelected.length === 0;
++    const busy = Boolean(this._busy);
++    return html`
++      <div class="local-ext-scope">
++        <label class="local-ext-checkbox-row">
++          <input
++            type="checkbox"
++            .checked=${scoped}
++            ?disabled=${busy}
++            @change=${event =>
++              this.#onToggleScope(entry, event.target.checked)}
++          />
++          <span data-l10n-id="personal-local-extensions-scope-toggle"></span>
++        </label>
++        ${scoped
++          ? html`
++              <div class="local-ext-scope-hint" data-l10n-id="personal-local-extensions-scope-hint"></div>
++              ${isEmpty
++                ? html`<div
++                    class="local-ext-scope-warning"
++                    data-l10n-id="personal-local-extensions-scope-empty"
++                  ></div>`
++                : nothing}
++              ${allMissing
++                ? html`<div
++                    class="local-ext-scope-warning"
++                    data-l10n-id="personal-local-extensions-scope-missing"
++                  ></div>`
++                : nothing}
++              ${hasMissing && !allMissing
++                ? html`<div
++                    class="local-ext-scope-warning"
++                    data-l10n-id="personal-local-extensions-scope-missing-partial"
++                  ></div>`
++                : nothing}
++              <div class="local-ext-groups">
++                ${this._groups.map(group => {
++                  const checked = selected.includes(group.id);
++                  return html`
++                    <label class="local-ext-group-row">
++                      <input
++                        type="checkbox"
++                        .checked=${checked}
++                        ?disabled=${busy}
++                        @change=${event =>
++                          this.#onToggleGroup(
++                            entry,
++                            group.id,
++                            event.target.checked
++                          )}
++                      />
++                      <span class="local-ext-group-label">${group.label}</span>
++                      ${group.isMain
++                        ? html`<span
++                            class="local-ext-group-main"
++                            data-l10n-id="personal-local-extensions-group-main"
++                          ></span>`
++                        : nothing}
++                    </label>
++                  `;
++                })}
++              </div>
++            `
++          : nothing}
++      </div>
++    `;
++  }
++
++  #renderEntry(entry) {
++    const busy = this._busy === entry.entryId || Boolean(this._busy);
++    const canRepick =
++      entry.status === "error" &&
++      (entry.error === "missing-folder" ||
++        entry.error === "manifest-missing");
++    return html`
++      <div class="local-ext-card" data-entry-id=${entry.entryId}>
++        <div class="local-ext-head">
++          <img
++            class="local-ext-icon"
++            src=${entry.iconURL ||
++            "chrome://mozapps/skin/extensions/extension.svg"}
++            alt=""
++          />
++          <div class="local-ext-title">
++            <div class="local-ext-name-row">
++              <span class="local-ext-name">${entry.name}</span>
++              ${entry.version
++                ? html`<span class="local-ext-version">${entry.version}</span>`
++                : nothing}
++              ${this.#renderStatus(entry)}
++            </div>
++            <div class="local-ext-id">${entry.extensionId}</div>
++            <div class="local-ext-path" title=${entry.path}>
++              ${entry.path}
++            </div>
++          </div>
++          <div class="local-ext-actions">
++            <button
++              type="button"
++              class="local-ext-button"
++              data-l10n-id="personal-local-extensions-reload"
++              ?disabled=${busy}
++              @click=${() => this.#onReload(entry)}
++            ></button>
++            ${canRepick
++              ? html`<button
++                  type="button"
++                  class="local-ext-button"
++                  data-l10n-id="personal-local-extensions-repick"
++                  ?disabled=${busy}
++                  @click=${() => this.#onRepick(entry)}
++                ></button>`
++              : nothing}
++            <button
++              type="button"
++              class="local-ext-button is-danger"
++              data-l10n-id="personal-local-extensions-remove"
++              ?disabled=${busy}
++              @click=${() => this.#onRemove(entry)}
++            ></button>
++          </div>
++        </div>
++        ${this.#renderScope(entry)}
++      </div>
++    `;
++  }
++
++  inputTemplate() {
++    const busy = Boolean(this._busy);
++    return html`
++      <div class="local-ext-manager">
++        <div class="local-ext-toolbar">
++          <button
++            type="button"
++            class="local-ext-button is-primary"
++            data-l10n-id="personal-local-extensions-add"
++            ?disabled=${busy}
++            @click=${() => this.#onAddFolder()}
++          ></button>
++          <span
++            class="local-ext-toolbar-hint"
++            data-l10n-id="personal-local-extensions-hint"
++          ></span>
++        </div>
++        ${this.#renderError()}
++        ${this._entries.length
++          ? html`<div class="local-ext-list">
++              ${this._entries.map(entry => this.#renderEntry(entry))}
++            </div>`
++          : html`<div
++              class="local-ext-empty"
++              data-l10n-id="personal-local-extensions-empty"
++            ></div>`}
++      </div>
++    `;
++  }
++}
++
++customElements.define(
++  "nimbus-fox-local-extensions",
++  NimbusFoxLocalExtensions
++);
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 085b8c51e957..7bfa2c9c2753 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -344,6 +344,44 @@ personal-gesture-action-pin-tab = Pin or unpin tab
+ personal-gesture-action-open-link-new-tab = Open link under pointer in a new tab
+     .label = Open link under pointer in a new tab
+ 
++personal-nimbusfox-extensions-group =
++    .label = Local extensions
++    .description = Unpacked extensions loaded from folders on this computer.
++personal-nimbusfox-local-extensions =
++    .label = Local extensions
++    .description = Add a folder with a Firefox extension (manifest.json with browser_specific_settings.gecko.id). Extensions load on every start, keep their storage between restarts, and can be limited to selected tab groups.
++personal-local-extensions-add =
++    .label = Add folder…
++personal-local-extensions-reload =
++    .label = Reload
++personal-local-extensions-remove =
++    .label = Remove
++personal-local-extensions-repick =
++    .label = Choose folder…
++personal-local-extensions-pick-title = Choose extension folder
++personal-local-extensions-hint = Folders are loaded as local extensions on every start. Replace files in the folder and press Reload (or restart the browser) to update.
++personal-local-extensions-empty = No local extensions yet.
++personal-local-extensions-status-ok = Loaded
++personal-local-extensions-status-loading = Loading…
++personal-local-extensions-scope-toggle =
++    .label = Only in selected groups
++personal-local-extensions-scope-hint = Content scripts, network requests, tab access and menus work only in the checked groups. The toolbar button, badge and popup stay available everywhere.
++personal-local-extensions-scope-empty = No groups selected — the extension is disabled until you select a group.
++personal-local-extensions-scope-missing = A selected group was deleted — the extension is disabled until you select an existing group.
++personal-local-extensions-scope-missing-partial = One of the selected groups was deleted. Select an existing group to restore the extension there.
++personal-local-extensions-group-main = main
++personal-local-extensions-error-missing-folder = Folder not found.
++personal-local-extensions-error-manifest-missing = manifest.json not found in the folder.
++personal-local-extensions-error-manifest-invalid = manifest.json is invalid.
++personal-local-extensions-error-missing-gecko-id = manifest.json must contain browser_specific_settings.gecko.id.
++personal-local-extensions-error-duplicate-extension = An extension with this ID is already in the list.
++personal-local-extensions-error-duplicate-path = This folder is already in the list.
++personal-local-extensions-error-id-changed = The extension ID in manifest.json changed. Remove the extension and add it again.
++personal-local-extensions-error-id-mismatch = The selected folder contains an extension with a different ID. Choose the folder of the same extension.
++personal-local-extensions-error-install-failed = Failed to load the extension.
++personal-local-extensions-error-not-found = Extension entry not found.
++personal-local-extensions-error-general = Operation failed.
++
+ ## Personal browser: end-to-end encrypted sync
+ 
+ personal-groups-menu-cloud-save = Make cloud group
+diff --git a/toolkit/components/extensions/Extension.sys.mjs b/toolkit/components/extensions/Extension.sys.mjs
+index 971576aee47f..72479e5ed369 100644
+--- a/toolkit/components/extensions/Extension.sys.mjs
++++ b/toolkit/components/extensions/Extension.sys.mjs
+@@ -41,6 +41,8 @@ const lazy = XPCOMUtils.declareLazy({
+   ExtensionDNRStore: "resource://gre/modules/ExtensionDNRStore.sys.mjs",
+   ExtensionMenus: "resource://gre/modules/ExtensionMenus.sys.mjs",
+   ExtensionPermissions: "resource://gre/modules/ExtensionPermissions.sys.mjs",
++  ExtensionPersonalScope:
++    "resource://gre/modules/ExtensionPersonalScope.sys.mjs",
+   ExtensionPreferencesManager:
+     "resource://gre/modules/ExtensionPreferencesManager.sys.mjs",
+   ExtensionProcessScript:
+@@ -1625,11 +1627,16 @@ export class ExtensionData {
+   }
+ 
+   get persistentBackground() {
+-    if (
+-      !this.manifest.background ||
+-      this.manifestVersion > 2 ||
+-      this.workerBackground
+-    ) {
++    if (!this.manifest.background || this.workerBackground) {
++      return false;
++    }
++    // Local unpacked extensions managed by NimbusFox keep their background
++    // page alive regardless of the manifest version, so timers, in-memory
++    // state and background workers behave like a persistent page.
++    if (lazy.ExtensionPersonalScope?.isLocalExtension?.(this.id)) {
++      return true;
++    }
++    if (this.manifestVersion > 2) {
+       return false;
+     }
+     // V2 addons can only use event pages if the pref is also flipped and
+diff --git a/toolkit/components/extensions/ExtensionContent.sys.mjs b/toolkit/components/extensions/ExtensionContent.sys.mjs
+index 26d08e4555e7..36bfb601b424 100644
+--- a/toolkit/components/extensions/ExtensionContent.sys.mjs
++++ b/toolkit/components/extensions/ExtensionContent.sys.mjs
+@@ -94,6 +94,39 @@ var apiManager = new (class extends SchemaAPIManager {
+   }
+ })();
+ 
++const PERSONAL_SCOPE_SHARED_KEY = "personal-local-extensions-scope";
++
++function isAllowedByPersonalScope(extension, window) {
++  if (!extension || !window) {
++    return true;
++  }
++  let state;
++  try {
++    state = Services.cpmm.sharedData.get(PERSONAL_SCOPE_SHARED_KEY);
++  } catch (error) {
++    return true;
++  }
++  if (!state?.scopes) {
++    return true;
++  }
++  const extensionId = extension.id;
++  if (!Object.prototype.hasOwnProperty.call(state.scopes, extensionId)) {
++    return true;
++  }
++  const allowed = state.scopes[extensionId];
++  if (!Array.isArray(allowed)) {
++    return true;
++  }
++  let topBCId = "";
++  try {
++    topBCId = String(window.docShell.browsingContext.top.id);
++  } catch (error) {
++    return false;
++  }
++  const groupId = state.tabs?.[topBCId];
++  return Boolean(groupId) && allowed.includes(groupId);
++}
++
+ const SCRIPT_EXPIRY_TIMEOUT_MS = 5 * 60 * 1000;
+ const SCRIPT_CLEAR_TIMEOUT_MS = 5 * 1000;
+ 
+@@ -519,6 +552,9 @@ class Script {
+     ) {
+       return;
+     }
++    if (!isAllowedByPersonalScope(this.extension, window)) {
++      return;
++    }
+     this.injectedInto.add(window.document);
+ 
+     let context = this.extension.getContext(window);
+@@ -886,6 +922,9 @@ class UserScript extends Script {
+   }
+ 
+   async inject(context) {
++    if (!isAllowedByPersonalScope(this.extension, context.contentWindow)) {
++      return;
++    }
+     let scripts = this.getCompiledScripts(context);
+     if (scripts instanceof Promise) {
+       // If we're supposed to inject at the start of the document load,
+diff --git a/toolkit/components/extensions/ExtensionParent.sys.mjs b/toolkit/components/extensions/ExtensionParent.sys.mjs
+index bf7eccbfa7fb..250b9401ce65 100644
+--- a/toolkit/components/extensions/ExtensionParent.sys.mjs
++++ b/toolkit/components/extensions/ExtensionParent.sys.mjs
+@@ -21,6 +21,8 @@ const lazy = XPCOMUtils.declareLazy({
+   ExtensionActivityLog: "resource://gre/modules/ExtensionActivityLog.sys.mjs",
+   ExtensionData: "resource://gre/modules/Extension.sys.mjs",
+   ExtensionDocumentId: "resource://gre/modules/ExtensionDocumentId.sys.mjs",
++  ExtensionPersonalScope:
++    "resource://gre/modules/ExtensionPersonalScope.sys.mjs",
+   GeckoViewConnection: "resource://gre/modules/GeckoViewWebExtension.sys.mjs",
+   MessageManagerProxy: "resource://gre/modules/MessageManagerProxy.sys.mjs",
+   NativeApp: "resource://gre/modules/NativeMessaging.sys.mjs",
+@@ -365,7 +367,13 @@ const ProxyMessenger = {
+     await extension.wakeupBackground?.();
+ 
+     arg.sender = this.getSender(extension, sender);
+-    arg.topBC = arg.tabId && this.getTopBrowsingContextId(arg.tabId);
++    if (arg.tabId) {
++      let nativeTab = apiManager.global.tabTracker.getTab(arg.tabId, null);
++      if (!nativeTab || !extension.tabManager.canAccessTab(nativeTab)) {
++        return Promise.reject({ message: ERROR_NO_RECEIVERS });
++      }
++      arg.topBC = this.getTopBrowsingContextId(arg.tabId);
++    }
+ 
+     if (arg.documentId) {
+       let innerWindowId =
+diff --git a/toolkit/components/extensions/ExtensionPersonalScope.sys.mjs b/toolkit/components/extensions/ExtensionPersonalScope.sys.mjs
+new file mode 100644
+index 000000000000..2a8398aa5aa7
+--- /dev/null
++++ b/toolkit/components/extensions/ExtensionPersonalScope.sys.mjs
+@@ -0,0 +1,148 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Personal Browser: per-group scoping for local unpacked extensions.
++//
++// The browser-side local extension manager pushes the list of local extensions
++// and their allowed tab groups into this module. Extension API code in the
++// parent process (tabs, webRequest, menus, background lifetime) queries it
++// directly. The data needed by content scripts is mirrored into sharedData.
++
++const SHARED_DATA_KEY = "personal-local-extensions-scope";
++
++function normalizeAllowedGroups(value) {
++  if (!Array.isArray(value)) {
++    return null;
++  }
++  const groups = [];
++  for (const item of value) {
++    const id = String(item || "").trim();
++    if (id && !groups.includes(id)) {
++      groups.push(id);
++    }
++  }
++  return groups;
++}
++
++export var ExtensionPersonalScope = {
++  // extensionId -> allowed group id array (only scoped local extensions).
++  _scopes: new Map(),
++  // All local unpacked extension ids (used for persistent background).
++  _localIds: new Set(),
++  // windowKey -> { [topBrowsingContextId]: groupId }
++  _windows: new Map(),
++
++  get sharedDataKey() {
++    return SHARED_DATA_KEY;
++  },
++
++  getGroupScopeId(group) {
++    if (!group?.isConnected) {
++      return "";
++    }
++    if (
++      group.hasAttribute("personal-main-group") ||
++      group.hasAttribute("personal-default-label")
++    ) {
++      return "main";
++    }
++    // Group bindings belong to this browser profile (the extension list is
++    // local-only), so prefer the native tab group DOM id: it survives sync
++    // updates and local-only/cloud transitions on this PC.
++    const nativeId = group.id || group.getAttribute("id") || "";
++    if (nativeId) {
++      return `local:${nativeId}`;
++    }
++    const cloudId = group.getAttribute("personal-cloud-id");
++    return cloudId ? `cloud:${cloudId}` : "";
++  },
++
++  setLocalExtensions(entries) {
++    this._scopes = new Map();
++    this._localIds = new Set();
++    for (const entry of entries || []) {
++      const id = String(entry?.extensionId || "").trim();
++      if (!id) {
++        continue;
++      }
++      this._localIds.add(id);
++      const allowed = normalizeAllowedGroups(entry.allowedGroups);
++      if (allowed !== null) {
++        this._scopes.set(id, allowed);
++      }
++    }
++    this.publish();
++  },
++
++  isLocalExtension(extensionId) {
++    return this._localIds.has(extensionId);
++  },
++
++  isScoped(extensionId) {
++    return this._scopes.has(extensionId);
++  },
++
++  getAllowedGroups(extensionId) {
++    const allowed = this._scopes.get(extensionId);
++    return allowed ? [...allowed] : null;
++  },
++
++  getScopedExtensionIds() {
++    return Array.from(this._scopes.keys());
++  },
++
++  isGroupAllowed(extensionId, groupId) {
++    const allowed = this._scopes.get(extensionId);
++    if (!allowed) {
++      return true;
++    }
++    return Boolean(groupId) && allowed.includes(groupId);
++  },
++
++  isTabAllowed(extensionId, nativeTab) {
++    if (!this.isScoped(extensionId)) {
++      return true;
++    }
++    if (!nativeTab) {
++      return false;
++    }
++    return this.isGroupAllowed(
++      extensionId,
++      this.getGroupScopeId(nativeTab.group)
++    );
++  },
++
++  setWindowTabGroups(windowKey, tabs) {
++    this._windows.set(String(windowKey), { ...(tabs || {}) });
++    this.publish();
++  },
++
++  removeWindow(windowKey) {
++    if (this._windows.delete(String(windowKey))) {
++      this.publish();
++    }
++  },
++
++  publish() {
++    if (
++      Services.appinfo.processType !== Services.appinfo.PROCESS_TYPE_DEFAULT
++    ) {
++      return;
++    }
++    const scopes = {};
++    for (const [id, allowed] of this._scopes) {
++      scopes[id] = allowed;
++    }
++    const tabs = {};
++    for (const windowTabs of this._windows.values()) {
++      Object.assign(tabs, windowTabs);
++    }
++    try {
++      Services.ppmm.sharedData.set(SHARED_DATA_KEY, { scopes, tabs });
++      Services.ppmm.sharedData.flush();
++    } catch (error) {
++      console.error("ExtensionPersonalScope: cannot publish shared data", error);
++    }
++  },
++};
+diff --git a/toolkit/components/extensions/moz.build b/toolkit/components/extensions/moz.build
+index e2ea2dff1b01..4734981dad81 100644
+--- a/toolkit/components/extensions/moz.build
++++ b/toolkit/components/extensions/moz.build
+@@ -25,6 +25,7 @@ EXTRA_JS_MODULES += [
+     "ExtensionParent.sys.mjs",
+     "ExtensionPermissionMessages.sys.mjs",
+     "ExtensionPermissions.sys.mjs",
++    "ExtensionPersonalScope.sys.mjs",
+     "ExtensionPreferencesManager.sys.mjs",
+     "ExtensionProcessScript.sys.mjs",
+     "extensionProcessScriptLoader.js",
+diff --git a/toolkit/components/extensions/parent/ext-webRequest.js b/toolkit/components/extensions/parent/ext-webRequest.js
+index 8bd844e79ffe..fd3365c31e93 100644
+--- a/toolkit/components/extensions/parent/ext-webRequest.js
++++ b/toolkit/components/extensions/parent/ext-webRequest.js
+@@ -5,6 +5,8 @@
+ "use strict";
+ 
+ ChromeUtils.defineESModuleGetters(this, {
++  ExtensionPersonalScope:
++    "resource://gre/modules/ExtensionPersonalScope.sys.mjs",
+   WebRequest: "resource://gre/modules/WebRequest.sys.mjs",
+ });
+ 
+@@ -31,10 +33,31 @@ function handlerBehaviorChangedCallAllowed(timestamps) {
+   return timestamps.length < MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES;
+ }
+ 
++function isRequestAllowedForExtension(extension, data) {
++  if (
++    data.tabId == null ||
++    data.tabId < 0 ||
++    !ExtensionPersonalScope.isScoped(extension.id)
++  ) {
++    return true;
++  }
++  try {
++    const tab = extension.tabManager.get(data.tabId, null);
++    return Boolean(
++      tab && ExtensionPersonalScope.isTabAllowed(extension.id, tab.nativeTab)
++    );
++  } catch (error) {
++    return false;
++  }
++}
++
+ // The guts of a WebRequest event handler.  Takes care of converting
+ // |details| parameter when invoking listeners.
+ function registerEvent(extension, eventName, fire, filter, info) {
+   let listener = data => {
++    if (!isRequestAllowedForExtension(extension, data)) {
++      return;
++    }
+     let event = data.serialize(eventName);
+     // If this is a blocking listener, the request is suspended until the event
+     // listener responds. If there are multiple listeners, earlier listeners

@@ -1,0 +1,85 @@
+From ebc2cc7a5ef4e4a229f07b723a165f0bae8a4d37 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 14:25:01 +0300
+Subject: [PATCH 002/158] Stage 1: disable telemetry startup, pingsender and
+ mach telemetry
+
+---
+ browser/components/BrowserComponents.manifest          | 4 ++--
+ browser/extensions/newtab/lib/TelemetryFeed.sys.mjs    | 4 ++++
+ browser/installer/windows/nsis/shared.nsh              | 1 -
+ python/mach/mach/telemetry.py                          | 5 +----
+ toolkit/components/telemetry/app/TelemetrySend.sys.mjs | 2 ++
+ 5 files changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/browser/components/BrowserComponents.manifest b/browser/components/BrowserComponents.manifest
+index 4c2820d7a886..879f173469fc 100644
+--- a/browser/components/BrowserComponents.manifest
++++ b/browser/components/BrowserComponents.manifest
+@@ -231,8 +231,8 @@ category browser-idle-startup moz-src:///browser/components/shell/StartupOSInteg
+ 
+ # Note that these telemetry entries schedule their own idle tasks,
+ # so they are guaranteed to run after everything else.
+-category browser-idle-startup moz-src:///browser/components/StartupTelemetry.sys.mjs StartupTelemetry.browserIdleStartup
+-category browser-best-effort-idle-startup moz-src:///browser/components/StartupTelemetry.sys.mjs StartupTelemetry.bestEffortIdleStartup
++# category browser-idle-startup moz-src:///browser/components/StartupTelemetry.sys.mjs StartupTelemetry.browserIdleStartup
++# category browser-best-effort-idle-startup moz-src:///browser/components/StartupTelemetry.sys.mjs StartupTelemetry.bestEffortIdleStartup
+ 
+ # App shutdown consumers
+ category browser-quit-application-granted resource:///modules/BrowserUsageTelemetry.sys.mjs BrowserUsageTelemetry.uninit
+diff --git a/browser/extensions/newtab/lib/TelemetryFeed.sys.mjs b/browser/extensions/newtab/lib/TelemetryFeed.sys.mjs
+index 63f3ce6f045d..489d8d398810 100644
+--- a/browser/extensions/newtab/lib/TelemetryFeed.sys.mjs
++++ b/browser/extensions/newtab/lib/TelemetryFeed.sys.mjs
+@@ -2411,6 +2411,10 @@ export class TelemetryFeed {
+   }
+ 
+   async onAction(action) {
++    if (!this.telemetryEnabled && action.type !== at.UNINIT) {
++      return;
++    }
++
+     // These all go to one place, so they are matched as a set rather than as
+     // a branch each in the switch below.
+     if (WALLPAPER_USER_EVENTS.has(action.type)) {
+diff --git a/browser/installer/windows/nsis/shared.nsh b/browser/installer/windows/nsis/shared.nsh
+index 8cd458bc305a..b05ec3205063 100755
+--- a/browser/installer/windows/nsis/shared.nsh
++++ b/browser/installer/windows/nsis/shared.nsh
+@@ -1412,7 +1412,6 @@ FunctionEnd
+   Push "default-browser-agent.exe"
+   Push "nmhproxy.exe"
+   Push "notification-helper.exe"
+-  Push "pingsender.exe"
+   Push "updater.exe"
+   Push "mozwer.dll"
+   Push "${FileMainEXE}"
+diff --git a/python/mach/mach/telemetry.py b/python/mach/mach/telemetry.py
+index a867365e94c5..e5c51d95735c 100644
+--- a/python/mach/mach/telemetry.py
++++ b/python/mach/mach/telemetry.py
+@@ -88,10 +88,7 @@ def is_applicable_telemetry_environment():
+ 
+ 
+ def is_telemetry_enabled(settings):
+-    if os.environ.get("DISABLE_TELEMETRY") == "1":
+-        return False
+-
+-    return settings.mach_telemetry.is_enabled
++    return False
+ 
+ 
+ def arcrc_path():
+diff --git a/toolkit/components/telemetry/app/TelemetrySend.sys.mjs b/toolkit/components/telemetry/app/TelemetrySend.sys.mjs
+index 2ebae13763c5..38c99eb208b2 100644
+--- a/toolkit/components/telemetry/app/TelemetrySend.sys.mjs
++++ b/toolkit/components/telemetry/app/TelemetrySend.sys.mjs
+@@ -1677,6 +1677,8 @@ export var TelemetrySendImpl = {
+   },
+ 
+   runPingSender(pings, observer) {
++    throw Components.Exception("", Cr.NS_ERROR_NOT_IMPLEMENTED);
++
+     if (AppConstants.platform === "android") {
+       throw Components.Exception("", Cr.NS_ERROR_NOT_IMPLEMENTED);
+     }

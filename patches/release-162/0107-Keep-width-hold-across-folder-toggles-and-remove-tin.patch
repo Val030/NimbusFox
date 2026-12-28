@@ -1,0 +1,194 @@
+From 4fe0e4d6152bcc62b1f323ab78484ee0b2d1c204 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 18:05:40 +0300
+Subject: [PATCH 107/158] Keep width hold across folder toggles and remove tiny
+ expand animation
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 104 ++++++++++--------
+ .../personal/content/personal-tab-groups.mjs  |  25 ++++-
+ 2 files changed, 79 insertions(+), 50 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 59fc193a6057..6cfef88d429a 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -3069,14 +3069,6 @@ export class PersonalGroupsUI {
+       }
+       return true;
+     }
+-    const freezeStack = this.manager.findStackById?.(
+-      freeze.group,
+-      freeze.stackId
+-    );
+-    const stackCollapsed = Boolean(freezeStack?.collapsed);
+-    if (!stackCollapsed) {
+-      return false;
+-    }
+     const frozen = new Set(freeze.items.map(item => item.element));
+     for (const child of freeze.group.children) {
+       if (child.classList?.contains("personal-stack-header")) {
+@@ -3094,12 +3086,22 @@ export class PersonalGroupsUI {
+       ) {
+         continue;
+       }
++      if (
++        isTab &&
++        (child.pinned || child.hasAttribute("personal-pinned"))
++      ) {
++        continue;
++      }
+       if (isTab) {
+-        if (child.pinned || child.hasAttribute("personal-pinned")) {
+-          continue;
+-        }
+-        if (getTabStackId(child) === freeze.stackId) {
+-          continue;
++        const stackId = getTabStackId(child);
++        if (stackId) {
++          const stack = this.manager.findStackById?.(
++            freeze.group,
++            stackId
++          );
++          if (stack?.collapsed) {
++            continue;
++          }
+         }
+       }
+       if (!frozen.has(child)) {
+@@ -3417,42 +3419,59 @@ export class PersonalGroupsUI {
+       freeze = null;
+     }
+     if (expanding) {
+-      if (freeze && freeze.stackId === stack.id) {
+-        // Keep the held widths while the folder expands so the neighbouring
+-        // tabs do not jump wider first. Release the freeze cleanly once the
+-        // expand animation finishes (or immediately if no animation starts).
++      if (
++        freeze &&
++        freeze.group === group &&
++        !freeze.releaseRequested &&
++        this.#freezeIsConsistent(freeze)
++      ) {
++        const heldSize = this.#getHeldTabSize(freeze);
++        if (!heldSize) {
++          this.#releaseStackWidthFreeze({ immediate: true, force: true });
++          return;
++        }
++        // Keep the active hold while opening a folder: show its members
++        // immediately at the held neighbour width instead of animating them
++        // from zero (which caused tiny tabs and panel jerking).
+         freeze.header = header;
+-        freeze.releaseRequested = true;
+-        freeze.releaseNoAnimate = true;
++        freeze.reason = "stack";
++        freeze.stackId = stack.id;
++        freeze.releaseRequested = false;
++        freeze.releaseNoAnimate = false;
+         freeze.expanding = true;
+-        this.#stopStackWidthFreezeHold();
+-      } else if (freeze) {
+-        // Another folder's hold cannot be reused for this expand.
++        for (const tab of this.#getTempStackMemberTabs(group, stack.id)) {
++          if (
++            !tab?.isConnected ||
++            tab.closing ||
++            tab.pinned ||
++            tab.hasAttribute("personal-pinned") ||
++            freeze.items.some(item => item.element === tab)
++          ) {
++            continue;
++          }
++          const item = { element: tab, size: heldSize, snapshot: null };
++          this.#freezeWidthItem(freeze, item);
++          freeze.items.push(item);
++        }
++        this.#startStackWidthFreezeHold();
++        return;
++      }
++      if (freeze) {
+         this.#releaseStackWidthFreeze({ immediate: true, force: true });
+       }
+       return;
+     }
+-    if (freeze && freeze.stackId === stack.id) {
++    if (
++      freeze &&
++      freeze.group === group &&
++      this.#freezeIsConsistent(freeze)
++    ) {
+       freeze.header = header;
++      freeze.reason = "stack";
++      freeze.stackId = stack.id;
+       freeze.releaseRequested = false;
+       freeze.releaseNoAnimate = false;
+       freeze.expanding = false;
+-      if (freeze.mode !== "all") {
+-        for (const item of this.#getStackFreezeItems(
+-          group,
+-          stack.id,
+-          header,
+-          "all",
+-          vertical
+-        )) {
+-          if (freeze.items.some(existing => existing.element === item.element)) {
+-            continue;
+-          }
+-          this.#freezeWidthItem(freeze, item);
+-          freeze.items.push(item);
+-        }
+-        freeze.mode = "all";
+-      }
+       this.#startStackWidthFreezeHold();
+       return;
+     }
+@@ -4389,11 +4408,8 @@ export class PersonalGroupsUI {
+           !this.#prefersReducedMotion() &&
+           hasTabs &&
+           !remainingAnimation;
+-        const animateDirection = canAnimate
+-          ? persistedCollapsed
+-            ? "collapse"
+-            : "expand"
+-          : null;
++        const animateDirection =
++          canAnimate && persistedCollapsed ? "collapse" : null;
+         const keepVisibleForCollapse =
+           remainingAnimation?.direction === "collapse" ||
+           animateDirection === "collapse" ||
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 042b8e8aec44..8d4a7dde405a 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -997,12 +997,25 @@ class PersonalTabGroupsManager {
+                 !tab.hasAttribute(PERSONAL_PINNED)
+             ) || null;
+           if (!target) {
+-            // Collapsing would leave no visible selected tab; keep the folder
+-            // open instead of spawning an extra tab.
+-            this.ui?.flushLayoutForTabChange?.();
+-            return false;
+-          }
+-          if (target.hasAttribute(ATTR_STACK_HIDDEN)) {
++            // Only this folder has tabs in the group; create one replacement
++            // tab outside the folder so collapsing keeps a visible selection.
++            const fresh = this.#createTabInGroup(group);
++            if (!fresh?.isConnected) {
++              return false;
++            }
++            if (getTabStackId(fresh)) {
++              setTabStackId(fresh, "");
++            }
++            try {
++              if (fresh.parentNode === group) {
++                group.appendChild(fresh);
++                gBrowser.tabContainer._invalidateCachedTabs?.();
++              }
++            } catch (error) {
++              // Keep native placement if the fallback cannot be moved.
++            }
++            target = fresh;
++          } else if (target.hasAttribute(ATTR_STACK_HIDDEN)) {
+             const targetStackId = getTabStackId(target);
+             if (targetStackId && targetStackId !== stack.id) {
+               this.updateStack(group, targetStackId, { collapsed: false });

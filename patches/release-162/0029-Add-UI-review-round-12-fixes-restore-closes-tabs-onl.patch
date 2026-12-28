@@ -1,0 +1,432 @@
+From d3c00efc74d09fde0254b76f67d75074f2e2ac69 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 19:39:29 +0300
+Subject: [PATCH 029/158] Add UI review round 12 fixes: restore closes tabs
+ only, personal group undo history, keep active group on menu close
+
+---
+ .../personal/content/personal-tab-groups.mjs  | 134 ++++++++++++------
+ .../sessionstore/SessionStore.sys.mjs         |  19 ++-
+ .../sessionstore/SessionWindowUI.sys.mjs      |  24 +++-
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |  25 +++-
+ 4 files changed, 143 insertions(+), 59 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 716908a78bb3..6a0e954ef2cc 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -9,6 +9,7 @@ const PERSONAL_INACTIVE = "personal-inactive";
+ const PERSONAL_PINNED = "personal-pinned";
+ const PERSONAL_PINNED_TO_PANEL = "personal-pinned-to-panel";
+ const PERSONAL_KEEP_EMPTY = "personal-keep-empty";
++const PERSONAL_CLOSE_PLACEHOLDER = "personal-close-placeholder";
+ const PERSONAL_DEFAULT_LABEL = "personal-default-label";
+ const PERSONAL_MAIN_GROUP = "personal-main-group";
+ const PERSONAL_CLOUD = "personal-cloud";
+@@ -512,12 +513,25 @@ class PersonalTabGroupsManager {
+     if (
+       !this.initialized ||
+       this.suppressEvents ||
+-      this.#isSpecialTab(tab) ||
+-      tab.group
++      this.#isSpecialTab(tab)
+     ) {
+       this.ui?.scheduleUpdate();
+       return;
+     }
++    if (tab.group) {
++      const group = tab.group;
++      queueMicrotask(() => {
++        if (
++          this.initialized &&
++          !this.suppressEvents &&
++          group.isConnected
++        ) {
++          this.#removeClosePlaceholders(group, tab);
++        }
++      });
++      this.ui?.scheduleUpdate();
++      return;
++    }
+     queueMicrotask(() => {
+       if (
+         !this.initialized ||
+@@ -593,7 +607,7 @@ class PersonalTabGroupsManager {
+       return;
+     }
+     if (this.activeGroup !== group) {
+-      this.activateGroup(group);
++      this.activateGroup(group, { createPlaceholder: true });
+       if (this.activeGroup !== group) {
+         return;
+       }
+@@ -615,7 +629,38 @@ class PersonalTabGroupsManager {
+         this.lastTabByGroup.set(group.id, target);
+       }
+     } else {
+-      this.#createTabInGroup(group);
++      this.#createTabInGroup(group, { placeholder: true });
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  #removeClosePlaceholders(group, keepTab = null) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const placeholders = group.tabs.filter(
++      tab => tab !== keepTab && tab.hasAttribute(PERSONAL_CLOSE_PLACEHOLDER)
++    );
++    if (!placeholders.length) {
++      return;
++    }
++    this.suppressEvents++;
++    try {
++      for (const tab of placeholders) {
++        if (!tab.isConnected) {
++          continue;
++        }
++        if (group.tabs.length > 1) {
++          gBrowser.removeTab(tab, {
++            animate: false,
++            skipSessionStore: true,
++          });
++        } else {
++          tab.removeAttribute(PERSONAL_CLOSE_PLACEHOLDER);
++        }
++      }
++    } finally {
++      this.suppressEvents--;
+     }
+     this.ui?.scheduleUpdate();
+   }
+@@ -780,6 +825,18 @@ class PersonalTabGroupsManager {
+       this.ui?.scheduleUpdate();
+       return;
+     }
++    if (tab.group) {
++      const group = tab.group;
++      queueMicrotask(() => {
++        if (
++          this.initialized &&
++          !this.suppressEvents &&
++          group.isConnected
++        ) {
++          this.#removeClosePlaceholders(group, tab);
++        }
++      });
++    }
+     if (
+       tab === gBrowser.selectedTab &&
+       tab.group &&
+@@ -837,6 +894,9 @@ class PersonalTabGroupsManager {
+     if (gBrowser.selectedTab === tab) {
+       this.lastTabByGroup.set(group.id, tab);
+     }
++    if (tab.group === group) {
++      this.#removeClosePlaceholders(group, tab);
++    }
+     this.ui?.scheduleUpdate();
+   }
+ 
+@@ -844,15 +904,20 @@ class PersonalTabGroupsManager {
+     if (!group?.isConnected || !tabs?.length) {
+       return;
+     }
++    let adopted = [];
+     this.suppressEvents++;
+     try {
+-      group.addTabs(tabs.filter(tab => tab?.isConnected && !tab.group));
++      adopted = tabs.filter(tab => tab?.isConnected && !tab.group);
++      group.addTabs(adopted);
+       this.#sortPinnedTabs(group);
+     } catch (error) {
+       console.error("PersonalTabGroups: cannot move orphan tabs", error);
+     } finally {
+       this.suppressEvents--;
+     }
++    if (adopted.length) {
++      this.#removeClosePlaceholders(group, adopted[0]);
++    }
+   }
+ 
+   #handleTabMove(tab) {
+@@ -987,11 +1052,14 @@ class PersonalTabGroupsManager {
+     gBrowser.tabContainer._invalidateCachedTabs?.();
+   }
+ 
+-  #createTabInGroup(group) {
++  #createTabInGroup(group, { placeholder = false } = {}) {
+     let tab = null;
+     this.suppressEvents++;
+     try {
+       tab = gBrowser.addTrustedTab("about:newtab", { inBackground: false });
++      if (tab && placeholder) {
++        tab.setAttribute(PERSONAL_CLOSE_PLACEHOLDER, "true");
++      }
+       if (tab && !tab.group) {
+         group.addTabs([tab]);
+       }
+@@ -1046,7 +1114,10 @@ class PersonalTabGroupsManager {
+     return group;
+   }
+ 
+-  activateGroup(group, { skipSelect = false } = {}) {
++  activateGroup(
++    group,
++    { skipSelect = false, createPlaceholder = false } = {}
++  ) {
+     if (!group?.isConnected || this.switching) {
+       return;
+     }
+@@ -1085,7 +1156,7 @@ class PersonalTabGroupsManager {
+           }
+           this.lastTabByGroup.set(group.id, target);
+         } else {
+-          this.#createTabInGroup(group);
++          this.#createTabInGroup(group, { placeholder: createPlaceholder });
+         }
+       }
+     } finally {
+@@ -1274,6 +1345,10 @@ class PersonalTabGroupsManager {
+       this.suppressEvents--;
+       this.switching = false;
+     }
++    const movedTab = moving.find(tab => tab.isConnected && tab.group === target);
++    if (movedTab) {
++      this.#removeClosePlaceholders(target, movedTab);
++    }
+     if (selectedMoved) {
+       this.activateGroup(target, { skipSelect: true });
+       this.lastTabByGroup.set(target.id, gBrowser.selectedTab);
+@@ -1314,6 +1389,10 @@ class PersonalTabGroupsManager {
+       this.suppressEvents--;
+       this.switching = false;
+     }
++    const movedTab = tabs.find(tab => tab.isConnected && tab.group === target);
++    if (movedTab) {
++      this.#removeClosePlaceholders(target, movedTab);
++    }
+     if (wasActive) {
+       this.activateGroup(target);
+     } else {
+@@ -1325,25 +1404,6 @@ class PersonalTabGroupsManager {
+     return Boolean(group?.isConnected);
+   }
+ 
+-  #findNeighborNonEmptyGroup(group) {
+-    const order = [...this.groups];
+-    const index = order.indexOf(group);
+-    if (index === -1) {
+-      return null;
+-    }
+-    for (let distance = 1; distance < order.length; distance++) {
+-      const previous = order[index - distance];
+-      const next = order[index + distance];
+-      if (previous?.tabs.length) {
+-        return previous;
+-      }
+-      if (next?.tabs.length) {
+-        return next;
+-      }
+-    }
+-    return null;
+-  }
+-
+   closeGroupTabs(group) {
+     if (!group?.isConnected) {
+       return;
+@@ -1368,24 +1428,8 @@ class PersonalTabGroupsManager {
+       return;
+     }
+     if (wasActive && group === this.activeGroup && !group.tabs.length) {
+-      const other = this.#findNeighborNonEmptyGroup(group);
+-      if (other) {
+-        this.activateGroup(other);
+-      } else {
+-        const orphans = this.#getOrphanTabs();
+-        if (orphans.length) {
+-          this.#adoptTabsInto(group, orphans);
+-          const target = orphans.find(tab => tab.isConnected) || group.tabs[0];
+-          if (target) {
+-            if (gBrowser.selectedTab !== target) {
+-              gBrowser.selectedTab = target;
+-            }
+-            this.lastTabByGroup.set(group.id, target);
+-          }
+-        } else {
+-          this.#createTabInGroup(group);
+-        }
+-      }
++      // Keep the active group active and open a fresh tab in it.
++      this.#keepGroupActiveWithTab(group);
+     }
+     this.ui?.scheduleUpdate();
+   }
+diff --git a/browser/components/sessionstore/SessionStore.sys.mjs b/browser/components/sessionstore/SessionStore.sys.mjs
+index 8faa7a1b1a79..eb700eb3d347 100644
+--- a/browser/components/sessionstore/SessionStore.sys.mjs
++++ b/browser/components/sessionstore/SessionStore.sys.mjs
+@@ -1484,7 +1484,7 @@ class _SessionStore {
+       this.#closingTabMap.has(permanentKey) &&
+       !this.#crashedBrowsers.has(permanentKey)
+     ) {
+-      let { winData, closedTabs, tabData } =
++      let { winData, closedTabs, tabData, forceSave } =
+         this.#closingTabMap.get(permanentKey);
+ 
+       // We expect no further updates.
+@@ -1494,7 +1494,7 @@ class _SessionStore {
+       delete tabData.permanentKey;
+ 
+       // Determine whether the tab state is worth saving.
+-      let shouldSave = this.#shouldSaveTabState(tabData.state);
++      let shouldSave = forceSave || this.#shouldSaveTabState(tabData.state);
+       let index = closedTabs.indexOf(tabData);
+ 
+       if (shouldSave && index == -1) {
+@@ -3230,6 +3230,11 @@ class _SessionStore {
+     if (aTab == aWindow.FirefoxViewHandler.tab) {
+       return;
+     }
++    if (aTab.hasAttribute?.("personal-close-placeholder")) {
++      // A synthetic placeholder created after closing the last tab of an
++      // active personal group must not enter the closed-tab undo history.
++      return;
++    }
+ 
+     let permanentKey = aTab.linkedBrowser.permanentKey;
+ 
+@@ -3248,11 +3253,18 @@ class _SessionStore {
+     let winData = this.#windows[this.#windowIds.get(aWindow)];
+     let closedTabs = closedTabsArray || winData._closedTabs;
+ 
++    // Personal group tabs stay undoable even when they only contain a blank
++    // new-tab/home page (native session restore skips those as closed tabs).
++    let forceSave = Boolean(
++      aWindow.PersonalTabGroups ||
++        aTab.group?.hasAttribute?.("personal-keep-empty")
++    );
++
+     // Determine whether the tab contains any information worth saving. Note
+     // that there might be pending state changes queued in the child that
+     // didn't reach the parent yet. If a tab is emptied before closing then we
+     // might still remove it from the list of closed tabs later.
+-    if (this.#shouldSaveTabState(tabState)) {
++    if (forceSave || this.#shouldSaveTabState(tabState)) {
+       // Save the tab state, for now. We might push a valid tab out
+       // of the list but those cases should be extremely rare and
+       // do probably never occur when using the browser normally.
+@@ -3266,6 +3278,7 @@ class _SessionStore {
+       winData,
+       closedTabs,
+       tabData,
++      forceSave,
+     });
+   }
+ 
+diff --git a/browser/components/sessionstore/SessionWindowUI.sys.mjs b/browser/components/sessionstore/SessionWindowUI.sys.mjs
+index 05fe0407897f..34046de83af5 100644
+--- a/browser/components/sessionstore/SessionWindowUI.sys.mjs
++++ b/browser/components/sessionstore/SessionWindowUI.sys.mjs
+@@ -45,7 +45,14 @@ export var SessionWindowUI = {
+       }
+     } else {
+       let closedTabCount = lazy.SessionStore.getLastClosedTabCount(window);
+-      if (lazy.SessionStore.canRestoreLastSession) {
++      let isPersonalWindow = Boolean(
++        window.PersonalTabGroups ||
++          window.gBrowser?.ownerDocument?.defaultView?.PersonalTabGroups
++      );
++      if (
++        !isPersonalWindow &&
++        lazy.SessionStore.canRestoreLastSession
++      ) {
+         lazy.SessionStore.restoreLastSession();
+       } else if (closedTabCount) {
+         // we need to support users who have automatic session restore enabled
+@@ -95,8 +102,13 @@ export var SessionWindowUI = {
+ 
+     let tabsRemoved = false;
+     let tab = null;
+-    const lastClosedTabGroupId =
+-      lazy.SessionStore.getLastClosedTabGroupId(sourceWindow);
++    let isPersonalWindow = Boolean(
++      targetWindow.PersonalTabGroups ||
++        targetWindow.gBrowser?.ownerDocument?.defaultView?.PersonalTabGroups
++    );
++    const lastClosedTabGroupId = isPersonalWindow
++      ? null
++      : lazy.SessionStore.getLastClosedTabGroupId(sourceWindow);
+     if (aIndex === undefined && lastClosedTabGroupId) {
+       let group;
+       if (lazy.SessionStore.getSavedTabGroup(lastClosedTabGroupId)) {
+@@ -139,7 +151,11 @@ export var SessionWindowUI = {
+     }
+ 
+     if (tabsRemoved && blankTabToRemove) {
+-      targetWindow.gBrowser.removeTab(blankTabToRemove);
++      targetWindow.gBrowser.removeTab(blankTabToRemove, {
++        skipSessionStore: blankTabToRemove.hasAttribute(
++          "personal-close-placeholder"
++        ),
++      });
+     }
+ 
+     return tab;
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index a328412cc0ea..832affd43701 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4430,8 +4430,11 @@ export class Tabbrowser {
+     if (isProtectedMainGroup && !options.allowProtectedGroup) {
+       return;
+     }
+-    if (group?.hasAttribute?.("personal-keep-empty")) {
+-      options = { ...options, skipSessionStore: true };
++    const isPersonalKeepEmptyGroup =
++      group?.hasAttribute?.("personal-keep-empty");
++    const isPersonalGroupClose =
++      isPersonalKeepEmptyGroup && Boolean(options.allowProtectedGroup);
++    if (isPersonalKeepEmptyGroup) {
+       group.saveOnWindowClose = false;
+     }
+     if (this.tabGroupMenu.panel.state != "closed") {
+@@ -4472,16 +4475,21 @@ export class Tabbrowser {
+       new this.documentGlobal.CustomEvent("TabGroupRemoveRequested", {
+         bubbles: true,
+         detail: {
+-          skipSessionStore: options.skipSessionStore,
++          skipSessionStore:
++            Boolean(options.skipSessionStore) || isPersonalKeepEmptyGroup,
+           metricsContext:
+             options.metricsContext ?? this.TabMetrics.UNKNOWN_CONTEXT,
+         },
+       })
+     );
+ 
+-    // Skip session store on a per-tab basis since these tabs will get
+-    // recorded as part of a group
+-    options.skipSessionStore = true;
++    // Native groups skip per-tab session store since these tabs will get
++    // recorded as part of a closed group. Personal groups keep per-tab undo
++    // history when the whole group is closed via removeTabs, unless the caller
++    // explicitly asked to skip it (for example when deleting the group).
++    if (!isPersonalGroupClose) {
++      options.skipSessionStore = true;
++    }
+ 
+     // tell removeTabs not to subprocess groups since we're removing a group.
+     options.skipGroupCheck = true;
+@@ -6428,7 +6436,10 @@ export class Tabbrowser {
+         let [groups, leftoverTabs] = Tabbrowser.#separateWholeGroups(tabs);
+         groupRemovalPromises = groups.map(group => {
+           groupTabsToClose.push(...group.tabs);
+-          if (!skipSessionStore) {
++          if (
++            !skipSessionStore &&
++            !group.hasAttribute?.("personal-keep-empty")
++          ) {
+             group.save();
+           }
+ 

@@ -1,0 +1,336 @@
+From c1cb696f927a1944b6bae2258ecf518f6eb8b669 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 17 Dec 2026 10:51:28 +0300
+Subject: [PATCH 022/158] Add UI fixes round 9: protect main group, hide
+ ungroup/saved menus, purge native group history
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 20 +++--
+ .../personal/content/personal-tab-groups.mjs  | 76 ++++++++++++++++++-
+ .../components/tabbrowser/GroupsList.sys.mjs  |  5 +-
+ .../components/tabbrowser/Tabbrowser.sys.mjs  | 10 +++
+ .../tabbrowser/content/tab-context-menu.js    | 32 +++++++-
+ .../tabbrowser/content/tab-groups-list.mjs    | 11 +--
+ .../tabbrowser/content/tabgroup.mjs           |  2 +-
+ 7 files changed, 136 insertions(+), 20 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 8eea24df554f..f6fbc576c677 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -1773,12 +1773,14 @@ export class PersonalGroupsUI {
+         }
+       )
+     );
+-    popup.append(
+-      this.#createMenuItem("personal-groups-menu-delete", "Delete group", () => {
+-        this.closePopups();
+-        this.manager.deleteGroup(group);
+-      })
+-    );
++    if (!this.manager.isDefaultGroup(group)) {
++      popup.append(
++        this.#createMenuItem("personal-groups-menu-delete", "Delete group", () => {
++          this.closePopups();
++          this.manager.deleteGroup(group);
++        })
++      );
++    }
+     popup.append(
+       this.#createMenuItem("personal-groups-menu-settings", "Settings", () => {
+         this.closePopups();
+@@ -2070,7 +2072,11 @@ export class PersonalGroupsUI {
+         submit();
+       }
+     });
+-    footer.append(deleteButton, cancel, save);
++    if (this.manager.isDefaultGroup(group)) {
++      footer.append(cancel, save);
++    } else {
++      footer.append(deleteButton, cancel, save);
++    }
+     dialog.append(
+       label,
+       input,
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 591d0c75d9c9..d8da5142271b 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -34,6 +34,9 @@ class PersonalTabGroupsManager {
+     this._localeObserver = null;
+     this._localeRefreshTimer = 0;
+     this._prefObserver = null;
++    this._nativeGroupsObserver = null;
++    this._forgettingNativeGroups = false;
++    this._nativeGroupsCleanupScheduled = false;
+     this._originalMoveTabToStart = null;
+     this._originalMoveTabToEnd = null;
+   }
+@@ -221,6 +224,8 @@ class PersonalTabGroupsManager {
+       DEFAULT_GROUP_LABEL
+     );
+     this.#normalizeGroups();
++    this.#purgeNativeGroupHistory();
++    this.#attachNativeGroupsObserver();
+     this.ui = new PersonalGroupsUI(this);
+     this.ui.init();
+     this.#installMoveTabOverrides();
+@@ -236,11 +241,70 @@ class PersonalTabGroupsManager {
+ 
+   #ensureGroupAttrs(group) {
+     group.setAttribute(PERSONAL_KEEP_EMPTY, "true");
++    group.saveOnWindowClose = false;
+     if (!group.hasAttribute(PERSONAL_PINNED_TO_PANEL)) {
+       group.setAttribute(PERSONAL_PINNED_TO_PANEL, "true");
+     }
+   }
+ 
++  #purgeNativeGroupHistory() {
++    if (this._forgettingNativeGroups) {
++      return;
++    }
++    this._forgettingNativeGroups = true;
++    try {
++      for (const group of SessionStore.getSavedTabGroups()) {
++        try {
++          SessionStore.forgetSavedTabGroup(group.id, "user-deleted");
++        } catch (error) {
++          // Saved group may already be forgotten.
++        }
++      }
++      try {
++        for (const group of SessionStore.getClosedTabGroups({
++          sourceWindow: window,
++        })) {
++          try {
++            SessionStore.forgetClosedTabGroup(window, group.id);
++          } catch (error) {
++            // Closed group may already be forgotten.
++          }
++        }
++      } catch (error) {
++        // Window may not be tracked by SessionStore yet.
++      }
++    } catch (error) {
++      console.error(
++        "PersonalTabGroups: cannot purge native group history",
++        error
++      );
++    } finally {
++      this._forgettingNativeGroups = false;
++    }
++  }
++
++  #attachNativeGroupsObserver() {
++    if (this._nativeGroupsObserver) {
++      return;
++    }
++    this._nativeGroupsObserver = () => {
++      if (this._forgettingNativeGroups || this._nativeGroupsCleanupScheduled) {
++        return;
++      }
++      this._nativeGroupsCleanupScheduled = true;
++      queueMicrotask(() => {
++        this._nativeGroupsCleanupScheduled = false;
++        if (this.initialized) {
++          this.#purgeNativeGroupHistory();
++        }
++      });
++    };
++    Services.obs.addObserver(
++      this._nativeGroupsObserver,
++      "sessionstore-saved-tab-groups-changed"
++    );
++  }
++
+   #isSpecialTab(tab) {
+     return (
+       !tab ||
+@@ -389,6 +453,13 @@ class PersonalTabGroupsManager {
+   }
+ 
+   #detachListeners() {
++    if (this._nativeGroupsObserver) {
++      Services.obs.removeObserver(
++        this._nativeGroupsObserver,
++        "sessionstore-saved-tab-groups-changed"
++      );
++      this._nativeGroupsObserver = null;
++    }
+     if (this._originalMoveTabToStart) {
+       gBrowser.moveTabToStart = this._originalMoveTabToStart;
+       gBrowser.moveTabToEnd = this._originalMoveTabToEnd;
+@@ -1128,8 +1199,8 @@ class PersonalTabGroupsManager {
+   }
+ 
+   async deleteGroup(group) {
+-    if (!group?.isConnected) {
+-      return;
++    if (!group?.isConnected || this.isDefaultGroup(group)) {
++      return false;
+     }
+     let canceled = false;
+     this.suppressEvents++;
+@@ -1139,6 +1210,7 @@ class PersonalTabGroupsManager {
+         await gBrowser.removeTabGroup(group, {
+           closeWindowWithLastTab: false,
+           animate: false,
++          skipSessionStore: true,
+         });
+       }
+       if (group.isConnected && group.tabs.length) {
+diff --git a/browser/components/tabbrowser/GroupsList.sys.mjs b/browser/components/tabbrowser/GroupsList.sys.mjs
+index 07b211ea4bc2..007bdaf7c3e4 100644
+--- a/browser/components/tabbrowser/GroupsList.sys.mjs
++++ b/browser/components/tabbrowser/GroupsList.sys.mjs
+@@ -104,7 +104,10 @@ export class GroupsPanel {
+       sortByLastSeenActive: true,
+     });
+     let savedGroups = [];
+-    if (!PrivateBrowsingUtils.isWindowPrivate(this.win)) {
++    if (
++      !PrivateBrowsingUtils.isWindowPrivate(this.win) &&
++      !this.win.PersonalTabGroups
++    ) {
+       savedGroups = SessionStore.savedGroups.toSorted(
+         (group1, group2) => group2.closedAt - group1.closedAt
+       );
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 1a5b889499bf..d83fb23a5887 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4424,6 +4424,16 @@ export class Tabbrowser {
+    *   Options to use when removing tabs. @see removeTabs for more info.
+    */
+   async removeTabGroup(group, options = {}) {
++    if (
++      group?.hasAttribute?.("personal-main-group") ||
++      group?.hasAttribute?.("personal-default-label")
++    ) {
++      return;
++    }
++    if (group?.hasAttribute?.("personal-keep-empty")) {
++      options = { ...options, skipSessionStore: true };
++      group.saveOnWindowClose = false;
++    }
+     if (this.tabGroupMenu.panel.state != "closed") {
+       this.tabGroupMenu.panel.hidePopup(options.animate);
+     }
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index 2cea15115114..6afd7cd7dabf 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -483,12 +483,16 @@ var TabContextMenu = {
+     let groupSeparator = byId("context_moveTabToGroupSeparator");
+     let selectAllSeparator = byId("context_selectAllSeparator");
+     let positionsSeparator = byId("context_moveTabPositionsSeparator");
++    const personalGroupsMode = Boolean(
++      gBrowser.ownerDocument?.defaultView?.PersonalTabGroups ||
++        globalThis.PersonalTabGroups
++    );
+ 
+     if (!this._altTabContextMenu) {
+       /* Classic: restore the shared submenu nodes; hide the alt-only separators. */
+       newGroup.hidden = false;
+       upperSeparator.hidden = false;
+-      savedGroups.hidden = false;
++      savedGroups.hidden = personalGroupsMode;
+       groupSeparator.hidden = true;
+       selectAllSeparator.hidden = true;
+       positionsSeparator.hidden = true;
+@@ -642,6 +646,10 @@ var TabContextMenu = {
+     let savedGroupsToMoveTo = [];
+ 
+     if (TabContextMenu.Tabbrowser.prefs.tabGroupsEnabled) {
++      const personalGroupsMode = Boolean(
++        gBrowser.ownerDocument?.defaultView?.PersonalTabGroups ||
++          globalThis.PersonalTabGroups
++      );
+       let selectedGroupCount = new Set(
+         // The filter removes the "null" group for ungrouped tabs.
+         this.contextTabs.map(t => t.group).filter(g => g)
+@@ -662,7 +670,13 @@ var TabContextMenu = {
+         }
+       }
+ 
+-      savedGroupsToMoveTo = this._getSavedGroupsToMoveTo();
++      savedGroupsToMoveTo = personalGroupsMode
++        ? []
++        : this._getSavedGroupsToMoveTo();
++      byId("context_moveTabToSavedGroup").hidden = personalGroupsMode;
++      byId("context_addTabToSavedGroup").hidden = personalGroupsMode;
++      byId("add-tab-to-group-separator").hidden =
++        personalGroupsMode && !openGroupsToMoveTo.length;
+ 
+       // Show the Add To Group menuitem for the altmenu
+       contextAddTabToGroup.hidden = !this._altTabContextMenu;
+@@ -735,7 +749,8 @@ var TabContextMenu = {
+             .querySelectorAll("[tab-group-id]")
+             .forEach(el => el.remove());
+ 
+-          lowerSeparator.hidden = !openGroupsToMoveTo.length;
++          lowerSeparator.hidden =
++            personalGroupsMode || !openGroupsToMoveTo.length;
+ 
+           openGroupsToMoveTo.toReversed().forEach(group => {
+             let item = this._createTabGroupMenuItem(group, false);
+@@ -762,7 +777,10 @@ var TabContextMenu = {
+       let groupInfo = JSON.stringify({
+         groupCount: selectedGroupCount,
+       });
+-      if (isAllSplitViewTabs) {
++      if (personalGroupsMode) {
++        contextUngroupTab.hidden = true;
++        contextUngroupSplitView.hidden = true;
++      } else if (isAllSplitViewTabs) {
+         contextUngroupSplitView.hidden = !selectedGroupCount;
+         contextUngroupTab.hidden = true;
+         contextUngroupSplitView.setAttribute("data-l10n-args", groupInfo);
+@@ -1203,6 +1221,12 @@ var TabContextMenu = {
+   },
+ 
+   _getSavedGroupsToMoveTo() {
++    if (
++      gBrowser.ownerDocument?.defaultView?.PersonalTabGroups ||
++      globalThis.PersonalTabGroups
++    ) {
++      return [];
++    }
+     if (
+       PrivateBrowsingUtils.isWindowPrivate(window) ||
+       !SessionStore.shouldSaveTabsToGroup(this.contextTabs)
+diff --git a/browser/components/tabbrowser/content/tab-groups-list.mjs b/browser/components/tabbrowser/content/tab-groups-list.mjs
+index 4ff7eb8d8eeb..a1d0df3dea1c 100644
+--- a/browser/components/tabbrowser/content/tab-groups-list.mjs
++++ b/browser/components/tabbrowser/content/tab-groups-list.mjs
+@@ -63,11 +63,12 @@ class TabGroupsList extends MozLitElement {
+     this._openGroups = win.gBrowser.getAllTabGroups({
+       sortByLastSeenActive: true,
+     });
+-    this._savedGroups = lazy.PrivateBrowsingUtils.isWindowPrivate(win)
+-      ? []
+-      : lazy.SessionStore.savedGroups.toSorted(
+-          (a, b) => b.closedAt - a.closedAt
+-        );
++    this._savedGroups =
++      win.PersonalTabGroups || lazy.PrivateBrowsingUtils.isWindowPrivate(win)
++        ? []
++        : lazy.SessionStore.savedGroups.toSorted(
++            (a, b) => b.closedAt - a.closedAt
++          );
+   }
+ 
+   #handleGroupClick(group, isOpen) {
+diff --git a/browser/components/tabbrowser/content/tabgroup.mjs b/browser/components/tabbrowser/content/tabgroup.mjs
+index 74177ce6adfe..9425b39e3f33 100644
+--- a/browser/components/tabbrowser/content/tabgroup.mjs
++++ b/browser/components/tabbrowser/content/tabgroup.mjs
+@@ -169,7 +169,7 @@ export class MozTabbrowserTabGroup extends MozXULElement {
+     }
+ 
+     this._initialized = true;
+-    this.saveOnWindowClose = true;
++    this.saveOnWindowClose = !this.hasAttribute("personal-keep-empty");
+ 
+     this.textContent = "";
+     this.appendChild(

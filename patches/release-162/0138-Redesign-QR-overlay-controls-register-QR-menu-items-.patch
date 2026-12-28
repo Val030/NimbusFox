@@ -1,0 +1,824 @@
+From 38bd8ec1589ba091612bb64a960e0426f1430df2 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 21:29:54 +0300
+Subject: [PATCH 138/158] Redesign QR overlay controls, register QR menu items,
+ fix Alt+middle autoscroll
+
+---
+ browser/app/profile/firefox.js                |   8 +-
+ .../personal/PersonalQrOverlay.sys.mjs        | 509 ++++++++++++++----
+ .../personal/actors/PersonalQrChild.sys.mjs   |   2 +-
+ .../content/personal-context-menus-data.mjs   |   2 +
+ .../content/personal-context-menus.mjs        |  20 +-
+ .../personal/content/personal-qr.mjs          |   5 +-
+ browser/locales/en-US/browser/personal.ftl    |   2 +-
+ 7 files changed, 431 insertions(+), 117 deletions(-)
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 88396b9da008..636a9155c3de 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1274,13 +1274,17 @@ pref("general.smoothScroll.msdPhysics.slowdownMinDeltaRatio", "0.5");
+ // Personal browser: context menu visibility and highlight overrides.
+ pref("browser.personal.contextMenus.config", "");
+ 
+-// Personal browser: local QR code recognition on videos.
+-pref("browser.personal.qr.autoScanVideo", true);
++// Personal browser: local QR code recognition on videos (opt-in).
++pref("browser.personal.qr.autoScanVideo", false);
+ 
+ // NimbusFox: Alt is used for zoom to cursor (personal-zoom actor), so a plain
+ // Alt press must not focus/open the menu bar.
+ pref("ui.key.menuAccessKeyFocuses", false);
+ 
++// NimbusFox: Alt+middle click resets zoom to cursor instead of starting
++// autoscroll.
++pref("general.autoscroll.prevent_to_start.altKey", true);
++
+ // Personal browser: Stage 4 end-to-end encrypted sync (groups, tabs, pinned).
+ pref("browser.personal.sync.enabled", false);
+ pref("browser.personal.sync.rememberKey", true);
+diff --git a/browser/components/personal/PersonalQrOverlay.sys.mjs b/browser/components/personal/PersonalQrOverlay.sys.mjs
+index ac7341f9e9d5..92df5e7f0104 100644
+--- a/browser/components/personal/PersonalQrOverlay.sys.mjs
++++ b/browser/components/personal/PersonalQrOverlay.sys.mjs
+@@ -2,11 +2,12 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+-// Renders QR code frames and hover-only action buttons inside the page document
++// Renders QR code frames and hover-only controls inside the page document
+ // using an isolated shadow tree and a manual popover (top layer) so the overlay
+ // works over fullscreen video and is not affected by page styles.
+ 
+ const HTML_NS = "http://www.w3.org/1999/xhtml";
++const SVG_NS = "http://www.w3.org/2000/svg";
+ 
+ const OVERLAY_CSS = `
+   .qr-root {
+@@ -40,64 +41,132 @@ const OVERLAY_CSS = `
+   .qr-frame[data-clickable="true"] {
+     cursor: pointer;
+   }
+-  .qr-panel {
+-    position: fixed;
+-    display: flex;
+-    align-items: center;
+-    gap: 4px;
++  .qr-hover {
++    position: absolute;
++    z-index: 0;
++    background: transparent;
++    pointer-events: auto;
++  }
++  .qr-action {
++    all: initial;
++    position: absolute;
++    left: 50%;
++    top: 50%;
++    z-index: 1;
++    display: block;
+     box-sizing: border-box;
+-    padding: 4px;
+-    border-radius: 9px;
+-    background: rgba(18, 20, 26, 0.94);
+-    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
++    width: var(--qr-action-size, 32px);
++    height: var(--qr-action-size, 32px);
++    transform: translate(-50%, -50%);
++    border: 1.5px solid #47add1;
++    border-radius: calc(var(--qr-action-size, 32px) * 0.22);
++    background: rgba(18, 20, 26, 0.88);
++    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
++    color: #fff;
++    cursor: pointer;
+     opacity: 0;
+     visibility: hidden;
+     pointer-events: none;
+-    white-space: nowrap;
++    transition: opacity 80ms ease, background-color 120ms ease,
++      border-color 120ms ease, color 120ms ease;
++  }
++  .qr-action:hover {
++    background: rgba(34, 39, 50, 0.96);
++    border-color: #62bddc;
++  }
++  .qr-action:focus-visible,
++  .qr-close:focus-visible {
++    outline: 2px solid #fff;
++    outline-offset: 1px;
++  }
++  .qr-action.qr-copied {
++    background: rgba(71, 173, 209, 0.96);
++    border-color: #9fe4ff;
++    color: #06222c;
++  }
++  .qr-icon {
++    position: absolute;
++    display: block;
++    width: calc(var(--qr-action-size, 32px) * 0.42);
++    height: calc(var(--qr-action-size, 32px) * 0.42);
++    fill: none;
++    stroke: currentColor;
++    stroke-width: 2.4;
++    stroke-linecap: round;
++    stroke-linejoin: round;
++    pointer-events: none;
+     transition: opacity 80ms ease;
+   }
+-  .qr-item:has(.qr-frame:hover) .qr-panel,
+-  .qr-item:has(.qr-panel:hover) .qr-panel {
++  .qr-icon-open {
++    left: calc(var(--qr-action-size, 32px) * 0.12);
++    top: calc(var(--qr-action-size, 32px) * 0.12);
++  }
++  .qr-icon-copy,
++  .qr-icon-check {
++    right: calc(var(--qr-action-size, 32px) * 0.12);
++    bottom: calc(var(--qr-action-size, 32px) * 0.12);
++  }
++  .qr-icon-check {
++    opacity: 0;
++  }
++  .qr-action.qr-copy-only .qr-icon-open {
++    display: none;
++  }
++  .qr-action.qr-copy-only .qr-icon-copy,
++  .qr-action.qr-copy-only .qr-icon-check {
++    left: 50%;
++    top: 50%;
++    right: auto;
++    bottom: auto;
++    transform: translate(-50%, -50%);
++  }
++  .qr-action.qr-copied .qr-icon-copy {
++    opacity: 0;
++  }
++  .qr-action.qr-copied .qr-icon-check {
+     opacity: 1;
+-    visibility: visible;
+-    pointer-events: auto;
+   }
+-  .qr-btn {
++  .qr-close {
+     all: initial;
+-    box-sizing: border-box;
+-    display: inline-flex;
++    position: absolute;
++    z-index: 1;
++    display: flex;
+     align-items: center;
+     justify-content: center;
+-    padding: 5px 10px;
+-    border-radius: 6px;
+-    font-family: inherit;
+-    font-size: 12px;
+-    line-height: 16px;
+-    font-weight: 600;
++    box-sizing: border-box;
++    width: var(--qr-close-size, 20px);
++    height: var(--qr-close-size, 20px);
++    border: 1.5px solid #47add1;
++    border-radius: 50%;
++    background: rgba(18, 20, 26, 0.9);
++    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+     color: #fff;
+     cursor: pointer;
+-    white-space: nowrap;
+-  }
+-  .qr-btn:hover {
+-    background: rgba(255, 255, 255, 0.14);
+-  }
+-  .qr-btn:focus-visible {
+-    outline: 2px solid #fff;
+-    outline-offset: 1px;
++    opacity: 0;
++    visibility: hidden;
++    pointer-events: none;
++    transition: opacity 80ms ease, background-color 120ms ease,
++      border-color 120ms ease;
+   }
+-  .qr-btn.qr-primary {
+-    background: #47add1;
+-    color: #06222c;
++  .qr-close:hover {
++    background: rgba(34, 39, 50, 0.96);
++    border-color: #62bddc;
+   }
+-  .qr-btn.qr-primary:hover {
+-    background: #62bddc;
++  .qr-icon-close {
++    width: 54%;
++    height: 54%;
++    fill: none;
++    stroke: currentColor;
++    stroke-width: 2.6;
++    stroke-linecap: round;
++    stroke-linejoin: round;
++    pointer-events: none;
+   }
+-  .qr-btn.qr-close {
+-    padding: 5px 8px;
+-    font-size: 15px;
+-    line-height: 16px;
+-    font-weight: 700;
+-    color: rgba(255, 255, 255, 0.8);
++  .qr-frame:hover .qr-action,
++  .qr-frame:hover .qr-close {
++    opacity: 1;
++    visibility: visible;
++    pointer-events: auto;
+   }
+   .qr-toast {
+     position: fixed;
+@@ -122,10 +191,37 @@ const OVERLAY_CSS = `
+ `;
+ 
+ const FRAME_PADDING = 4;
+-const PANEL_OVERLAP = 2;
++const FRAME_BORDER = 2;
+ const EDGE_MARGIN = 4;
++const HOVER_PAD = 4;
++const ACTION_RATIO = 0.44;
++const ACTION_MIN = 14;
++const ACTION_MAX = 46;
++const CLOSE_RATIO = 0.28;
++const CLOSE_MIN = 12;
++const CLOSE_MAX = 22;
++const CLOSE_GAP_MIN = 2;
++const CLOSE_GAP_MAX = 4;
++const COPIED_MS = 1200;
+ const TOAST_MS = 2600;
+ 
++function clamp(value, min, max) {
++  return Math.min(max, Math.max(min, value));
++}
++
++function createSvg(doc, className, paths) {
++  const svg = doc.createElementNS(SVG_NS, "svg");
++  svg.setAttribute("class", className);
++  svg.setAttribute("viewBox", "0 0 24 24");
++  svg.setAttribute("aria-hidden", "true");
++  for (const d of paths) {
++    const path = doc.createElementNS(SVG_NS, "path");
++    path.setAttribute("d", d);
++    svg.appendChild(path);
++  }
++  return svg;
++}
++
+ export class PersonalQrOverlay {
+   constructor(doc, { onAction } = {}) {
+     this.doc = doc;
+@@ -145,6 +241,7 @@ export class PersonalQrOverlay {
+     this._popoverSupported = false;
+     this._onFullscreenChange = () => this._restack();
+     this._handleClick = event => this._onClick(event);
++    this._handleContextMenu = event => this._onContextMenu(event);
+     this._handlePassThrough = event => this._onPassThrough(event);
+     try {
+       this.doc.addEventListener("fullscreenchange", this._onFullscreenChange);
+@@ -161,9 +258,8 @@ export class PersonalQrOverlay {
+       }
+     }
+     if (changed) {
+-      for (const item of this._items.values()) {
+-        this._buildPanel(item);
+-        this._positionItem(item);
++      for (const entry of this._items.values()) {
++        this._updateControls(entry);
+       }
+     }
+   }
+@@ -220,9 +316,10 @@ export class PersonalQrOverlay {
+         this._root.appendChild(entry.el);
+         this._items.set(id, entry);
+       } else if (entry.data !== data || entry.url !== url) {
++        this._clearCopied(entry);
+         entry.data = data;
+         entry.url = url;
+-        this._buildPanel(entry);
++        this._updateControls(entry);
+       }
+       entry.box = {
+         x: item.box.x,
+@@ -233,13 +330,12 @@ export class PersonalQrOverlay {
+     }
+     for (const [id, entry] of [...this._items]) {
+       if (!seen.has(id)) {
++        this._clearCopied(entry);
+         entry.el.remove();
+         this._items.delete(id);
+       }
+     }
+     if (this._items.size) {
+-      // The popover host is display:none until shown; panel sizes can only be
+-      // measured after showPopover(), otherwise the first position is wrong.
+       this._showHost();
+       for (const entry of this._items.values()) {
+         this._positionItem(entry);
+@@ -252,6 +348,7 @@ export class PersonalQrOverlay {
+   clear() {
+     for (const entry of this._items.values()) {
+       try {
++        this._clearCopied(entry);
+         entry.el.remove();
+       } catch {}
+     }
+@@ -332,13 +429,13 @@ export class PersonalQrOverlay {
+     this._host = host;
+     this._root = root;
+     root.addEventListener("click", this._handleClick);
++    root.addEventListener("contextmenu", this._handleContextMenu);
+     for (const type of [
+       "mousedown",
+       "mouseup",
+       "pointerdown",
+       "pointerup",
+       "dblclick",
+-      "contextmenu",
+     ]) {
+       root.addEventListener(type, this._handlePassThrough);
+     }
+@@ -348,42 +445,62 @@ export class PersonalQrOverlay {
+     const el = this._create("div", "qr-item");
+     el.dataset.qrId = id;
+     const frame = this._create("div", "qr-frame");
+-    const panel = this._create("div", "qr-panel");
+-    el.append(frame, panel);
+-    const entry = { el, frame, panel, id, data, url, box: null };
+-    this._buildPanel(entry);
++    const hover = this._create("div", "qr-hover");
++    const action = this._create("button", "qr-action");
++    action.type = "button";
++    const openIcon = createSvg(this.doc, "qr-icon qr-icon-open", [
++      "M14 4h6v6",
++      "M20 4l-9 9",
++      "M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5",
++    ]);
++    const copyIcon = createSvg(this.doc, "qr-icon qr-icon-copy", [
++      "M9 9h11v11H9z",
++      "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1",
++    ]);
++    const checkIcon = createSvg(
++      this.doc,
++      "qr-icon qr-icon-check",
++      ["M5 12l5 5 9-10"]
++    );
++    action.append(openIcon, copyIcon, checkIcon);
++    const close = this._create("button", "qr-close");
++    close.type = "button";
++    close.dataset.qrAction = "close";
++    close.appendChild(
++      createSvg(this.doc, "qr-icon-close", ["M6 6l12 12", "M18 6L6 18"])
++    );
++    frame.append(hover, action, close);
++    el.append(frame);
++    const entry = {
++      el,
++      frame,
++      hover,
++      action,
++      close,
++      id,
++      data,
++      url,
++      box: null,
++      copiedTimer: 0,
++    };
++    this._updateControls(entry);
+     return entry;
+   }
+ 
+-  _buildPanel(entry) {
+-    const { frame, panel, data, url } = entry;
+-    panel.replaceChildren();
+-    const addButton = (action, text, extraClass = "") => {
+-      const button = this._create("button", `qr-btn ${extraClass}`.trim());
+-      button.type = "button";
+-      button.dataset.qrAction = action;
+-      button.textContent = text;
+-      panel.appendChild(button);
+-    };
+-    if (url) {
+-      addButton("open", this._labels.open, "qr-primary");
+-    }
+-    addButton("copy", this._labels.copy);
+-    const close = this._create("button", "qr-btn qr-close");
+-    close.type = "button";
+-    close.dataset.qrAction = "close";
+-    close.textContent = "\u00d7";
++  _updateControls(entry) {
++    const { action, close, data, url } = entry;
++    const openLabel = this._labels.open;
++    const copyLabel = this._labels.copy;
+     const hideLabel = this._labels.hide;
++    const label = url ? `${openLabel} / ${copyLabel}` : copyLabel;
++    action.dataset.qrAction = url ? "open" : "copy";
++    action.classList.toggle("qr-copy-only", !url);
++    action.title = label;
++    action.setAttribute("aria-label", label);
+     close.title = hideLabel;
+     close.setAttribute("aria-label", hideLabel);
+-    panel.appendChild(close);
+-    frame.dataset.clickable = url ? "true" : "false";
+-    if (url) {
+-      frame.dataset.qrAction = "open";
+-    } else {
+-      delete frame.dataset.qrAction;
+-    }
+-    frame.title = data;
++    entry.frame.dataset.clickable = url ? "true" : "false";
++    entry.frame.title = data;
+   }
+ 
+   _positionItem(entry) {
+@@ -403,70 +520,240 @@ export class PersonalQrOverlay {
+     entry.frame.style.width = `${frameW}px`;
+     entry.frame.style.height = `${frameH}px`;
+ 
+-    const panelW = entry.panel.offsetWidth || 0;
+-    const panelH = entry.panel.offsetHeight || 0;
+-    let panelX = frameX;
+-    let panelY = frameY - panelH + PANEL_OVERLAP;
+-    if (panelY < EDGE_MARGIN) {
+-      panelY = frameY + frameH - PANEL_OVERLAP;
+-    }
+-    if (viewportHeight && panelY + panelH > viewportHeight - EDGE_MARGIN) {
+-      panelY = Math.max(EDGE_MARGIN, viewportHeight - panelH - EDGE_MARGIN);
++    const side = Math.min(frameW, frameH);
++    const actionSize = Math.round(
++      clamp(side * ACTION_RATIO, ACTION_MIN, ACTION_MAX)
++    );
++    const closeSize = Math.round(
++      clamp(side * CLOSE_RATIO, CLOSE_MIN, CLOSE_MAX)
++    );
++    const closeGap = Math.round(
++      clamp(side * 0.04, CLOSE_GAP_MIN, CLOSE_GAP_MAX)
++    );
++    entry.frame.style.setProperty("--qr-action-size", `${actionSize}px`);
++    entry.frame.style.setProperty("--qr-close-size", `${closeSize}px`);
++
++    const right = frameX + frameW;
++    const bottom = frameY + frameH;
++    const candidates = [
++      [right - closeSize, frameY - closeSize - closeGap],
++      [right + closeGap, frameY],
++      [right + closeGap, frameY - closeSize - closeGap],
++      [right - closeSize, bottom + closeGap],
++      [right + closeGap, bottom - closeSize],
++      [frameX - closeSize - closeGap, frameY],
++      [frameX, frameY - closeSize - closeGap],
++      [frameX, bottom + closeGap],
++      [frameX - closeSize - closeGap, bottom - closeSize],
++    ];
++    const fits = ([x, y]) =>
++      x >= EDGE_MARGIN &&
++      y >= EDGE_MARGIN &&
++      (!viewportWidth || x + closeSize <= viewportWidth - EDGE_MARGIN) &&
++      (!viewportHeight || y + closeSize <= viewportHeight - EDGE_MARGIN);
++    let closePos = candidates.find(fits);
++    if (!closePos) {
++      let x = right - closeSize;
++      let y = frameY - closeSize - closeGap;
++      if (viewportWidth) {
++        x = clamp(
++          x,
++          EDGE_MARGIN,
++          Math.max(EDGE_MARGIN, viewportWidth - closeSize - EDGE_MARGIN)
++        );
++      }
++      if (viewportHeight) {
++        y = clamp(
++          y,
++          EDGE_MARGIN,
++          Math.max(EDGE_MARGIN, viewportHeight - closeSize - EDGE_MARGIN)
++        );
++      }
++      closePos = [x, y];
+     }
++    const [closeX, closeY] = closePos;
++    entry.close.style.left = `${closeX - frameX - FRAME_BORDER}px`;
++    entry.close.style.top = `${closeY - frameY - FRAME_BORDER}px`;
++
++    let hitLeft = Math.min(frameX, closeX) - HOVER_PAD;
++    let hitTop = Math.min(frameY, closeY) - HOVER_PAD;
++    let hitRight = Math.max(right, closeX + closeSize) + HOVER_PAD;
++    let hitBottom = Math.max(bottom, closeY + closeSize) + HOVER_PAD;
+     if (viewportWidth) {
+-      panelX = Math.min(panelX, viewportWidth - panelW - EDGE_MARGIN);
++      hitLeft = Math.max(0, hitLeft);
++      hitRight = Math.min(viewportWidth, hitRight);
+     }
+-    panelX = Math.max(EDGE_MARGIN, panelX);
+-    entry.panel.style.left = `${panelX}px`;
+-    entry.panel.style.top = `${panelY}px`;
++    if (viewportHeight) {
++      hitTop = Math.max(0, hitTop);
++      hitBottom = Math.min(viewportHeight, hitBottom);
++    }
++    entry.hover.style.left = `${hitLeft - frameX - FRAME_BORDER}px`;
++    entry.hover.style.top = `${hitTop - frameY - FRAME_BORDER}px`;
++    entry.hover.style.width = `${hitRight - hitLeft}px`;
++    entry.hover.style.height = `${hitBottom - hitTop}px`;
+   }
+ 
+-  _onClick(event) {
++  _insideFrame(event, entry) {
++    let rect;
++    try {
++      rect = entry.frame.getBoundingClientRect();
++    } catch {
++      return false;
++    }
++    const x = Number(event.clientX);
++    const y = Number(event.clientY);
++    return (
++      x >= rect.left &&
++      x <= rect.right &&
++      y >= rect.top &&
++      y <= rect.bottom
++    );
++  }
++
++  _findNodes(event) {
+     const path = event.composedPath?.() || [];
+     let actionNode = null;
++    let closeNode = null;
++    let hoverNode = null;
++    let frameNode = null;
+     let itemNode = null;
+     for (const node of path) {
+-      if (!actionNode && node?.dataset?.qrAction) {
++      const classes = node?.classList;
++      if (!actionNode && classes?.contains("qr-action")) {
+         actionNode = node;
+       }
+-      if (!itemNode && node?.classList?.contains("qr-item")) {
++      if (!closeNode && classes?.contains("qr-close")) {
++        closeNode = node;
++      }
++      if (!hoverNode && classes?.contains("qr-hover")) {
++        hoverNode = node;
++      }
++      if (!frameNode && classes?.contains("qr-frame")) {
++        frameNode = node;
++      }
++      if (!itemNode && classes?.contains("qr-item")) {
+         itemNode = node;
+       }
+-      if (actionNode && itemNode) {
++      if (actionNode && closeNode && frameNode && itemNode) {
+         break;
+       }
+     }
+-    if (!itemNode) {
++    return {
++      path,
++      target: path[0],
++      actionNode,
++      closeNode,
++      hoverNode,
++      frameNode,
++      itemNode,
++    };
++  }
++
++  _triggerAction(entry, action) {
++    if (action === "copy") {
++      this.onAction("copy", entry.data, entry.id);
++      this._flashCopied(entry);
++      return;
++    }
++    if (action === "open" && !entry.url) {
++      return;
++    }
++    this.onAction(action, entry.data, entry.id);
++  }
++
++  _flashCopied(entry) {
++    this._clearCopied(entry);
++    entry.action.classList.add("qr-copied");
++    entry.copiedTimer =
++      this.doc.defaultView?.setTimeout(() => {
++        entry.copiedTimer = 0;
++        try {
++          entry.action.classList.remove("qr-copied");
++        } catch {}
++      }, COPIED_MS) || 0;
++  }
++
++  _clearCopied(entry) {
++    if (entry.copiedTimer) {
++      try {
++        this.doc.defaultView?.clearTimeout(entry.copiedTimer);
++      } catch {}
++      entry.copiedTimer = 0;
++    }
++    try {
++      entry.action?.classList.remove("qr-copied");
++    } catch {}
++  }
++
++  _onClick(event) {
++    const found = this._findNodes(event);
++    if (!found.itemNode) {
+       return;
+     }
+     event.stopPropagation();
+-    if (!actionNode) {
++    const entry = this._items.get(found.itemNode.dataset.qrId);
++    if (!entry) {
++      return;
++    }
++    if (found.closeNode) {
++      event.preventDefault();
++      this.onAction("dismiss", entry.data, entry.id);
++      return;
++    }
++    if (found.actionNode) {
++      event.preventDefault();
++      this._triggerAction(entry, found.actionNode.dataset.qrAction);
++      return;
++    }
++    if (found.hoverNode && !found.frameNode) {
++      return;
++    }
++    if (found.target?.classList?.contains("qr-hover")) {
++      if (!this._insideFrame(event, entry)) {
++        return;
++      }
++    }
++    if (entry.url) {
++      event.preventDefault();
++      this._triggerAction(entry, "open");
++    }
++  }
++
++  _onContextMenu(event) {
++    const found = this._findNodes(event);
++    if (!found.itemNode) {
+       return;
+     }
++    if (found.target?.classList?.contains("qr-hover")) {
++      const entry = this._items.get(found.itemNode.dataset.qrId);
++      if (!entry || !this._insideFrame(event, entry)) {
++        return;
++      }
++    }
++    event.stopPropagation();
+     event.preventDefault();
+-    const entry = this._items.get(itemNode.dataset.qrId);
++    if (found.closeNode) {
++      return;
++    }
++    const entry = this._items.get(found.itemNode.dataset.qrId);
+     if (!entry) {
+       return;
+     }
+-    const action =
+-      actionNode.dataset.qrAction === "close"
+-        ? "dismiss"
+-        : actionNode.dataset.qrAction;
+-    this.onAction(action, entry.data, entry.id);
++    if (found.actionNode || found.frameNode) {
++      this._triggerAction(entry, "copy");
++    }
+   }
+ 
+   _onPassThrough(event) {
+     const path = event.composedPath?.() || [];
+-    const inside = path.some(
+-      node =>
+-        node?.classList?.contains("qr-panel") ||
+-        node?.classList?.contains("qr-frame")
++    const inside = path.some(node =>
++      node?.classList?.contains("qr-frame")
+     );
+     if (!inside) {
+       return;
+     }
+     event.stopPropagation();
+-    if (event.type === "dblclick" || event.type === "contextmenu") {
++    if (event.type === "dblclick") {
+       event.preventDefault();
+     }
+   }
+diff --git a/browser/components/personal/actors/PersonalQrChild.sys.mjs b/browser/components/personal/actors/PersonalQrChild.sys.mjs
+index 258ec8bd1f08..7d716f344254 100644
+--- a/browser/components/personal/actors/PersonalQrChild.sys.mjs
++++ b/browser/components/personal/actors/PersonalQrChild.sys.mjs
+@@ -171,7 +171,7 @@ export class PersonalQrChild extends JSWindowActorChild {
+ 
+   #isAutoScanEnabled() {
+     try {
+-      return Services.prefs.getBoolPref(PREF_QR_VIDEO_AUTO, true);
++      return Services.prefs.getBoolPref(PREF_QR_VIDEO_AUTO, false);
+     } catch {
+       return true;
+     }
+diff --git a/browser/components/personal/content/personal-context-menus-data.mjs b/browser/components/personal/content/personal-context-menus-data.mjs
+index 8078ebd913e8..46b0bca37425 100644
+--- a/browser/components/personal/content/personal-context-menus-data.mjs
++++ b/browser/components/personal/content/personal-context-menus-data.mjs
+@@ -33,6 +33,7 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
+       { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
+       { id: "context-viewsource", l10nId: "main-context-menu-view-page-source", fallback: "View Page Source" },
++      { id: "personal-qr-scan-page", l10nId: "personal-qr-scan-page", fallback: "Scan QR code on page" },
+       { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+       { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+       { id: "context-sendpagetodevice", l10nId: "main-context-menu-send-to-device-2", fallback: "Send to Device" },
+@@ -80,6 +81,7 @@ export const CONTEXT_MENU_GROUPS = [
+     items: [
+       { id: "context-reloadimage", l10nId: "main-context-menu-image-reload", fallback: "Reload Image" },
+       { id: "context-viewimage", l10nId: "main-context-menu-image-view-new-tab", fallback: "Open Image in New Tab" },
++      { id: "personal-qr-scan-image", l10nId: "personal-qr-scan-image", fallback: "Scan QR code on image" },
+       { id: "context-saveimage", l10nId: "main-context-menu-image-save-as", fallback: "Save Image As…" },
+       { id: "context-copyimage-contents", l10nId: "main-context-menu-image-copy", fallback: "Copy Image" },
+       { id: "context-copyimage", l10nId: "main-context-menu-image-copy-link", fallback: "Copy Image Link" },
+diff --git a/browser/components/personal/content/personal-context-menus.mjs b/browser/components/personal/content/personal-context-menus.mjs
+index 5beb7e1edcb6..66b34f6e7577 100644
+--- a/browser/components/personal/content/personal-context-menus.mjs
++++ b/browser/components/personal/content/personal-context-menus.mjs
+@@ -19,6 +19,7 @@ const TOP_POPUP_IDS = [
+ const HIDDEN_CLASS = "personal-context-hidden";
+ const MARKED_CLASS = "personal-context-marked";
+ const SEP_HIDDEN_CLASS = "personal-context-sep-hidden";
++const QR_SCAN_SEPARATOR_ID = "personal-qr-sep";
+ 
+ export class PersonalContextMenusManager {
+   constructor(win) {
+@@ -116,6 +117,12 @@ export class PersonalContextMenusManager {
+     this.#applyNativePopup(popup);
+   }
+ 
++  refresh(popup) {
++    if (popup && this._popupHandlers.has(popup)) {
++      this.#applyNativePopup(popup);
++    }
++  }
++
+   #ownedItems(popup) {
+     return [...popup.querySelectorAll("menuitem, menu")].filter(
+       item => item.id && item.closest("menupopup") === popup
+@@ -199,11 +206,22 @@ export class PersonalContextMenusManager {
+         keptSeparator = false;
+         continue;
+       }
++      const element = current.element;
++      const isQrSeparator = element.id === QR_SCAN_SEPARATOR_ID;
++      if (
++        !isQrSeparator &&
++        (element.hasAttribute("ensureHidden") || this.#isNativelyHidden(element))
++      ) {
++        continue;
++      }
+       const hasItemAfter = sequence
+         .slice(index + 1)
+         .some(entry => entry.type === "item");
+       const keep = seenItem && hasItemAfter && !keptSeparator;
+-      current.element.classList.toggle(SEP_HIDDEN_CLASS, !keep);
++      element.classList.toggle(SEP_HIDDEN_CLASS, !keep);
++      if (isQrSeparator) {
++        element.hidden = !keep;
++      }
+       if (keep) {
+         keptSeparator = true;
+       }
+diff --git a/browser/components/personal/content/personal-qr.mjs b/browser/components/personal/content/personal-qr.mjs
+index c501662fb241..2fd068a22e00 100644
+--- a/browser/components/personal/content/personal-qr.mjs
++++ b/browser/components/personal/content/personal-qr.mjs
+@@ -150,6 +150,9 @@ export class PersonalQrManager {
+     }
+     const cm = this.win.gContextMenu;
+     this._imageItem.hidden = !cm?.onImage;
++    try {
++      this.win.PersonalContextMenus?.refresh?.(this._menuPopup);
++    } catch {}
+   }
+ 
+   _getWorker() {
+@@ -281,7 +284,7 @@ export class PersonalQrManager {
+     if (!data || !actor?.manager || actor.manager.isClosed) {
+       return;
+     }
+-    if (!Services.prefs.getBoolPref(PREF_QR_VIDEO_AUTO, true)) {
++    if (!Services.prefs.getBoolPref(PREF_QR_VIDEO_AUTO, false)) {
+       return;
+     }
+     const { id, scanRect, dpr } = data;
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 8cceb044f65a..56cc16c9ae22 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -244,7 +244,7 @@ personal-nimbusfox-autoplay =
+     .description = Websites (including YouTube) can start videos with sound automatically. When off, videos wait for the Play button.
+ personal-nimbusfox-qr-autoscan-video =
+     .label = Automatically recognize QR codes in videos
+-    .description = While a video is playing, check its frames locally and show a frame around a found QR code with buttons to open the link or copy its text. Frames are never saved or sent anywhere.
++    .description = While a video is playing, check its frames locally and show a frame around a found QR code with a button: left click opens the link, right click copies it. Frames are never saved or sent anywhere.
+ personal-nimbusfox-gestures-group =
+     .label = Mouse gestures
+     .description = Right-button mouse gestures on pages. Changes apply immediately.

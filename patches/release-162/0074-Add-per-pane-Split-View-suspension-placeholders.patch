@@ -1,0 +1,428 @@
+From 3d9aae43e04ce52f4f9215875377d8a0f2e13f63 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 21 Dec 2026 19:00:15 +0300
+Subject: [PATCH 074/158] Add per-pane Split View suspension placeholders
+
+---
+ .../content/personal-tab-suspension.mjs       | 236 +++++++++++++++---
+ .../personal/content/personal-tabs.css        |  13 +-
+ .../sessionstore/SessionStore.sys.mjs         |   3 -
+ browser/locales/en-US/browser/personal.ftl    |   2 +-
+ 4 files changed, 216 insertions(+), 38 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index 01c571415d44..0deb9ea514c9 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -59,6 +59,7 @@ const PAGE_MENU_SEPARATOR_ID = "context_personalSuspendSeparator";
+ const PLACEHOLDER_ID = "personal-tab-suspend-placeholder";
+ const PLACEHOLDER_TITLE_ID = "personal-suspend-placeholder-tab-title";
+ const PLACEHOLDER_URL_ID = "personal-suspend-placeholder-url";
++const PANE_PLACEHOLDER_CLASS = "personal-tab-suspend-pane-placeholder";
+ const ACTOR_NAME = "PersonalTabSuspension";
+ const STATE_TIMEOUT_MS = 20_000;
+ const STATE_POLL_MS = 300;
+@@ -74,6 +75,7 @@ export class PersonalTabSuspensionManager {
+     this._tabState = new Map();
+     this._dirtyFormTabs = new Set();
+     this._nativePreparedState = new Map();
++    this._panePlaceholders = new Map();
+     this._tabsProgressListener = null;
+     this._initialized = false;
+     this._onTabSelect = null;
+@@ -87,6 +89,7 @@ export class PersonalTabSuspensionManager {
+     this._onPageMenuCommand = null;
+     this._onPlaceholderClick = null;
+     this._onPlaceholderKeyDown = null;
++    this._onSplitViewChanged = null;
+     this._onPrefChanged = null;
+     this._onUnload = null;
+     this._placeholder = null;
+@@ -267,11 +270,13 @@ export class PersonalTabSuspensionManager {
+       this._tabState.delete(event.target);
+       this._dirtyFormTabs.delete(event.target);
+       this._nativePreparedState.delete(event.target);
++      this.#removePanePlaceholder(event.target);
+       this.#updatePlaceholder();
+     };
+     this._onSSTabRestored = event => this.#handleSSTabRestored(event.target);
+     this._onTabBrowserDiscarded = event =>
+       this.#handleTabBrowserDiscarded(event.target);
++    this._onSplitViewChanged = () => this.#updatePlaceholder();
+     tabContainer.addEventListener("TabSelect", this._onTabSelect);
+     tabContainer.addEventListener("TabAttrModified", this._onTabAttrModified);
+     tabContainer.addEventListener("TabClose", this._onTabClose);
+@@ -280,6 +285,15 @@ export class PersonalTabSuspensionManager {
+       "TabBrowserDiscarded",
+       this._onTabBrowserDiscarded
+     );
++    for (const type of [
++      "SplitViewCreated",
++      "SplitViewRemoved",
++      "SplitViewTabChange",
++      "TabSplitViewActivate",
++      "TabSplitViewDeactivate",
++    ]) {
++      this.win.addEventListener(type, this._onSplitViewChanged);
++    }
+ 
+     const popup = this.document.getElementById(TAB_MENU_ID);
+     if (popup) {
+@@ -328,15 +342,26 @@ export class PersonalTabSuspensionManager {
+         return;
+       }
+       const tab = this.gBrowser.selectedTab;
+-      if (
+-        !this.keepSuspendedOnSelect &&
+-        tab?.hasAttribute(ATTR_TAB_SUSPENDED) &&
+-        tab.hasAttribute("pending")
+-      ) {
+-        this.restoreTab(tab);
+-      } else {
+-        this.#updatePlaceholder();
++      if (!this.keepSuspendedOnSelect) {
++        if (tab?.splitview) {
++          for (const splitTab of tab.splitview.tabs) {
++            if (splitTab.hasAttribute(ATTR_TAB_SUSPENDED)) {
++              if (splitTab.hasAttribute("pending")) {
++                this.restoreTab(splitTab);
++              } else {
++                clearSuspendedTabData(splitTab);
++                this.#scheduleRestoreState(splitTab);
++              }
++            }
++          }
++        } else if (
++          tab?.hasAttribute(ATTR_TAB_SUSPENDED) &&
++          tab.hasAttribute("pending")
++        ) {
++          this.restoreTab(tab);
++        }
+       }
++      this.#updatePlaceholder();
+     };
+     Services.prefs.addObserver(
+       PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
+@@ -444,6 +469,17 @@ export class PersonalTabSuspensionManager {
+       tabContainer.removeEventListener("TabSelect", this._onTabSelect);
+       tabContainer.removeEventListener("TabAttrModified", this._onTabAttrModified);
+       tabContainer.removeEventListener("TabClose", this._onTabClose);
++      if (this._onSplitViewChanged) {
++        for (const type of [
++          "SplitViewCreated",
++          "SplitViewRemoved",
++          "SplitViewTabChange",
++          "TabSplitViewActivate",
++          "TabSplitViewDeactivate",
++        ]) {
++          this.win.removeEventListener(type, this._onSplitViewChanged);
++        }
++      }
+       tabContainer.removeEventListener(
+         "TabBrowserDiscarded",
+         this._onTabBrowserDiscarded
+@@ -498,6 +534,11 @@ export class PersonalTabSuspensionManager {
+       this._onPrefChanged = null;
+     }
+     this.win.removeEventListener("unload", this._onUnload);
++    for (const tab of [...this._panePlaceholders.keys()]) {
++      this.#removePanePlaceholder(tab);
++    }
++    this._panePlaceholders.clear();
++    this._onSplitViewChanged = null;
+     this._initialized = false;
+     this._menuCandidates = [];
+     this._tabState.clear();
+@@ -561,6 +602,20 @@ export class PersonalTabSuspensionManager {
+     return this.restoreTab(tab);
+   }
+ 
++  #restoreTabFromPlaceholder(tab) {
++    if (
++      !tab?.isConnected ||
++      tab.closing ||
++      !tab.hasAttribute(ATTR_TAB_SUSPENDED)
++    ) {
++      return false;
++    }
++    if (this.gBrowser.selectedTab !== tab) {
++      this.gBrowser.selectedTab = tab;
++    }
++    return this.restoreTab(tab);
++  }
++
+   restoreTab(tab) {
+     if (!tab?.isConnected || tab.closing) {
+       return false;
+@@ -581,6 +636,7 @@ export class PersonalTabSuspensionManager {
+         clearSuspendedTabData(tab);
+         this.#scheduleRestoreState(tab);
+       }
++      this.#updatePlaceholder();
+     }
+     return restored;
+   }
+@@ -588,12 +644,12 @@ export class PersonalTabSuspensionManager {
+   #handleTabSelected() {
+     const tab = this.gBrowser.selectedTab;
+     if (tab?.splitview) {
+-      // Split View tabs restore together and never use the full-content
+-      // placeholder, even when keepSuspendedOnSelect is enabled.
+-      for (const splitTab of tab.splitview.tabs) {
+-        if (splitTab.hasAttribute(ATTR_TAB_SUSPENDED)) {
+-          clearSuspendedTabData(splitTab);
+-          this.#scheduleRestoreState(splitTab);
++      if (!this.keepSuspendedOnSelect) {
++        for (const splitTab of tab.splitview.tabs) {
++          if (splitTab.hasAttribute(ATTR_TAB_SUSPENDED)) {
++            clearSuspendedTabData(splitTab);
++            this.#scheduleRestoreState(splitTab);
++          }
+         }
+       }
+     } else if (
+@@ -604,7 +660,15 @@ export class PersonalTabSuspensionManager {
+       this.#scheduleRestoreState(tab);
+     }
+     this.#updatePlaceholder();
+-    if (this._placeholder && !this._placeholder.hidden) {
++    const showingPlaceholder =
++      (this._placeholder && !this._placeholder.hidden) ||
++      Boolean(
++        this.keepSuspendedOnSelect &&
++          tab?.splitview &&
++          tab.hasAttribute(ATTR_TAB_SUSPENDED) &&
++          tab.hasAttribute("pending")
++      );
++    if (showingPlaceholder) {
+       this.#syncPlaceholderUrlBar(tab);
+       try {
+         this.win.BookmarkingUI?.updateStarState?.();
+@@ -686,13 +750,105 @@ export class PersonalTabSuspensionManager {
+     this.#updatePlaceholder();
+   }
+ 
++  #getPlaceholderText(tab) {
++    const state = this._tabState.get(tab) || {};
++    const url =
++      state.url || getSuspendedTabURL(tab) || this.#getTabURL(tab) || "";
++    const title =
++      state.title ||
++      getSuspendedTabTitle(tab) ||
++      tab.getAttribute(ATTR_TAB_SUSPENDED_TITLE) ||
++      tab.label ||
++      url;
++    return { title, url };
++  }
++
++  #ensurePanePlaceholder(tab) {
++    const placeholder = this._placeholder;
++    const panel = this.document.getElementById(tab?.linkedPanel);
++    const host = panel?.querySelector(":scope > .browserContainer");
++    if (!placeholder || !host) {
++      return null;
++    }
++    const existing = this._panePlaceholders.get(tab);
++    if (existing?.isConnected) {
++      if (existing.parentElement === host) {
++        return existing;
++      }
++      this.#removePanePlaceholder(tab);
++    }
++    const pane = placeholder.cloneNode(true);
++    pane.removeAttribute("id");
++    pane.classList.add(PANE_PLACEHOLDER_CLASS);
++    pane.hidden = true;
++    for (const node of pane.querySelectorAll("[id]")) {
++      node.removeAttribute("id");
++    }
++    try {
++      this.document.l10n?.translateFragment?.(pane);
++    } catch (error) {
++      // The cloned markup already carries the localized strings.
++    }
++    pane.addEventListener("click", () => {
++      this.#restoreTabFromPlaceholder(tab);
++    });
++    pane.addEventListener("keydown", event => {
++      if (
++        event.key === "Enter" ||
++        event.key === " " ||
++        event.key === "Spacebar"
++      ) {
++        event.preventDefault();
++        this.#restoreTabFromPlaceholder(tab);
++      }
++    });
++    host.appendChild(pane);
++    this._panePlaceholders.set(tab, pane);
++    return pane;
++  }
++
++  #updatePanePlaceholder(tab, show) {
++    if (!show) {
++      const existing = this._panePlaceholders.get(tab);
++      if (existing) {
++        existing.hidden = true;
++      }
++      return;
++    }
++    const pane = this.#ensurePanePlaceholder(tab);
++    if (!pane) {
++      return;
++    }
++    const { title, url } = this.#getPlaceholderText(tab);
++    const titleEl = pane.querySelector(
++      ".personal-suspend-placeholder-tab-title"
++    );
++    const urlEl = pane.querySelector(".personal-suspend-placeholder-url");
++    if (titleEl) {
++      titleEl.textContent = title;
++    }
++    if (urlEl) {
++      urlEl.textContent = url;
++    }
++    pane.hidden = false;
++  }
++
++  #removePanePlaceholder(tab) {
++    const pane = this._panePlaceholders.get(tab);
++    if (!pane) {
++      return;
++    }
++    pane.remove();
++    this._panePlaceholders.delete(tab);
++  }
++
+   #updatePlaceholder() {
+     const placeholder = this._placeholder;
+     if (!placeholder) {
+       return;
+     }
+     const tab = this.gBrowser.selectedTab;
+-    const shouldShow = Boolean(
++    const showFull = Boolean(
+       tab &&
+         tab.isConnected &&
+         !tab.splitview &&
+@@ -700,26 +856,44 @@ export class PersonalTabSuspensionManager {
+         tab.hasAttribute("pending") &&
+         this.keepSuspendedOnSelect
+     );
+-    if (!shouldShow) {
++    if (showFull) {
++      const { title, url } = this.#getPlaceholderText(tab);
++      if (this._placeholderTitle) {
++        this._placeholderTitle.textContent = title;
++      }
++      if (this._placeholderUrl) {
++        this._placeholderUrl.textContent = url;
++      }
++      placeholder.hidden = false;
++    } else {
+       placeholder.hidden = true;
++    }
++
++    const activeSplit =
++      this.keepSuspendedOnSelect && tab?.splitview ? tab.splitview : null;
++    if (!activeSplit) {
++      for (const pane of this._panePlaceholders.values()) {
++        pane.hidden = true;
++      }
+       return;
+     }
+-    const state = this._tabState.get(tab) || {};
+-    const url =
+-      state.url || getSuspendedTabURL(tab) || this.#getTabURL(tab);
+-    const title =
+-      state.title ||
+-      getSuspendedTabTitle(tab) ||
+-      tab.getAttribute("personal-suspended-title") ||
+-      tab.label ||
+-      url;
+-    if (this._placeholderTitle) {
+-      this._placeholderTitle.textContent = title;
++    const shown = new Set();
++    for (const splitTab of activeSplit.tabs) {
++      const showPane = Boolean(
++        splitTab?.isConnected &&
++          splitTab.hasAttribute(ATTR_TAB_SUSPENDED) &&
++          splitTab.hasAttribute("pending")
++      );
++      this.#updatePanePlaceholder(splitTab, showPane);
++      if (showPane) {
++        shown.add(splitTab);
++      }
+     }
+-    if (this._placeholderUrl) {
+-      this._placeholderUrl.textContent = url;
++    for (const [paneTab, pane] of this._panePlaceholders) {
++      if (!shown.has(paneTab)) {
++        pane.hidden = true;
++      }
+     }
+-    placeholder.hidden = false;
+   }
+ 
+   #hidePlaceholder() {
+diff --git a/browser/components/personal/content/personal-tabs.css b/browser/components/personal/content/personal-tabs.css
+index 2285b0ccd032..782b12a7ad92 100644
+--- a/browser/components/personal/content/personal-tabs.css
++++ b/browser/components/personal/content/personal-tabs.css
+@@ -130,7 +130,8 @@
+   position: relative;
+ }
+ 
+-#personal-tab-suspend-placeholder {
++#personal-tab-suspend-placeholder,
++.personal-tab-suspend-pane-placeholder {
+   position: absolute;
+   inset: 0;
+   z-index: 5;
+@@ -146,11 +147,17 @@
+   user-select: none;
+ }
+ 
+-#personal-tab-suspend-placeholder[hidden] {
++.personal-tab-suspend-pane-placeholder .personal-suspend-placeholder-card {
++  padding: 20px 24px;
++}
++
++#personal-tab-suspend-placeholder[hidden],
++.personal-tab-suspend-pane-placeholder[hidden] {
+   display: none !important;
+ }
+ 
+-#personal-tab-suspend-placeholder:focus-visible .personal-suspend-placeholder-card {
++#personal-tab-suspend-placeholder:focus-visible .personal-suspend-placeholder-card,
++.personal-tab-suspend-pane-placeholder:focus-visible .personal-suspend-placeholder-card {
+   outline: 2px solid AccentColor;
+   outline-offset: 4px;
+ }
+diff --git a/browser/components/sessionstore/SessionStore.sys.mjs b/browser/components/sessionstore/SessionStore.sys.mjs
+index ddaeaabd7229..2766daed6a8c 100644
+--- a/browser/components/sessionstore/SessionStore.sys.mjs
++++ b/browser/components/sessionstore/SessionStore.sys.mjs
+@@ -3539,9 +3539,6 @@ class _SessionStore {
+    */
+   #shouldKeepSuspendedTab(tab) {
+     try {
+-      if (tab.splitview) {
+-        return false;
+-      }
+       return (
+         tab.hasAttribute("personal-suspended") &&
+         Services.prefs.getBoolPref(
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 7cb92ca0b590..6e0997aa0ced 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -184,7 +184,7 @@ personal-nimbusfox-tab-suspend-allow-audio =
+     .description = Allow suspending tabs that are playing audio manually or by timer. Playback stops until the tab is restored. Firefox never unloads audio tabs on memory pressure.
+ personal-nimbusfox-tab-suspend-keep-on-select =
+     .label = Do not activate a tab when switching to it
+-    .description = When a suspended tab is selected, keep it unloaded and show a placeholder instead. Click the page to restore it. Split View tabs restore immediately without a placeholder.
++    .description = When a suspended tab is selected, keep it unloaded and show a placeholder instead. Click the page to restore it. In Split View the placeholder is shown in that tab's own pane.
+ personal-nimbusfox-tab-suspend-extra-heading = Advanced
+ personal-nimbusfox-tab-suspend-restore-scroll =
+     .label = Restore scroll position

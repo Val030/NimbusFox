@@ -1,0 +1,1017 @@
+From 7613eb1c8e15cc8969774cb5601cc0bc9251be25 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 16 Dec 2026 22:53:28 +0300
+Subject: [PATCH 015/158] Personal groups: fix numbering, overlay arrows,
+ resizable rail, top-bar font
+
+---
+ browser/app/profile/firefox.js                |   5 +
+ .../personal/content/personal-groups-ui.mjs   | 397 ++++++++++++++++--
+ .../personal/content/personal-groups.css      | 179 +++++++-
+ .../personal/content/personal-tab-groups.mjs  | 103 ++++-
+ .../preferences/config/accessibility.mjs      |  28 ++
+ .../components/preferences/preferences.xhtml  |   1 +
+ browser/locales/en-US/browser/personal.ftl    |  10 +
+ 7 files changed, 680 insertions(+), 43 deletions(-)
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index cf1a2392c553..96a3762334dd 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1218,6 +1218,11 @@ pref("browser.tabs.groups.saveHintShownCount", 0);
+ // removing the Tab Groups button
+ pref("browser.tabs.groups.removedHintShown", false);
+ 
++// Personal browser: horizontal tab groups.
++pref("browser.personal.groups.showCounts", true);
++pref("browser.personal.groups.railWidth", 0);
++pref("browser.personal.ui.fontSize", 0);
++
+ pref("browser.tabs.groups.smart.enabled", true);
+ 
+ pref("browser.tabs.notes.enabled", false);
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index a4f3c8c43795..8b170aa92cfe 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -14,6 +14,14 @@ const GROUP_COLORS = [
+ 
+ const MAX_GROUP_NAME_LENGTH = 40;
+ const MAX_CHIP_NAME_LENGTH = 14;
++const MIN_RAIL_WIDTH = 180;
++const MAX_RAIL_WIDTH = 480;
++const RAIL_MAX_VIEWPORT_RATIO = 0.46;
++const RAIL_KEYBOARD_STEP = 16;
++const CHIPS_WHEEL_MULTIPLIER = 2.5;
++const CHIPS_WHEEL_LINE_HEIGHT = 16;
++const CHIPS_PAGE_SCROLL_RATIO = 0.75;
++const DOUBLE_CLICK_MS = 350;
+ 
+ function truncateChipName(name) {
+   const chars = Array.from(name);
+@@ -82,6 +90,10 @@ export class PersonalGroupsUI {
+     this.dropdownPopup = null;
+     this.groupMenuPopup = null;
+     this.dialogBackdrop = null;
++    this.railResizer = null;
++    this._railPress = null;
++    this._lastResizerClick = null;
++    this._resizeObserver = null;
+     this._dropdownAnchor = null;
+     this._dropdownRect = null;
+     this._menuAnchor = null;
+@@ -98,9 +110,13 @@ export class PersonalGroupsUI {
+       return;
+     }
+     this.#insertPinnedRail();
++    this.#ensureResizer();
++    this.#installTabScrollboxElements();
+     this.#createPopups();
+     this.#attachGlobalListeners();
++    this.#attachResizeObserver();
+     this.render();
++    this.applyRailWidth();
+   }
+ 
+   scheduleUpdate() {
+@@ -180,10 +196,78 @@ export class PersonalGroupsUI {
+     this.#mountLayer(this.dropdownPopup, this.groupMenuPopup);
+   }
+ 
++  #ensureResizer() {
++    if (!this.rail || this.railResizer) {
++      return;
++    }
++    const resizer = h("div", {
++      class: "personal-groups-resizer",
++      role: "separator",
++      "aria-orientation": "vertical",
++      tabindex: "0",
++    });
++    l10nAttrs(resizer, "personal-groups-resize-handle", {
++      "aria-label":
++        "Resize group panel. Double-click to reset to automatic width.",
++    });
++    resizer.addEventListener("pointerdown", event =>
++      this.#onResizerPointerDown(event)
++    );
++    resizer.addEventListener("keydown", event =>
++      this.#onResizerKeyDown(event)
++    );
++    this.railResizer = resizer;
++  }
++
++  #installTabScrollboxElements() {
++    const arrow = document.getElementById("tabbrowser-arrowscrollbox");
++    if (!arrow) {
++      return;
++    }
++    arrow._getScrollableElements = () => {
++      const activeGroup = this.manager.activeGroup;
++      if (!activeGroup?.isConnected) {
++        return [];
++      }
++      return [
++        ...document.querySelectorAll("#tabbrowser-tabs .tabbrowser-tab"),
++      ].filter(
++        tab =>
++          tab.group === activeGroup &&
++          tab.isConnected &&
++          tab.getBoundingClientRect().width > 0.5
++      );
++    };
++    arrow.scrollbox?.dispatchEvent(new Event("scroll"));
++  }
++
++  #attachResizeObserver() {
++    if (typeof ResizeObserver !== "function") {
++      return;
++    }
++    this._resizeObserver = new ResizeObserver(() => {
++      this.#updateRailResizerAria();
++      this.#renderPinnedRail();
++      this.#queueScrollButtonsUpdate();
++    });
++    if (this.rail) {
++      this._resizeObserver.observe(this.rail);
++    }
++    const target = document.getElementById(
++      "TabsToolbar-customization-target"
++    );
++    if (target) {
++      this._resizeObserver.observe(target);
++    }
++  }
++
+   #attachGlobalListeners() {
+     this._handlers = {
+       mousedown: event => this.#onGlobalMouseDown(event),
+       keydown: event => this.#onGlobalKeyDown(event),
++      pointermove: event => this.#onResizerPointerMove(event),
++      pointerup: event => this.#onResizerPointerUp(event),
++      pointercancel: event => this.#onResizerPointerCancel(event),
+       resize: () => {
+         this.closePopups();
+         this.scheduleUpdate();
+@@ -192,6 +276,7 @@ export class PersonalGroupsUI {
+         // Only react to the window losing focus, not to focus moving between
+         // elements inside the window (blur in capture phase catches both).
+         if (event.target === window) {
++          this.#cancelRailDrag();
+           this.closePopups();
+         }
+       },
+@@ -223,6 +308,12 @@ export class PersonalGroupsUI {
+   }
+ 
+   #onGlobalKeyDown(event) {
++    if (event.key === "Escape" && this._railPress?.dragging) {
++      event.preventDefault();
++      event.stopPropagation();
++      this.#cancelRailDrag();
++      return;
++    }
+     if (event.key !== "Escape") {
+       return;
+     }
+@@ -258,27 +349,45 @@ export class PersonalGroupsUI {
+     chips.addEventListener("wheel", event => this.#onChipsWheel(event), {
+       passive: false,
+     });
++    const leftIcon = h("img", {
++      class: "personal-groups-scroll-icon",
++      src: "chrome://global/skin/icons/arrow-left.svg",
++      alt: "",
++      "aria-hidden": "true",
++    });
++    const rightIcon = h("img", {
++      class: "personal-groups-scroll-icon",
++      src: "chrome://global/skin/icons/arrow-right.svg",
++      alt: "",
++      "aria-hidden": "true",
++    });
+     const leftButton = l10nAttrs(
+-      h("button", {
+-        type: "button",
+-        class: "personal-groups-scroll-button personal-groups-scroll-left",
+-        title: "Scroll groups left",
+-        "aria-label": "Scroll groups left",
+-        hidden: true,
+-        text: "‹",
+-      }),
++      h(
++        "button",
++        {
++          type: "button",
++          class: "personal-groups-scroll-button personal-groups-scroll-left",
++          title: "Scroll groups left",
++          "aria-label": "Scroll groups left",
++          hidden: true,
++        },
++        [leftIcon]
++      ),
+       "personal-groups-scroll-left",
+       { title: "Scroll groups left", "aria-label": "Scroll groups left" }
+     );
+     const rightButton = l10nAttrs(
+-      h("button", {
+-        type: "button",
+-        class: "personal-groups-scroll-button personal-groups-scroll-right",
+-        title: "Scroll groups right",
+-        "aria-label": "Scroll groups right",
+-        hidden: true,
+-        text: "›",
+-      }),
++      h(
++        "button",
++        {
++          type: "button",
++          class: "personal-groups-scroll-button personal-groups-scroll-right",
++          title: "Scroll groups right",
++          "aria-label": "Scroll groups right",
++          hidden: true,
++        },
++        [rightIcon]
++      ),
+       "personal-groups-scroll-right",
+       { title: "Scroll groups right", "aria-label": "Scroll groups right" }
+     );
+@@ -310,9 +419,15 @@ export class PersonalGroupsUI {
+     this.chipsEl = chips;
+     this.scrollLeftButton = leftButton;
+     this.scrollRightButton = rightButton;
+-    this.rail.replaceChildren(leftButton, chips, rightButton, menuButton);
++    const strip = h(
++      "div",
++      { class: "personal-groups-strip" },
++      [chips, leftButton, rightButton]
++    );
++    this.rail.replaceChildren(strip, menuButton, this.railResizer);
+     this.#renderPinnedRail();
+     this.#queueScrollButtonsUpdate();
++    this.#updateRailResizerAria();
+   }
+ 
+   #scrollChips(direction) {
+@@ -320,10 +435,14 @@ export class PersonalGroupsUI {
+     if (!chips) {
+       return;
+     }
+-    const amount = Math.max(140, Math.round(chips.clientWidth * 0.7));
++    const amount = Math.max(
++      120,
++      Math.round(chips.clientWidth * CHIPS_PAGE_SCROLL_RATIO)
++    );
+     const rtl = getComputedStyle(chips).direction === "rtl";
+     const delta = (rtl ? -direction : direction) * amount;
+-    chips.scrollBy({ left: delta, behavior: "smooth" });
++    chips.scrollBy({ left: delta, behavior: "auto" });
++    this.#queueScrollButtonsUpdate();
+   }
+ 
+   #onChipsWheel(event) {
+@@ -339,7 +458,17 @@ export class PersonalGroupsUI {
+       return;
+     }
+     event.preventDefault();
+-    chips.scrollLeft += delta;
++    let unit = 1;
++    if (event.deltaMode === 1) {
++      unit = CHIPS_WHEEL_LINE_HEIGHT;
++    } else if (event.deltaMode === 2) {
++      unit = Math.max(chips.clientWidth, CHIPS_WHEEL_LINE_HEIGHT);
++    }
++    chips.scrollBy({
++      left: delta * unit * CHIPS_WHEEL_MULTIPLIER,
++      behavior: "auto",
++    });
++    this.#queueScrollButtonsUpdate();
+   }
+ 
+   #queueScrollButtonsUpdate() {
+@@ -355,15 +484,233 @@ export class PersonalGroupsUI {
+     }
+     const maxScroll = Math.max(0, chips.scrollWidth - chips.clientWidth);
+     const overflowing = maxScroll > 1;
+-    left.hidden = !overflowing;
+-    right.hidden = !overflowing;
+     if (!overflowing) {
++      left.hidden = true;
++      right.hidden = true;
++      left.disabled = true;
++      right.disabled = true;
+       return;
+     }
+     const rtl = getComputedStyle(chips).direction === "rtl";
+-    const position = rtl ? -chips.scrollLeft : chips.scrollLeft;
+-    left.disabled = position <= 1;
+-    right.disabled = position >= maxScroll - 1;
++    const position = Math.max(
++      0,
++      rtl ? -chips.scrollLeft : chips.scrollLeft
++    );
++    const atStart = position <= 1;
++    const atEnd = position >= maxScroll - 1;
++    left.hidden = atStart;
++    right.hidden = atEnd;
++    left.disabled = atStart;
++    right.disabled = atEnd;
++  }
++
++  #getMaxRailWidth() {
++    return Math.max(
++      MIN_RAIL_WIDTH,
++      Math.min(
++        MAX_RAIL_WIDTH,
++        Math.round(window.innerWidth * RAIL_MAX_VIEWPORT_RATIO)
++      )
++    );
++  }
++
++  #clampRailWidth(width) {
++    return Math.round(
++      Math.min(this.#getMaxRailWidth(), Math.max(MIN_RAIL_WIDTH, width))
++    );
++  }
++
++  #updateRailResizerAria() {
++    const resizer = this.railResizer;
++    if (!resizer || !this.rail) {
++      return;
++    }
++    const width = Math.round(this.rail.getBoundingClientRect().width);
++    const max = this.#getMaxRailWidth();
++    const min = Math.min(MIN_RAIL_WIDTH, width);
++    resizer.setAttribute("aria-valuemin", String(min));
++    resizer.setAttribute("aria-valuemax", String(max));
++    resizer.setAttribute(
++      "aria-valuenow",
++      String(Math.min(max, Math.max(min, width)))
++    );
++  }
++
++  applyRailWidth() {
++    if (!this.rail) {
++      return;
++    }
++    const stored = this.manager.railWidth;
++    const fixed = stored > 0;
++    if (fixed) {
++      const width = this.#clampRailWidth(stored);
++      this.rail.setAttribute("data-width-fixed", "true");
++      this.rail.style.setProperty(
++        "--personal-groups-rail-width",
++        `${width}px`
++      );
++    } else {
++      this.rail.removeAttribute("data-width-fixed");
++      this.rail.style.removeProperty("--personal-groups-rail-width");
++    }
++    this.#updateRailResizerAria();
++    this.#renderPinnedRail();
++    this.#queueScrollButtonsUpdate();
++  }
++
++  #resetRailWidth() {
++    this.manager.railWidth = 0;
++    this.applyRailWidth();
++  }
++
++  #onResizerPointerDown(event) {
++    if (event.button !== 0 || !this.rail || !this.railResizer) {
++      return;
++    }
++    event.preventDefault();
++    event.stopPropagation();
++    const now = performance.now();
++    const last = this._lastResizerClick;
++    if (
++      last &&
++      now - last.time < DOUBLE_CLICK_MS &&
++      Math.abs(event.clientX - last.x) < 5
++    ) {
++      this._lastResizerClick = null;
++      this._railPress = null;
++      this.railResizer.removeAttribute("data-active");
++      this.#resetRailWidth();
++      return;
++    }
++    this._lastResizerClick = null;
++    const rect = this.rail.getBoundingClientRect();
++    const direction = getComputedStyle(this.rail).direction;
++    this._railPress = {
++      pointerId: event.pointerId,
++      startX: event.clientX,
++      startWidth: rect.width,
++      rtl: direction === "rtl",
++      dragging: false,
++    };
++    this.railResizer.setAttribute("data-active", "true");
++    try {
++      this.railResizer.setPointerCapture(event.pointerId);
++    } catch (error) {
++      // Pointer capture may be unavailable for synthetic events.
++    }
++  }
++
++  #onResizerPointerMove(event) {
++    const press = this._railPress;
++    if (
++      !press ||
++      event.pointerId !== press.pointerId ||
++      !this.rail ||
++      !this.railResizer
++    ) {
++      return;
++    }
++    const delta = press.rtl
++      ? press.startX - event.clientX
++      : event.clientX - press.startX;
++    if (!press.dragging) {
++      if (Math.abs(delta) < 2) {
++        return;
++      }
++      press.dragging = true;
++      this.rail.setAttribute("data-resizing", "true");
++    }
++    const width = this.#clampRailWidth(press.startWidth + delta);
++    this.rail.setAttribute("data-width-fixed", "true");
++    this.rail.style.setProperty(
++      "--personal-groups-rail-width",
++      `${width}px`
++    );
++    this.#updateRailResizerAria();
++    this.#renderPinnedRail();
++    this.#queueScrollButtonsUpdate();
++    event.preventDefault();
++  }
++
++  #onResizerPointerUp(event) {
++    const press = this._railPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    this._railPress = null;
++    this.railResizer?.removeAttribute("data-active");
++    this.rail?.removeAttribute("data-resizing");
++    try {
++      this.railResizer?.releasePointerCapture(event.pointerId);
++    } catch (error) {
++      // Pointer capture may already be released.
++    }
++    if (press.dragging && this.rail) {
++      const value =
++        parseInt(
++          this.rail.style.getPropertyValue("--personal-groups-rail-width"),
++          10
++        ) || this.#clampRailWidth(press.startWidth);
++      this.manager.railWidth = value;
++      this.applyRailWidth();
++      return;
++    }
++    this._lastResizerClick = { time: performance.now(), x: event.clientX };
++  }
++
++  #onResizerPointerCancel(event) {
++    const press = this._railPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    this.#cancelRailDrag();
++  }
++
++  #cancelRailDrag() {
++    if (!this._railPress) {
++      return;
++    }
++    const press = this._railPress;
++    this._railPress = null;
++    this.railResizer?.removeAttribute("data-active");
++    this.rail?.removeAttribute("data-resizing");
++    try {
++      this.railResizer?.releasePointerCapture(press.pointerId);
++    } catch (error) {
++      // Pointer capture may already be released.
++    }
++    if (press.dragging) {
++      this.applyRailWidth();
++    }
++  }
++
++  #onResizerKeyDown(event) {
++    if (!this.rail || !this.railResizer) {
++      return;
++    }
++    const rtl = getComputedStyle(this.rail).direction === "rtl";
++    const current = this.rail.getBoundingClientRect().width;
++    let width = null;
++    switch (event.key) {
++      case "ArrowLeft":
++        width = current + (rtl ? RAIL_KEYBOARD_STEP : -RAIL_KEYBOARD_STEP);
++        break;
++      case "ArrowRight":
++        width = current + (rtl ? -RAIL_KEYBOARD_STEP : RAIL_KEYBOARD_STEP);
++        break;
++      case "Home":
++        width = MIN_RAIL_WIDTH;
++        break;
++      case "End":
++        width = this.#getMaxRailWidth();
++        break;
++      default:
++        return;
++    }
++    event.preventDefault();
++    event.stopPropagation();
++    this.manager.railWidth = this.#clampRailWidth(width);
++    this.applyRailWidth();
+   }
+ 
+   #renderPinnedRail() {
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 2a9c3c188d0f..5cf381c032f0 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -51,11 +51,16 @@
+     --panel-box-shadow,
+     var(--popup-box-shadow, 0 8px 28px rgba(0, 0, 0, 0.32))
+   );
++  --personal-arrow-surface: var(
++    --toolbox-background-color,
++    var(--personal-surface)
++  );
+ }
+ 
+ /* Horizontal chips rail mounted before the tab strip. */
+ 
+ #personal-groups-rail {
++  position: relative;
+   display: flex;
+   align-items: center;
+   align-self: stretch;
+@@ -65,14 +70,37 @@
+   max-width: min(46vw, 480px);
+   margin-inline: 4px 6px;
+   color: inherit;
++  font-size: var(--personal-ui-font-size, inherit);
+   -moz-window-dragging: no-drag;
+ }
+ 
++#personal-groups-rail[data-width-fixed] {
++  flex: 0 0 auto;
++  width: clamp(
++    180px,
++    var(--personal-groups-rail-width, 240px),
++    min(46vw, 480px)
++  );
++  max-width: none;
++}
++
++#personal-groups-rail[data-resizing] {
++  user-select: none;
++}
++
++.personal-groups-strip {
++  position: relative;
++  display: flex;
++  align-items: center;
++  flex: 1 1 auto;
++  min-width: 0;
++}
++
+ .personal-groups-chips {
+   display: flex;
+   align-items: center;
+   gap: 4px;
+-  flex: 0 1 auto;
++  flex: 1 1 auto;
+   min-width: 0;
+   padding: 2px 1px;
+   overflow-x: auto;
+@@ -86,7 +114,7 @@
+   gap: 6px;
+   flex: 0 0 auto;
+   min-width: 72px;
+-  max-width: 172px;
++  max-width: max(172px, 13.5em);
+   height: 26px;
+   padding: 0 9px;
+   border: 1px solid color-mix(in srgb, var(--personal-group-color) 48%, transparent);
+@@ -128,27 +156,57 @@
+ }
+ 
+ .personal-groups-scroll-button {
++  position: absolute;
++  top: 50%;
++  z-index: 2;
+   display: inline-flex;
+   align-items: center;
+   justify-content: center;
+   flex: 0 0 auto;
+-  width: 18px;
++  width: 22px;
+   height: 26px;
+   padding: 0;
+   border: 0;
+-  border-radius: 5px;
+-  background: transparent;
++  border-radius: 6px;
++  background-color: transparent;
+   color: inherit;
+   font: inherit;
+   font-size: 16px;
+   line-height: 1;
++  transform: translateY(-50%);
+   cursor: pointer;
+-  opacity: 0.8;
++  opacity: 0.86;
+   appearance: none;
+ }
+ 
++.personal-groups-scroll-left {
++  inset-inline-start: 0;
++  background-image: linear-gradient(
++    to right,
++    var(--personal-arrow-surface) 38%,
++    transparent
++  );
++}
++
++.personal-groups-scroll-right {
++  inset-inline-end: 0;
++  background-image: linear-gradient(
++    to left,
++    var(--personal-arrow-surface) 38%,
++    transparent
++  );
++}
++
++.personal-groups-scroll-icon {
++  width: 12px;
++  height: 12px;
++  -moz-context-properties: fill, fill-opacity;
++  fill: currentColor;
++  pointer-events: none;
++}
++
+ .personal-groups-scroll-button:hover:not(:disabled) {
+-  background: var(--personal-active);
++  background-color: var(--personal-hover);
+   opacity: 1;
+ }
+ 
+@@ -161,6 +219,113 @@
+   display: none !important;
+ }
+ 
++.personal-groups-resizer {
++  position: absolute;
++  inset-block: 0;
++  inset-inline-end: -5px;
++  z-index: 5;
++  width: 10px;
++  cursor: col-resize;
++  outline: none;
++  user-select: none;
++  -moz-window-dragging: no-drag;
++}
++
++.personal-groups-resizer::after {
++  content: "";
++  position: absolute;
++  inset-block: 15%;
++  inset-inline-start: 50%;
++  width: 2px;
++  margin-inline-start: -1px;
++  border-radius: 1px;
++  background: var(--personal-text);
++  opacity: 0;
++  transition: opacity 120ms ease;
++}
++
++.personal-groups-resizer:hover::after,
++.personal-groups-resizer:focus-visible::after,
++.personal-groups-resizer[data-active]::after {
++  opacity: 0.55;
++}
++
++.personal-groups-resizer[data-active]::after {
++  opacity: 0.8;
++}
++
++.personal-groups-resizer:focus-visible {
++  outline: 2px solid var(--focus-outline-color, #0061e0);
++  outline-offset: -1px;
++  border-radius: 5px;
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .personal-groups-resizer::after {
++    transition: none;
++  }
++}
++
++/* Top bar font size setting: tab labels match group chips. */
++
++#tabbrowser-tabs[orient="horizontal"] .tabbrowser-tab .tab-label {
++  font-size: var(--personal-ui-font-size, inherit);
++}
++
++/* Native tab-strip scroll arrows sit inside the strip and hide at the edges. */
++
++#tabbrowser-arrowscrollbox[orient="horizontal"] {
++  position: relative;
++}
++
++#tabbrowser-arrowscrollbox[orient="horizontal"]::part(overflow-start-indicator),
++#tabbrowser-arrowscrollbox[orient="horizontal"]::part(overflow-end-indicator) {
++  display: none;
++}
++
++#tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-up),
++#tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-down) {
++  position: absolute;
++  top: 0;
++  z-index: 4;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  box-sizing: border-box;
++  width: 24px;
++  height: 100%;
++  padding: 0;
++  margin: 0;
++  color: inherit;
++  background-color: transparent;
++  background-repeat: no-repeat;
++}
++
++#tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-up) {
++  inset-inline-start: 0;
++  background-image: linear-gradient(
++    to right,
++    var(--toolbox-background-color, var(--personal-surface, light-dark(#ffffff, #252428))) 30%,
++    transparent
++  );
++}
++
++#tabbrowser-arrowscrollbox[orient="horizontal"]::part(scrollbutton-down) {
++  inset-inline-end: 0;
++  background-image: linear-gradient(
++    to left,
++    var(--toolbox-background-color, var(--personal-surface, light-dark(#ffffff, #252428))) 30%,
++    transparent
++  );
++}
++
++#tabbrowser-arrowscrollbox[orient="horizontal"][scrolledtostart]::part(scrollbutton-up),
++#tabbrowser-arrowscrollbox[orient="horizontal"][scrolledtoend]::part(scrollbutton-down) {
++  visibility: hidden;
++  opacity: 0;
++  pointer-events: none;
++}
++
+ .personal-group-chip-active {
+   border-color: var(--personal-group-color);
+   background: color-mix(in srgb, var(--personal-group-color) 24%, transparent);
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 71174113c9ff..157500d7c444 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -14,6 +14,10 @@ const PERSONAL_MAIN_GROUP = "personal-main-group";
+ const PERSONAL_CLOUD = "personal-cloud";
+ const PERSONAL_CLOUD_ID = "personal-cloud-id";
+ const PREF_SHOW_COUNTS = "browser.personal.groups.showCounts";
++const PREF_RAIL_WIDTH = "browser.personal.groups.railWidth";
++const PREF_UI_FONT_SIZE = "browser.personal.ui.fontSize";
++const MIN_UI_FONT_SIZE = 10;
++const MAX_UI_FONT_SIZE = 16;
+ const DEFAULT_GROUP_LABEL = "Main";
+ const DEFAULT_GROUP_COLOR = "blue";
+ 
+@@ -29,6 +33,7 @@ class PersonalTabGroupsManager {
+     this._handlers = null;
+     this._localeObserver = null;
+     this._localeRefreshTimer = 0;
++    this._prefObserver = null;
+   }
+ 
+   get groups() {
+@@ -48,6 +53,35 @@ class PersonalTabGroupsManager {
+     this.ui?.scheduleUpdate();
+   }
+ 
++  get railWidth() {
++    try {
++      return Services.prefs.getIntPref(PREF_RAIL_WIDTH, 0);
++    } catch (error) {
++      return 0;
++    }
++  }
++
++  set railWidth(value) {
++    const width = Number(value);
++    if (Number.isFinite(width) && width > 0) {
++      Services.prefs.setIntPref(PREF_RAIL_WIDTH, Math.round(width));
++      return;
++    }
++    try {
++      Services.prefs.clearUserPref(PREF_RAIL_WIDTH);
++    } catch (error) {
++      // The pref is already at its default value.
++    }
++  }
++
++  get uiFontSize() {
++    try {
++      return Services.prefs.getIntPref(PREF_UI_FONT_SIZE, 0);
++    } catch (error) {
++      return 0;
++    }
++  }
++
+   isGroupActive(group) {
+     return group === this.activeGroup;
+   }
+@@ -95,19 +129,34 @@ class PersonalTabGroupsManager {
+         .map(group => this.getGroupLabel(group))
+         .filter(Boolean)
+     );
+-    let staticPrefix = null;
++    const firstName = await this.#formatL10nValue(
++      "personal-groups-new-name",
++      "Group 1",
++      { number: "1" }
++    );
++    const secondName = await this.#formatL10nValue(
++      "personal-groups-new-name",
++      "Group 2",
++      { number: "2" }
++    );
++    // A stale langpack may ship a template without the number placeholder.
++    // Detect that by formatting two numbers and only then append digits.
++    const staticLabel = firstName === secondName ? firstName : null;
+     for (let number = 1; number <= 999; number++) {
+-      const raw = await this.#formatL10nValue(
+-        "personal-groups-new-name",
+-        `Group ${number}`,
+-        { number: String(number) }
+-      );
+-      if (number === 1) {
+-        staticPrefix = raw;
+-      } else if (number === 2 && raw !== staticPrefix) {
+-        staticPrefix = null;
++      let candidate;
++      if (staticLabel) {
++        candidate = `${staticLabel} ${number}`;
++      } else if (number === 1) {
++        candidate = firstName;
++      } else if (number === 2) {
++        candidate = secondName;
++      } else {
++        candidate = await this.#formatL10nValue(
++          "personal-groups-new-name",
++          `Group ${number}`,
++          { number: String(number) }
++        );
+       }
+-      const candidate = staticPrefix ? `${staticPrefix} ${number}` : raw;
+       if (!used.has(candidate)) {
+         return candidate;
+       }
+@@ -121,6 +170,31 @@ class PersonalTabGroupsManager {
+     return "Group";
+   }
+ 
++  #applyUiFontSize() {
++    const size = this.uiFontSize;
++    const root = document.documentElement;
++    if (size >= MIN_UI_FONT_SIZE && size <= MAX_UI_FONT_SIZE) {
++      root.style.setProperty("--personal-ui-font-size", `${size}px`);
++    } else {
++      root.style.removeProperty("--personal-ui-font-size");
++    }
++  }
++
++  #attachPrefObserver() {
++    if (this._prefObserver) {
++      return;
++    }
++    this._prefObserver = (subject, topic, data) => {
++      if (data === PREF_UI_FONT_SIZE) {
++        this.#applyUiFontSize();
++      } else if (data === PREF_RAIL_WIDTH) {
++        this.ui?.applyRailWidth();
++      }
++    };
++    Services.prefs.addObserver(PREF_UI_FONT_SIZE, this._prefObserver);
++    Services.prefs.addObserver(PREF_RAIL_WIDTH, this._prefObserver);
++  }
++
+   #scheduleLocaleRefresh() {
+     if (this._localeRefreshTimer) {
+       clearTimeout(this._localeRefreshTimer);
+@@ -147,6 +221,8 @@ class PersonalTabGroupsManager {
+     this.#normalizeGroups();
+     this.ui = new PersonalGroupsUI(this);
+     this.ui.init();
++    this.#applyUiFontSize();
++    this.#attachPrefObserver();
+     this.#attachListeners();
+     if (!this._localeObserver) {
+       this._localeObserver = () => this.#scheduleLocaleRefresh();
+@@ -316,6 +392,11 @@ class PersonalTabGroupsManager {
+       );
+       this._localeObserver = null;
+     }
++    if (this._prefObserver) {
++      Services.prefs.removeObserver(PREF_UI_FONT_SIZE, this._prefObserver);
++      Services.prefs.removeObserver(PREF_RAIL_WIDTH, this._prefObserver);
++      this._prefObserver = null;
++    }
+     if (this._localeRefreshTimer) {
+       clearTimeout(this._localeRefreshTimer);
+       this._localeRefreshTimer = 0;
+diff --git a/browser/components/preferences/config/accessibility.mjs b/browser/components/preferences/config/accessibility.mjs
+index 1b9b856055cf..04dc959012af 100644
+--- a/browser/components/preferences/config/accessibility.mjs
++++ b/browser/components/preferences/config/accessibility.mjs
+@@ -13,6 +13,7 @@ Preferences.addAll([
+   { id: "accessibility.blockautorefresh", type: "bool" },
+   { id: "accessibility.tabfocus", type: "int" },
+   { id: "browser.display.document_color_use", type: "int" },
++  { id: "browser.personal.ui.fontSize", type: "int" },
+   { id: "font.language.group", type: "string" },
+   { id: "browser.zoom.full", type: "bool" },
+   { id: "general.autoScroll", type: "bool" },
+@@ -460,6 +461,28 @@ Preferences.addSetting({
+     ),
+ });
+ 
++const PERSONAL_UI_FONT_SIZES = [10, 11, 12, 13, 14, 15, 16];
++
++Preferences.addSetting({
++  id: "personalTopBarFontSize",
++  pref: "browser.personal.ui.fontSize",
++  getControlConfig(config) {
++    return {
++      ...config,
++      options: [
++        {
++          value: 0,
++          l10nId: "personal-preferences-topbar-font-default",
++        },
++        ...PERSONAL_UI_FONT_SIZES.map(size => ({
++          value: size,
++          controlAttrs: { label: String(size) },
++        })),
++      ],
++    };
++  },
++});
++
+ Preferences.addSetting({
+   id: "contrastControlSettings",
+   pref: "browser.display.document_color_use",
+@@ -525,6 +548,11 @@ SettingGroupManager.registerGroups({
+         l10nId: "preferences-fonts-size",
+         control: "moz-select",
+       },
++      {
++        id: "personalTopBarFontSize",
++        l10nId: "personal-preferences-topbar-font",
++        control: "moz-select",
++      },
+       {
+         id: "advancedFonts",
+         l10nId: "preferences-fonts-advanced-settings",
+diff --git a/browser/components/preferences/preferences.xhtml b/browser/components/preferences/preferences.xhtml
+index cfe5c2bb73a4..789058f68f68 100644
+--- a/browser/components/preferences/preferences.xhtml
++++ b/browser/components/preferences/preferences.xhtml
+@@ -32,6 +32,7 @@
+ 
+   <link rel="localization" href="branding/brand.ftl"/>
+   <link rel="localization" href="browser/browser.ftl"/>
++  <link rel="localization" href="browser/personal.ftl"/>
+     <!-- Used by fontbuilder.js -->
+   <link rel="localization" href="browser/preferences/fonts.ftl"/>
+   <link rel="localization" href="browser/preferences/moreFromMozilla.ftl"/>
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index e701dbd834b1..14d059cc981d 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -74,3 +74,13 @@ personal-groups-scroll-right =
+ personal-groups-color-red =
+     .title = Red
+     .aria-label = Red
++personal-groups-resize-handle =
++    .aria-label = Resize group panel. Double-click to reset to automatic width.
++
++## Personal browser: preferences
++
++personal-preferences-topbar-font =
++    .label = Top bar font size
++    .description = Tabs and tab groups
++personal-preferences-topbar-font-default =
++    .label = Default

@@ -1,0 +1,2917 @@
+From b7489a43874168418e8f5028a46f87202ecd3ba9 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 18 Dec 2026 21:23:05 +0300
+Subject: [PATCH 034/158] Add container-bound groups, private tabs and synced
+ group order
+
+---
+ .../base/content/appmenu-viewcache.inc.xhtml  |   4 +
+ .../base/content/browser-context.inc.xhtml    |   5 +
+ .../base/content/browser-menubar.inc.xhtml    |   3 +
+ browser/base/content/browser-sets.inc.xhtml   |   1 +
+ browser/base/content/browser-sets.js          |   5 +
+ browser/base/content/main-popupset.inc.xhtml  |  12 +
+ .../CustomizableWidgets.sys.mjs               |  11 +
+ .../personal/content/personal-containers.mjs  | 179 ++++
+ .../personal/content/personal-groups-ui.mjs   | 369 +++++++-
+ .../personal/content/personal-groups.css      |  77 ++
+ .../content/personal-private-tabs.mjs         | 637 ++++++++++++++
+ .../personal/content/personal-sync-engine.mjs |  18 +-
+ .../personal/content/personal-sync-groups.mjs |  65 +-
+ .../personal/content/personal-sync.mjs        |  24 +-
+ .../personal/content/personal-tab-groups.mjs  | 790 +++++++++++++++++-
+ browser/components/personal/jar.mn            |   2 +
+ .../sessionstore/TabGroupState.sys.mjs        |   6 +
+ .../components/tabbrowser/Tabbrowser.sys.mjs  |   3 +
+ browser/locales/en-US/browser/personal.ftl    |  32 +
+ 19 files changed, 2206 insertions(+), 37 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-containers.mjs
+ create mode 100644 browser/components/personal/content/personal-private-tabs.mjs
+
+diff --git a/browser/base/content/appmenu-viewcache.inc.xhtml b/browser/base/content/appmenu-viewcache.inc.xhtml
+index 4766fb5ca536..bf9035588db9 100644
+--- a/browser/base/content/appmenu-viewcache.inc.xhtml
++++ b/browser/base/content/appmenu-viewcache.inc.xhtml
+@@ -110,6 +110,10 @@
+                      class="subviewbutton"
+                      data-l10n-id="appmenuitem-new-classic-window"
+                      command="Tools:ClassicWindow"/>
++      <toolbarbutton id="appMenu-new-private-tab-button"
++                     class="subviewbutton"
++                     data-l10n-id="personal-appmenuitem-new-private-tab"
++                     command="Personal:NewPrivateTab"/>
+       <toolbarbutton id="appMenu-new-private-window-button2"
+                      class="subviewbutton"
+                      data-l10n-id="appmenuitem-new-private-window"
+diff --git a/browser/base/content/browser-context.inc.xhtml b/browser/base/content/browser-context.inc.xhtml
+index 3b1e292a8e48..aeaa18802d6a 100644
+--- a/browser/base/content/browser-context.inc.xhtml
++++ b/browser/base/content/browser-context.inc.xhtml
+@@ -87,6 +87,11 @@
+                 data-l10n-id="main-context-menu-open-link-new-tab"
+                 data-usercontextid="0"
+                 />
++      <menuitem id="openLinkInPrivateTab"
++                class="context-menu-open-link"
++                data-l10n-id="personal-context-open-link-private-tab"
++                data-usercontextid="65535"
++                />
+       <menuitem id="context-openlinkinsplitview"
+                 class="context-menu-open-link"
+                 data-l10n-id="main-context-menu-open-link-split-view"
+diff --git a/browser/base/content/browser-menubar.inc.xhtml b/browser/base/content/browser-menubar.inc.xhtml
+index 13494ad74152..bbb7092bd481 100644
+--- a/browser/base/content/browser-menubar.inc.xhtml
++++ b/browser/base/content/browser-menubar.inc.xhtml
+@@ -22,6 +22,9 @@
+       <menuitem id="menu_newClassicWindow"
+                 command="Tools:ClassicWindow"
+                 data-l10n-id="menu-file-new-classic-window"/>
++      <menuitem id="menu_newPrivateTab"
++                command="Personal:NewPrivateTab"
++                data-l10n-id="personal-menu-file-new-private-tab"/>
+       <menuitem id="menu_newPrivateWindow"
+                 command="Tools:PrivateBrowsing"
+                 key="key_privatebrowsing" data-l10n-id="menu-file-new-private-window"/>
+diff --git a/browser/base/content/browser-sets.inc.xhtml b/browser/base/content/browser-sets.inc.xhtml
+index 01ae38c20c9c..60797935d830 100644
+--- a/browser/base/content/browser-sets.inc.xhtml
++++ b/browser/base/content/browser-sets.inc.xhtml
+@@ -112,6 +112,7 @@
+     <command id="Tools:ClassicWindow" />
+     <command id="Tools:Sanitize" />
+     <command id="Tools:PrivateBrowsing" />
++    <command id="Personal:NewPrivateTab" />
+     <command id="Browser:Screenshot" />
+     <command id="History:UndoCloseTab" data-l10n-args='{"tabCount": 1}' />
+     <command id="History:UndoCloseWindow" />
+diff --git a/browser/base/content/browser-sets.js b/browser/base/content/browser-sets.js
+index f29d8b168a2a..4a595aae8747 100644
+--- a/browser/base/content/browser-sets.js
++++ b/browser/base/content/browser-sets.js
+@@ -334,6 +334,11 @@ document.addEventListener(
+           case "Tools:PrivateBrowsing":
+             OpenBrowserWindow({ private: true });
+             break;
++          case "Personal:NewPrivateTab":
++            window.PersonalTabGroups?.privateTabs?.openNewPrivateTabFromCommand(
++              event
++            );
++            break;
+           case "Browser:Screenshot":
+             ScreenshotsUtils.notify(window, "Shortcut");
+             break;
+diff --git a/browser/base/content/main-popupset.inc.xhtml b/browser/base/content/main-popupset.inc.xhtml
+index 6a85fbd76634..35ed71bc7a36 100644
+--- a/browser/base/content/main-popupset.inc.xhtml
++++ b/browser/base/content/main-popupset.inc.xhtml
+@@ -7,6 +7,9 @@
+ 
+   <menupopup id="tabContextMenu" accesskey-conflicts-bug="2073890">
+     <menuitem id="context_openANewTab" data-lazy-l10n-id="tab-context-new-tab-open"/>
++    <menuitem id="context_openNewPrivateTab" command="Personal:NewPrivateTab" data-l10n-id="personal-tab-context-new-private-tab"/>
++    <menuitem id="context_openNewPrivateWindow" command="Tools:PrivateBrowsing" data-l10n-id="personal-tab-context-new-private-window"/>
++    <menuseparator id="context_openPrivateSeparator"/>
+     <menuitem id="context_moveTabToNewGroup"
+       data-lazy-l10n-id="tab-context-move-tab-to-new-group"
+       data-l10n-args='{"tabCount": 1}'
+@@ -79,6 +82,7 @@
+               data-alt-l10n-id="tab-context-unload-tabs"/>
+     <menuitem id="context_duplicateTab" data-lazy-l10n-id="duplicate-tab" data-alt-l10n-id="duplicate-tab2"/>
+     <menuitem id="context_duplicateTabs" data-lazy-l10n-id="duplicate-tabs" data-alt-l10n-id="duplicate-tabs2"/>
++    <menuitem id="context_togglePrivateTab" data-l10n-id="personal-tab-context-toggle-private" data-l10n-args='{"isPrivate": false}'/>
+     <menuseparator id="context_tabStateSeparator"/>
+     <menu id="context_askChat"/>
+     <!-- Flat "Summarize with AI" item used by the alternate tab context menu layout
+@@ -718,6 +722,14 @@
+               contexttype="tabbar"
+               command="cmd_newNavigatorTab"
+               data-lazy-l10n-id="toolbar-context-menu-new-tab"/>
++    <menuitem id="toolbar-context-openANewPrivateTab"
++              contexttype="tabbar"
++              command="Personal:NewPrivateTab"
++              data-l10n-id="personal-toolbar-context-new-private-tab"/>
++    <menuitem id="toolbar-context-openANewPrivateWindow"
++              contexttype="tabbar"
++              command="Tools:PrivateBrowsing"
++              data-l10n-id="personal-toolbar-context-new-private-window"/>
+     <menuseparator id="toolbarNavigatorItemsMenuSeparator"/>
+     <menuitem id="toolbar-context-reloadSelectedTab"
+               contexttype="tabbar"
+diff --git a/browser/components/customizableui/CustomizableWidgets.sys.mjs b/browser/components/customizableui/CustomizableWidgets.sys.mjs
+index 3df47e912108..2dca5e53e6e3 100644
+--- a/browser/components/customizableui/CustomizableWidgets.sys.mjs
++++ b/browser/components/customizableui/CustomizableWidgets.sys.mjs
+@@ -1114,6 +1114,17 @@ if (PrivateBrowsingUtils.enabled) {
+       win.OpenBrowserWindow({ private: true });
+     },
+   });
++  CustomizableWidgets.push({
++    id: "personal-new-private-tab-button",
++    l10nId: "personal-toolbar-button-new-private-tab",
++    showInPrivateBrowsing: false,
++    onCommand(e) {
++      let win = e.target.documentGlobal;
++      win.PersonalTabGroups?.privateTabs?.openNewPrivateTab({
++        focusUrlBar: true,
++      });
++    },
++  });
+ }
+ 
+ if (Services.prefs.getBoolPref("browser.toolbars.tab-groups.enabled", false)) {
+diff --git a/browser/components/personal/content/personal-containers.mjs b/browser/components/personal/content/personal-containers.mjs
+new file mode 100644
+index 000000000000..59f7206af776
+--- /dev/null
++++ b/browser/components/personal/content/personal-containers.mjs
+@@ -0,0 +1,179 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++const lazy = {};
++
++ChromeUtils.defineESModuleGetters(lazy, {
++  ContextualIdentityService:
++    "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
++});
++
++// Reserved userContextId for private tabs. Public container ids are allocated
++// sequentially by the containers store starting at 1, while the store's own
++// private identities live near the top of the uint32 range. 65535 leaves both
++// ranges untouched and is never returned by getPublicIdentities().
++export const PRIVATE_CONTAINER_ID = 65535;
++export const ATTR_PRIVATE_TAB = "personal-private";
++export const ATTR_GROUP_CONTAINER = "personal-container-id";
++
++export const GROUP_COLORS = new Set([
++  "blue",
++  "purple",
++  "cyan",
++  "orange",
++  "yellow",
++  "pink",
++  "green",
++  "gray",
++  "red",
++]);
++
++export function toContainerId(value) {
++  const id = Number(value);
++  if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) {
++    return 0;
++  }
++  return id === PRIVATE_CONTAINER_ID ? 0 : id;
++}
++
++export function getPublicContainers() {
++  try {
++    return lazy.ContextualIdentityService.getPublicIdentities().filter(
++      identity =>
++        identity &&
++        Number.isInteger(identity.userContextId) &&
++        identity.userContextId > 0 &&
++        identity.userContextId !== PRIVATE_CONTAINER_ID
++    );
++  } catch (error) {
++    return [];
++  }
++}
++
++export function getPublicContainer(id) {
++  const containerId = toContainerId(id);
++  if (!containerId) {
++    return null;
++  }
++  try {
++    const identity =
++      lazy.ContextualIdentityService.getPublicIdentityFromId(containerId);
++    if (!identity || identity.public === false) {
++      return null;
++    }
++    return identity;
++  } catch (error) {
++    return null;
++  }
++}
++
++export function isPublicContainerId(id) {
++  return Boolean(getPublicContainer(id));
++}
++
++export function getContainerLabel(id) {
++  const containerId = toContainerId(id);
++  if (!containerId) {
++    return "";
++  }
++  try {
++    const container = getPublicContainer(containerId);
++    if (container?.name) {
++      return String(container.name);
++    }
++    return (
++      lazy.ContextualIdentityService.getUserContextLabel(containerId) || ""
++    );
++  } catch (error) {
++    return "";
++  }
++}
++
++export function getContainerColor(id) {
++  let color = "";
++  try {
++    color = getPublicContainer(id)?.color || "";
++  } catch (error) {
++    color = "";
++  }
++  return GROUP_COLORS.has(color) ? color : "blue";
++}
++
++export function getTabUserContextId(tab) {
++  if (!tab) {
++    return 0;
++  }
++  const direct = Number(tab.userContextId);
++  if (Number.isInteger(direct) && direct > 0) {
++    return direct;
++  }
++  const attr = Number(tab.getAttribute?.("usercontextid") || 0);
++  return Number.isInteger(attr) && attr > 0 ? attr : 0;
++}
++
++export function isPrivateTab(tab) {
++  if (!tab) {
++    return false;
++  }
++  return (
++    tab.hasAttribute?.(ATTR_PRIVATE_TAB) ||
++    getTabUserContextId(tab) === PRIVATE_CONTAINER_ID
++  );
++}
++
++export function isPrivateContainerTab(tab) {
++  return getTabUserContextId(tab) === PRIVATE_CONTAINER_ID;
++}
++
++export function isPrivateBrowser(browser) {
++  if (!browser) {
++    return false;
++  }
++  const contextId = Number(
++    browser.getAttribute?.("usercontextid") || browser.userContextId || 0
++  );
++  return contextId === PRIVATE_CONTAINER_ID;
++}
++
++export function getTabContainerId(tab) {
++  if (isPrivateTab(tab)) {
++    return PRIVATE_CONTAINER_ID;
++  }
++  return getTabUserContextId(tab);
++}
++
++export function markPrivateTab(tab) {
++  if (!tab) {
++    return;
++  }
++  tab.setAttribute(ATTR_PRIVATE_TAB, "true");
++}
++
++export function unmarkPrivateTab(tab) {
++  tab?.removeAttribute?.(ATTR_PRIVATE_TAB);
++}
++
++export function getGroupContainerId(group) {
++  if (!group) {
++    return 0;
++  }
++  return toContainerId(group.getAttribute?.(ATTR_GROUP_CONTAINER));
++}
++
++export function setGroupContainerId(group, id) {
++  if (!group) {
++    return;
++  }
++  const containerId = toContainerId(id);
++  if (containerId) {
++    group.setAttribute(ATTR_GROUP_CONTAINER, String(containerId));
++  } else {
++    group.removeAttribute(ATTR_GROUP_CONTAINER);
++  }
++}
++
++export function isValidContainerGroup(group) {
++  const containerId = getGroupContainerId(group);
++  return Boolean(containerId && isPublicContainerId(containerId));
++}
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index cb0e3238ccce..51c07c877605 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -1,3 +1,5 @@
++import { getPublicContainers } from "chrome://browser/content/personal/personal-containers.mjs";
++
+ const XHTML_NS = "http://www.w3.org/1999/xhtml";
+ 
+ const GROUP_COLORS = [
+@@ -24,6 +26,7 @@ const CHIPS_PAGE_SCROLL_RATIO = 0.75;
+ const DOUBLE_CLICK_MS = 350;
+ const RESIZER_DRAG_THRESHOLD = 4;
+ const PINNED_DRAG_THRESHOLD = 4;
++const CHIP_DRAG_THRESHOLD = 5;
+ 
+ function truncateChipName(name) {
+   const chars = Array.from(name);
+@@ -98,6 +101,9 @@ export class PersonalGroupsUI {
+     this.railResizer = null;
+     this._railPress = null;
+     this._pinnedPress = null;
++    this._chipPress = null;
++    this._chipSuppressClick = null;
++    this._chipRenderDeferred = false;
+     this._pinnedSuppressClick = null;
+     this._lastResizerClick = null;
+     this._resizeObserver = null;
+@@ -293,17 +299,21 @@ export class PersonalGroupsUI {
+       pointermove: event => {
+         this.#onResizerPointerMove(event);
+         this.#onPinnedPointerMove(event);
++        this.#onChipPointerMove(event);
+       },
+       pointerup: event => {
+         this.#onResizerPointerUp(event);
+         this.#onPinnedPointerUp(event);
++        this.#onChipPointerUp(event);
+       },
+       pointercancel: event => {
+         this.#onResizerPointerCancel(event);
+         this.#onPinnedPointerCancel(event);
++        this.#onChipPointerCancel(event);
+       },
+       resize: () => {
+         this.#cancelPinnedDrag();
++        this.#cancelChipDrag();
+         this.#updateRailMaxWidth();
+         if (!this._railPress) {
+           this.#applyRailCap();
+@@ -313,6 +323,7 @@ export class PersonalGroupsUI {
+       },
+       uidensitychanged: () => {
+         this.#cancelPinnedDrag();
++        this.#cancelChipDrag();
+         this.#updateRailMaxWidth();
+         if (!this._railPress) {
+           this.#applyRailCap();
+@@ -327,6 +338,7 @@ export class PersonalGroupsUI {
+         if (event.target === window) {
+           this.#cancelRailDrag();
+           this.#cancelPinnedDrag();
++          this.#cancelChipDrag();
+           this.closePopups();
+         }
+       },
+@@ -358,6 +370,12 @@ export class PersonalGroupsUI {
+   }
+ 
+   #onGlobalKeyDown(event) {
++    if (event.key === "Escape" && this._chipPress?.dragging) {
++      event.preventDefault();
++      event.stopPropagation();
++      this.#cancelChipDrag();
++      return;
++    }
+     if (event.key === "Escape" && this._pinnedPress?.dragging) {
+       event.preventDefault();
+       event.stopPropagation();
+@@ -389,6 +407,10 @@ export class PersonalGroupsUI {
+     if (!this.rail) {
+       return;
+     }
++    if (this._chipPress?.dragging) {
++      this._chipRenderDeferred = true;
++      return;
++    }
+     const previousScrollLeft = this.chipsEl?.isConnected
+       ? this.chipsEl.scrollLeft
+       : 0;
+@@ -1312,6 +1334,188 @@ export class PersonalGroupsUI {
+     });
+   }
+ 
++  #onChipPointerDown(event, chip, group) {
++    if (event.button !== 0 || !group?.isConnected) {
++      return;
++    }
++    if (this._chipPress) {
++      this.#cancelChipDrag();
++    }
++    this._chipPress = {
++      pointerId: event.pointerId,
++      chip,
++      group,
++      startX: event.clientX,
++      startY: event.clientY,
++      dragging: false,
++      targetChip: null,
++      targetGroup: null,
++      before: true,
++    };
++  }
++
++  #onChipPointerMove(event) {
++    const press = this._chipPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    if (!press.chip?.isConnected) {
++      this.#cancelChipDrag();
++      return;
++    }
++    if (!press.dragging) {
++      const dx = event.clientX - press.startX;
++      const dy = event.clientY - press.startY;
++      if (Math.hypot(dx, dy) < CHIP_DRAG_THRESHOLD) {
++        return;
++      }
++      press.dragging = true;
++      press.chip.classList.add("personal-group-chip-dragging");
++      this.rail?.setAttribute("data-group-dragging", "true");
++      try {
++        press.chip.setPointerCapture(press.pointerId);
++      } catch (error) {
++        // Pointer capture may be unavailable for synthetic events.
++      }
++    }
++    this.#updateChipDropTarget(press, event.clientX);
++    event.preventDefault();
++  }
++
++  #updateChipDropTarget(press, clientX) {
++    const chips = [
++      ...(this.chipsEl?.querySelectorAll(".personal-group-chip") || []),
++    ].filter(chip => chip !== press.chip && chip.isConnected);
++    let targetChip = null;
++    let before = true;
++    if (chips.length) {
++      const rtl = getComputedStyle(this.chipsEl).direction === "rtl";
++      const position = rtl ? -clientX : clientX;
++      for (const chip of chips) {
++        const rect = chip.getBoundingClientRect();
++        const center = rtl
++          ? -(rect.left + rect.width / 2)
++          : rect.left + rect.width / 2;
++        if (position < center) {
++          targetChip = chip;
++          before = true;
++          break;
++        }
++      }
++      if (!targetChip) {
++        targetChip = chips.at(-1);
++        before = false;
++      }
++    }
++    const targetGroup =
++      [...this.manager.groups].find(
++        group => group.id === targetChip?.dataset.groupId
++      ) || null;
++    if (
++      targetGroup === press.targetGroup &&
++      targetChip === press.targetChip &&
++      before === press.before
++    ) {
++      return;
++    }
++    this.#clearChipDropIndicators();
++    press.targetChip = targetChip;
++    press.targetGroup = targetGroup;
++    press.before = before;
++    if (targetChip && targetGroup && targetGroup !== press.group) {
++      targetChip.classList.add(
++        before
++          ? "personal-group-chip-drop-before"
++          : "personal-group-chip-drop-after"
++      );
++    }
++  }
++
++  #onChipPointerUp(event) {
++    const press = this._chipPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    this._chipPress = null;
++    const wasDragging = press.dragging;
++    const targetGroup = press.targetGroup;
++    const before = press.before;
++    this.#clearChipDropState(press);
++    if (!wasDragging) {
++      return;
++    }
++    this._chipSuppressClick = press.group;
++    window.setTimeout(() => {
++      if (this._chipSuppressClick === press.group) {
++        this._chipSuppressClick = null;
++      }
++    }, 0);
++    event.preventDefault();
++    event.stopPropagation();
++    if (targetGroup?.isConnected && targetGroup !== press.group) {
++      this.manager.reorderGroup(press.group, targetGroup, { before });
++    }
++    this.#resumeDeferredChipRender();
++  }
++
++  #onChipPointerCancel(event) {
++    const press = this._chipPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    this.#cancelChipDrag();
++  }
++
++  #cancelChipDrag() {
++    const press = this._chipPress;
++    if (!press) {
++      return;
++    }
++    this._chipPress = null;
++    const wasDragging = press.dragging;
++    this.#clearChipDropState(press);
++    if (wasDragging) {
++      this._chipSuppressClick = press.group;
++      window.setTimeout(() => {
++        if (this._chipSuppressClick === press.group) {
++          this._chipSuppressClick = null;
++        }
++      }, 0);
++      this.#resumeDeferredChipRender();
++    }
++  }
++
++  #clearChipDropState(press) {
++    press.chip?.classList.remove("personal-group-chip-dragging");
++    this.rail?.removeAttribute("data-group-dragging");
++    this.#clearChipDropIndicators();
++    if (press.dragging) {
++      try {
++        press.chip?.releasePointerCapture?.(press.pointerId);
++      } catch (error) {
++        // Pointer capture may already be released.
++      }
++    }
++  }
++
++  #clearChipDropIndicators() {
++    for (const el of this.chipsEl?.querySelectorAll(
++      ".personal-group-chip-drop-before, .personal-group-chip-drop-after"
++    ) || []) {
++      el.classList.remove(
++        "personal-group-chip-drop-before",
++        "personal-group-chip-drop-after"
++      );
++    }
++  }
++
++  #resumeDeferredChipRender() {
++    if (this._chipRenderDeferred) {
++      this._chipRenderDeferred = false;
++      this.scheduleUpdate();
++    }
++  }
++
+   #createChip(group) {
+     const name = this.manager.getGroupLabel(group);
+     const count = this.manager.getTabCount(group);
+@@ -1369,7 +1573,16 @@ export class PersonalGroupsUI {
+         ])
+       );
+     }
++    chip.addEventListener("pointerdown", event =>
++      this.#onChipPointerDown(event, chip, group)
++    );
+     chip.addEventListener("click", event => {
++      if (this._chipSuppressClick === group) {
++        this._chipSuppressClick = null;
++        event.preventDefault();
++        event.stopPropagation();
++        return;
++      }
+       if (event.button !== 0) {
+         return;
+       }
+@@ -1514,6 +1727,12 @@ export class PersonalGroupsUI {
+     popup.append(newButton);
+   }
+ 
++  #containerDisplayName(containerId) {
++    return (
++      this.manager.getContainerName(containerId) || `Container ${containerId}`
++    );
++  }
++
+   #createDropdownRow(group) {
+     const name = this.manager.getGroupLabel(group);
+     const count = this.manager.getTabCount(group);
+@@ -1530,6 +1749,16 @@ export class PersonalGroupsUI {
+     });
+     dot.style.setProperty("--personal-group-color", groupColorValue(group.color));
+     row.append(dot, h("span", { class: "personal-group-row-name", text: name }));
++    if (this.manager.isContainerGroup(group)) {
++      const containerId = this.manager.getGroupContainerId(group);
++      const containerName = this.#containerDisplayName(containerId);
++      const badge = h("span", { class: "personal-group-row-container" }, [
++        h("span", { text: containerName }),
++      ]);
++      badge.setAttribute("data-l10n-id", "personal-groups-container-badge");
++      badge.setAttribute("data-l10n-args", JSON.stringify({ name: containerName }));
++      row.append(badge);
++    }
+     row.append(
+       h("span", {
+         class: "personal-group-row-count",
+@@ -1759,12 +1988,50 @@ export class PersonalGroupsUI {
+       return;
+     }
+ 
++    if (this.manager.isContainerGroup(group)) {
++      const containerId = this.manager.getGroupContainerId(group);
++      const containerName = this.#containerDisplayName(containerId);
++      const status = h("div", { class: "personal-popup-group-container" }, [
++        h("span", { text: containerName }),
++      ]);
++      status.setAttribute("data-l10n-id", "personal-groups-container-status");
++      status.setAttribute("data-l10n-args", JSON.stringify({ name: containerName }));
++      popup.append(status);
++    }
+     popup.append(
+       this.#createMenuItem("personal-groups-menu-rename", "Rename", () => {
+         this.closePopups();
+         this.openRenameDialog(group);
+       })
+     );
++    {
++      const orderedGroups = [...this.manager.groups];
++      const index = orderedGroups.indexOf(group);
++      if (index > 0) {
++        popup.append(
++          this.#createMenuItem(
++            "personal-groups-menu-move-left",
++            "Move group left",
++            () => {
++              this.closePopups();
++              this.manager.moveGroupByDirection(group, "left");
++            }
++          )
++        );
++      }
++      if (index !== -1 && index < orderedGroups.length - 1) {
++        popup.append(
++          this.#createMenuItem(
++            "personal-groups-menu-move-right",
++            "Move group right",
++            () => {
++              this.closePopups();
++              this.manager.moveGroupByDirection(group, "right");
++            }
++          )
++        );
++      }
++    }
+     popup.append(
+       this.#createMenuItem("personal-groups-menu-move", "Move tabs to…", () => {
+         const targets = this.manager.groups.filter(
+@@ -1966,7 +2233,7 @@ export class PersonalGroupsUI {
+   }
+ 
+   #requestCloudToggle(group) {
+-    if (!group?.isConnected) {
++    if (!group?.isConnected || this.manager.isContainerGroup(group)) {
+       return;
+     }
+     this.closePopups();
+@@ -2214,6 +2481,38 @@ export class PersonalGroupsUI {
+     input.select();
+   }
+ 
++  #confirmContainerChange(group, targetContainer, onConfirm) {
++    if (!group?.isConnected) {
++      return;
++    }
++    if (targetContainer > 0) {
++      const name = this.#containerDisplayName(targetContainer);
++      this.openConfirmDialog({
++        titleId: "personal-groups-dialog-container-title",
++        titleFallback: "Bind group to container?",
++        messageId: "personal-groups-dialog-container-bind-message",
++        messageFallback: `Tabs in this group will be reopened in container “${name}”. Cookies and sessions are not transferred. The group will stay local and won't be synced.`,
++        messageArgs: { name },
++        confirmId: "personal-groups-dialog-container-bind-confirm",
++        confirmFallback: "Bind container",
++        confirmStyle: "primary",
++        onConfirm,
++      });
++      return;
++    }
++    this.openConfirmDialog({
++      titleId: "personal-groups-dialog-container-unbind-title",
++      titleFallback: "Remove container from group?",
++      messageId: "personal-groups-dialog-container-unbind-message",
++      messageFallback:
++        "Tabs in this group will be reopened without a container. The group will stay local.",
++      confirmId: "personal-groups-dialog-container-unbind-confirm",
++      confirmFallback: "Remove container",
++      confirmStyle: "primary",
++      onConfirm,
++    });
++  }
++
+   openSettingsDialog(group) {
+     if (!group?.isConnected) {
+       return;
+@@ -2239,6 +2538,49 @@ export class PersonalGroupsUI {
+       "Color"
+     );
+     const colors = this.#createColorSwatches(group.color || "blue");
++    const currentContainerId = this.manager.getGroupContainerId(group);
++    const containerLabel = l10n(
++      h("label", { class: "personal-dialog-field-label" }),
++      "personal-groups-dialog-container",
++      "Container"
++    );
++    const containerSelect = h("select", {
++      class: "personal-dialog-input personal-dialog-select",
++    });
++    containerSelect.append(
++      l10n(
++        h("option", { value: "0" }),
++        "personal-groups-container-none",
++        "No container"
++      )
++    );
++    for (const container of getPublicContainers()) {
++      const id = Number(container.userContextId);
++      if (!id) {
++        continue;
++      }
++      const name =
++        this.manager.getContainerName(id) ||
++        container.name ||
++        `Container ${id}`;
++      const occupied = Boolean(this.manager.getGroupForContainer(id, group));
++      let option;
++      if (occupied) {
++        option = l10n(
++          h("option", { value: String(id), disabled: true }),
++          "personal-groups-container-occupied",
++          `${name} (used by another group)`,
++          { name }
++        );
++      } else {
++        option = h("option", { value: String(id), text: name });
++      }
++      containerSelect.append(option);
++    }
++    containerSelect.value = String(currentContainerId || 0);
++    if (containerSelect.value !== String(currentContainerId || 0)) {
++      containerSelect.value = "0";
++    }
+     const pinnedLabel = h("label", { class: "personal-settings-row" });
+     const pinnedInput = h("input", {
+       type: "checkbox",
+@@ -2288,12 +2630,25 @@ export class PersonalGroupsUI {
+       "personal-groups-dialog-save",
+       "Save"
+     );
+-    const submit = () => {
++    const submit = async () => {
+       const name = input.value.trim();
+-      this.closeDialogs();
+-      this.manager.renameGroup(group, name, colors.getColor());
+-      this.manager.setPinnedToPanel(group, pinnedInput.checked);
+-      this.manager.showCounts = countsInput.checked;
++      const targetContainer = Number(containerSelect.value) || 0;
++      const currentContainer = this.manager.getGroupContainerId(group);
++      const containerChanged = targetContainer !== currentContainer;
++      const finish = async () => {
++        this.closeDialogs();
++        this.manager.renameGroup(group, name, colors.getColor());
++        this.manager.setPinnedToPanel(group, pinnedInput.checked);
++        this.manager.showCounts = countsInput.checked;
++        if (containerChanged) {
++          await this.manager.setGroupContainer(group, targetContainer);
++        }
++      };
++      if (containerChanged && (currentContainer > 0 || targetContainer > 0)) {
++        this.#confirmContainerChange(group, targetContainer, finish);
++      } else {
++        await finish();
++      }
+     };
+     save.addEventListener("click", event => {
+       event.preventDefault();
+@@ -2315,6 +2670,8 @@ export class PersonalGroupsUI {
+       input,
+       colorLabel,
+       colors.swatches,
++      containerLabel,
++      containerSelect,
+       pinnedLabel,
+       countsLabel,
+       footer
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 31ab33464afd..9fe64fdb84f1 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -248,6 +248,7 @@
+ }
+ 
+ .personal-group-chip {
++  position: relative;
+   display: inline-flex;
+   align-items: center;
+   gap: var(--personal-chip-gap);
+@@ -514,6 +515,35 @@
+   box-shadow: 0 0 0 2px color-mix(in srgb, var(--personal-group-color) 62%, transparent);
+ }
+ 
++.personal-group-chip-dragging {
++  opacity: 0.55;
++  cursor: grabbing;
++}
++
++#personal-groups-rail[data-group-dragging] .personal-group-chip {
++  cursor: grabbing;
++}
++
++.personal-group-chip-drop-before::before,
++.personal-group-chip-drop-after::after {
++  content: "";
++  position: absolute;
++  top: 3px;
++  bottom: 3px;
++  width: 2px;
++  border-radius: 1px;
++  background: var(--personal-group-color, currentColor);
++  pointer-events: none;
++}
++
++.personal-group-chip-drop-before::before {
++  inset-inline-start: -4px;
++}
++
++.personal-group-chip-drop-after::after {
++  inset-inline-end: -4px;
++}
++
+ .personal-group-chip-color {
+   flex: 0 0 auto;
+   width: 8px;
+@@ -730,6 +760,28 @@ tab-group[personal-inactive] {
+   display: none !important;
+ }
+ 
++/* Private tabs: dashed tab label plus the window private indicator. */
++
++.tabbrowser-tab[personal-private] .tab-label {
++  text-decoration: underline dashed;
++  text-underline-offset: 2px;
++}
++
++:root[personal-private-tab] #TabsToolbar .private-browsing-indicator-with-label,
++:root[personal-private-tab] #navigator-toolbox[tabs-hidden] #nav-bar > .private-browsing-indicator-with-label {
++  display: flex !important;
++}
++
++/* Private tabs only exist in regular windows. */
++:root[privatebrowsingmode] #appMenu-new-private-tab-button,
++:root[privatebrowsingmode] #menu_newPrivateTab,
++:root[privatebrowsingmode] #context_openNewPrivateTab,
++:root[privatebrowsingmode] #context_togglePrivateTab,
++:root[privatebrowsingmode] #toolbar-context-openANewPrivateTab,
++:root[privatebrowsingmode] #openLinkInPrivateTab {
++  display: none !important;
++}
++
+ /* Per-group pinned tabs: compact chip-like tabs at the front of the group. */
+ 
+ #tabbrowser-tabs[orient="horizontal"]
+@@ -888,6 +940,25 @@ tab-group[personal-inactive] {
+   text-align: center;
+ }
+ 
++.personal-group-row-container {
++  flex: 0 1 auto;
++  max-width: 96px;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  padding: 1px 6px;
++  border: 1px solid var(--personal-border);
++  border-radius: 9px;
++  color: var(--personal-text-muted);
++  font-size: 0.8em;
++}
++
++.personal-popup-group-container {
++  padding: 3px 10px 5px;
++  color: var(--personal-text-muted);
++  font-size: 0.88em;
++}
++
+ .personal-row-icon-button {
+   display: inline-flex;
+   align-items: center;
+@@ -1049,6 +1120,12 @@ tab-group[personal-inactive] {
+   outline-offset: -1px;
+ }
+ 
++.personal-dialog-select {
++  padding-block: 0;
++  min-height: var(--personal-dialog-control-height);
++  appearance: auto;
++}
++
+ .personal-swatches {
+   display: flex;
+   flex-wrap: wrap;
+diff --git a/browser/components/personal/content/personal-private-tabs.mjs b/browser/components/personal/content/personal-private-tabs.mjs
+new file mode 100644
+index 000000000000..14d60ef84028
+--- /dev/null
++++ b/browser/components/personal/content/personal-private-tabs.mjs
+@@ -0,0 +1,637 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import {
++  ATTR_PRIVATE_TAB,
++  PRIVATE_CONTAINER_ID,
++  isPrivateBrowser,
++  isPrivateContainerTab,
++  isPrivateTab,
++  markPrivateTab,
++  unmarkPrivateTab,
++} from "chrome://browser/content/personal/personal-containers.mjs";
++
++const lazy = {};
++ChromeUtils.defineESModuleGetters(lazy, {
++  ContentSearchModule: "resource:///actors/ContentSearchParent.sys.mjs",
++  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
++  SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
++  SessionStore:
++    "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
++  TabStateCache:
++    "moz-src:///browser/components/sessionstore/TabStateCache.sys.mjs",
++});
++
++const NEW_PRIVATE_TAB_IDS = [
++  "appMenu-new-private-tab-button",
++  "menu_newPrivateTab",
++  "toolbar-context-openANewPrivateTab",
++  "context_openNewPrivateTab",
++];
++
++let gGlobalOverridesInstalled = false;
++let gPrivateStartupCleaned = false;
++
++function installGlobalOverrides() {
++  if (gGlobalOverridesInstalled) {
++    return;
++  }
++  gGlobalOverridesInstalled = true;
++  try {
++    const search = lazy.ContentSearchModule?.ContentSearch;
++    if (!search) {
++      return;
++    }
++    const origAddFormHistoryEntry = search.addFormHistoryEntry.bind(search);
++    search.addFormHistoryEntry = async (browser, entry = null) => {
++      if (isPrivateBrowser(browser)) {
++        return false;
++      }
++      return origAddFormHistoryEntry(browser, entry);
++    };
++    const origOnMessageGetEngine = search._onMessageGetEngine.bind(search);
++    search._onMessageGetEngine = async ({ actor }) => {
++      const browser = actor?.browsingContext?.top?.embedderElement;
++      if (isPrivateBrowser(browser)) {
++        const state = await search.currentStateObj();
++        return search._reply(actor, "Engine", {
++          isPrivateEngine: true,
++          engine: state.currentPrivateEngine,
++        });
++      }
++      return origOnMessageGetEngine({ actor });
++    };
++  } catch (error) {
++    console.error("PersonalPrivateTabs: cannot patch ContentSearch", error);
++  }
++}
++
++export class PersonalPrivateTabs {
++  constructor(manager) {
++    this.manager = manager;
++    this.initialized = false;
++    this._destroyed = false;
++    this._windowHandlers = null;
++    this._menuListeners = [];
++    this._shortcutHandler = null;
++    this._clearTimer = 0;
++    this._urlbarPatched = false;
++    this._unloadHandler = null;
++  }
++
++  isWindowPrivate() {
++    try {
++      return lazy.PrivateBrowsingUtils.isWindowPrivate(window);
++    } catch (error) {
++      return false;
++    }
++  }
++
++  prepareRestore() {
++    if (this.isWindowPrivate()) {
++      return;
++    }
++    let privateTabs = [];
++    try {
++      privateTabs = [...gBrowser.tabs].filter(
++        tab => isPrivateContainerTab(tab) || tab.hasAttribute(ATTR_PRIVATE_TAB)
++      );
++    } catch (error) {
++      privateTabs = [];
++    }
++    if (privateTabs.length) {
++      try {
++        if (privateTabs.length === gBrowser.tabs.length) {
++          gBrowser.addTrustedTab(
++            window.BROWSER_NEW_TAB_URL || "about:newtab",
++            { inBackground: false, skipAnimation: true }
++          );
++        }
++      } catch (error) {
++        // Normalization will create a placeholder tab if the window is empty.
++      }
++      for (const tab of privateTabs) {
++        if (!tab?.isConnected) {
++          continue;
++        }
++        try {
++          gBrowser.removeTab(tab, {
++            animate: false,
++            skipSessionStore: true,
++            skipPermitUnload: true,
++            closeWindowWithLastTab: false,
++          });
++        } catch (error) {
++          // Ignore a tab that closed concurrently.
++        }
++      }
++      this.clearData();
++    }
++    if (!gPrivateStartupCleaned) {
++      gPrivateStartupCleaned = true;
++      this.clearData();
++    }
++  }
++
++  init() {
++    if (this.initialized || this._destroyed) {
++      return;
++    }
++    this.initialized = true;
++    if (this.isWindowPrivate()) {
++      this.#hidePrivateTabItems();
++      return;
++    }
++    installGlobalOverrides();
++    this.#attachWindowListeners();
++    this.#attachMenus();
++    this.#attachShortcuts();
++    this.patchUrlBar();
++    this.updatePrivateUI();
++    this._unloadHandler = () => this.destroy();
++    window.addEventListener("unload", this._unloadHandler, { once: true });
++  }
++
++  destroy() {
++    if (this._destroyed) {
++      return;
++    }
++    this._destroyed = true;
++    if (this._clearTimer) {
++      window.clearTimeout(this._clearTimer);
++      this._clearTimer = 0;
++    }
++    if (this._unloadHandler) {
++      window.removeEventListener("unload", this._unloadHandler);
++      this._unloadHandler = null;
++    }
++    for (const [target, type, listener] of this._menuListeners) {
++      try {
++        target.removeEventListener(type, listener);
++      } catch (error) {
++        // Target may already be gone.
++      }
++    }
++    this._menuListeners = [];
++    if (this._shortcutHandler) {
++      document.removeEventListener("keydown", this._shortcutHandler, true);
++      this._shortcutHandler = null;
++    }
++    this.#detachWindowListeners();
++    if (!this.anyPrivateTabs({ excludeWindow: window })) {
++      this.clearData();
++    }
++  }
++
++  #attachWindowListeners() {
++    if (this._windowHandlers) {
++      return;
++    }
++    this._windowHandlers = {
++      TabOpen: event => {
++        const tab = event.target;
++        if (isPrivateContainerTab(tab) || tab.hasAttribute(ATTR_PRIVATE_TAB)) {
++          this.markTabPrivate(tab);
++          if (tab === gBrowser.selectedTab) {
++            this.updatePrivateUI();
++          }
++        }
++      },
++      TabSelect: event => {
++        const tab = event.target;
++        if (tab && isPrivateTab(tab)) {
++          this.markTabPrivate(tab);
++        }
++        this.updatePrivateUI();
++      },
++      TabClose: event => {
++        if (isPrivateTab(event.target)) {
++          this.#scheduleClearIfNone();
++        }
++      },
++      XULFrameLoaderCreated: event => {
++        const browser = event.target;
++        if (isPrivateBrowser(browser)) {
++          this.disableGlobalHistory(browser);
++          const tab = gBrowser.getTabForBrowser(browser);
++          if (tab) {
++            this.cachePrivateSessionState(tab);
++          }
++        }
++      },
++      activate: () => this.updatePrivateUI(),
++    };
++    for (const [type, listener] of Object.entries(this._windowHandlers)) {
++      window.addEventListener(type, listener);
++    }
++  }
++
++  #detachWindowListeners() {
++    if (!this._windowHandlers) {
++      return;
++    }
++    for (const [type, listener] of Object.entries(this._windowHandlers)) {
++      window.removeEventListener(type, listener);
++    }
++    this._windowHandlers = null;
++  }
++
++  #addMenuListener(target, type, listener) {
++    if (!target) {
++      return;
++    }
++    target.addEventListener(type, listener);
++    this._menuListeners.push([target, type, listener]);
++  }
++
++  #getMenuContextTab(popup) {
++    return (
++      window.TabContextMenu?.contextTab ||
++      popup?._personalTriggerTab ||
++      null
++    );
++  }
++
++  #hidePrivateTabItems() {
++    const doc = window.document;
++    for (const id of [
++      ...NEW_PRIVATE_TAB_IDS,
++      "context_togglePrivateTab",
++      "openLinkInPrivateTab",
++    ]) {
++      const item = doc.getElementById(id);
++      if (item) {
++        item.hidden = true;
++      }
++    }
++  }
++
++  openNewPrivateTabFromCommand(event) {
++    if (this.isWindowPrivate()) {
++      return null;
++    }
++    const sourceTarget = event?.sourceEvent?.target || null;
++    let openerTab = null;
++    if (sourceTarget?.id === "context_openNewPrivateTab") {
++      openerTab = this.#getMenuContextTab(
++        window.document.getElementById("tabContextMenu")
++      );
++    }
++    return this.openNewPrivateTab({ openerTab, focusUrlBar: true });
++  }
++
++  #attachMenus() {
++    const doc = window.document;
++    const pbWindow = this.isWindowPrivate();
++    for (const id of NEW_PRIVATE_TAB_IDS) {
++      const item = doc.getElementById(id);
++      if (item && pbWindow) {
++        item.hidden = true;
++      }
++    }
++
++    const tabContextMenu = doc.getElementById("tabContextMenu");
++    if (tabContextMenu && !pbWindow) {
++      const toggleItem = doc.getElementById("context_togglePrivateTab");
++      const newPrivateTabItem = doc.getElementById("context_openNewPrivateTab");
++      this.#addMenuListener(tabContextMenu, "popupshowing", event => {
++        if (event.target !== tabContextMenu) {
++          return;
++        }
++        const tab = this.#getMenuContextTab(tabContextMenu);
++        if (toggleItem) {
++          toggleItem.hidden = !tab;
++          const isPrivate = Boolean(tab && isPrivateTab(tab));
++          doc.l10n.setAttributes(toggleItem, "personal-tab-context-toggle-private", {
++            isPrivate,
++          });
++          toggleItem.setAttribute("data-private-state", String(isPrivate));
++        }
++        if (newPrivateTabItem) {
++          newPrivateTabItem.hidden = pbWindow;
++        }
++      });
++      if (toggleItem) {
++        this.#addMenuListener(toggleItem, "command", () => {
++          const tab = this.#getMenuContextTab(tabContextMenu);
++          if (tab) {
++            this.togglePrivate(tab);
++          }
++        });
++      }
++    }
++
++    const toolbarContextMenu = doc.getElementById("toolbar-context-menu");
++    if (toolbarContextMenu && !pbWindow) {
++      const item = doc.getElementById("toolbar-context-openANewPrivateTab");
++      this.#addMenuListener(toolbarContextMenu, "popupshowing", event => {
++        if (event.target !== toolbarContextMenu) {
++          return;
++        }
++        if (item) {
++          item.hidden = pbWindow;
++        }
++      });
++    }
++
++    const contentMenu = doc.getElementById("contentAreaContextMenu");
++    const linkItem = doc.getElementById("openLinkInPrivateTab");
++    if (contentMenu && linkItem && !pbWindow) {
++      linkItem.setAttribute("data-usercontextid", String(PRIVATE_CONTAINER_ID));
++      this.#addMenuListener(contentMenu, "popupshowing", event => {
++        if (event.target !== contentMenu) {
++          return;
++        }
++        const openInTab = doc.getElementById("context-openlinkintab");
++        linkItem.hidden = !openInTab || openInTab.hidden;
++      });
++      this.#addMenuListener(linkItem, "command", event => {
++        window.gContextMenu?.openLinkInTab(event);
++      });
++    } else if (linkItem && pbWindow) {
++      linkItem.hidden = true;
++    }
++  }
++
++  #attachShortcuts() {
++    if (this.isWindowPrivate()) {
++      return;
++    }
++    this._shortcutHandler = event => {
++      if (event.getModifierState?.("AltGraph")) {
++        return;
++      }
++      const accel =
++        event.altKey &&
++        (Services.appinfo.OS === "Darwin" ? event.metaKey : event.ctrlKey);
++      if (!accel || event.shiftKey) {
++        return;
++      }
++      const code = event.code || "";
++      const key = String(event.key || "").toLowerCase();
++      if (code === "KeyT" || key === "t") {
++        event.preventDefault();
++        event.stopPropagation();
++        this.togglePrivate(gBrowser.selectedTab);
++      } else if (code === "KeyP" || key === "p") {
++        event.preventDefault();
++        event.stopPropagation();
++        this.openNewPrivateTab({ focusUrlBar: true });
++      }
++    };
++    document.addEventListener("keydown", this._shortcutHandler, true);
++  }
++
++  patchUrlBar() {
++    const urlbar = window.gURLBar;
++    if (!urlbar || this._urlbarPatched) {
++      return;
++    }
++    this._urlbarPatched = true;
++    const windowPrivate = Boolean(urlbar.isPrivate);
++    try {
++      Object.defineProperty(urlbar, "isPrivate", {
++        configurable: true,
++        get: () => windowPrivate || this.isSelectedPrivate(),
++      });
++    } catch (error) {
++      // Fall back to the urlbar's own private flag if it cannot be redefined.
++    }
++    try {
++      const origHandoff = urlbar.handoff.bind(urlbar);
++      urlbar.handoff = (searchString, searchEngine, newtabSessionId) => {
++        if (this.isSelectedPrivate()) {
++          const privateEngine = lazy.SearchService.defaultPrivateEngine;
++          if (
++            privateEngine &&
++            (!searchEngine ||
++              searchEngine.name === lazy.SearchService.defaultEngine?.name)
++          ) {
++            searchEngine = privateEngine;
++          }
++        }
++        return origHandoff(searchString, searchEngine, newtabSessionId);
++      };
++    } catch (error) {
++      // Handoff is optional on non-standard urlbar implementations.
++    }
++  }
++
++  isSelectedPrivate() {
++    const tab = gBrowser?.selectedTab;
++    return Boolean(tab && isPrivateTab(tab));
++  }
++
++  updatePrivateUI() {
++    try {
++      const isPrivate = this.isSelectedPrivate();
++      const root = window.document.documentElement;
++      if (root.hasAttribute("personal-private-tab") !== isPrivate) {
++        root.toggleAttribute("personal-private-tab", isPrivate);
++      }
++    } catch (error) {
++      // Window may be closing.
++    }
++  }
++
++  disableGlobalHistory(browser) {
++    try {
++      if (browser?.browsingContext && !browser.browsingContext.closed) {
++        browser.browsingContext.useGlobalHistory = false;
++      }
++    } catch (error) {
++      // BrowsingContext may not be ready or already closed.
++    }
++  }
++
++  cachePrivateSessionState(tab) {
++    const key = tab?.linkedBrowser?.permanentKey;
++    if (!key) {
++      return;
++    }
++    try {
++      lazy.TabStateCache.update(key, {
++        isPrivate: true,
++        storage: null,
++        formdata: null,
++      });
++    } catch (error) {
++      // Cache updates are best-effort.
++    }
++  }
++
++  markTabPrivate(tab, { cache = true } = {}) {
++    if (!tab) {
++      return;
++    }
++    markPrivateTab(tab);
++    this.disableGlobalHistory(tab.linkedBrowser);
++    if (cache) {
++      this.cachePrivateSessionState(tab);
++    }
++  }
++
++  #getGroupPlacementReference(group, anchorTab) {
++    const tabs = [...group.tabs];
++    if (anchorTab?.group !== group) {
++      return null;
++    }
++    if (anchorTab.hasAttribute("personal-pinned")) {
++      return tabs.find(tab => !tab.hasAttribute("personal-pinned")) || null;
++    }
++    const index = tabs.indexOf(anchorTab);
++    return index >= 0 ? tabs[index + 1] || null : null;
++  }
++
++  openNewPrivateTab({
++    openerTab = null,
++    url = null,
++    inBackground = false,
++    focusUrlBar = true,
++  } = {}) {
++    if (this.isWindowPrivate()) {
++      return null;
++    }
++    const group = this.manager.activeGroup;
++    if (!group?.isConnected) {
++      return null;
++    }
++    const anchorTab =
++      openerTab?.isConnected && openerTab.group === group
++        ? openerTab
++        : gBrowser.selectedTab;
++    const reference = this.#getGroupPlacementReference(group, anchorTab);
++    let tab = null;
++    try {
++      tab = gBrowser.addTrustedTab(
++        url || window.BROWSER_NEW_TAB_URL || "about:newtab",
++        {
++          userContextId: PRIVATE_CONTAINER_ID,
++          inBackground: Boolean(inBackground),
++          focusUrlBar: Boolean(focusUrlBar && !inBackground),
++          skipAnimation: true,
++          relatedToCurrent: false,
++        }
++      );
++    } catch (error) {
++      console.error("PersonalPrivateTabs: cannot open private tab", error);
++      return null;
++    }
++    if (!tab) {
++      return null;
++    }
++    this.markTabPrivate(tab);
++    this.manager.suppressEvents++;
++    this.manager.switching = true;
++    try {
++      if (tab.group !== group) {
++        group.addTabs([tab]);
++      }
++      if (reference?.isConnected && reference.group === group) {
++        group.insertBefore(tab, reference);
++      } else if (tab.group === group) {
++        group.appendChild(tab);
++      }
++      if (!inBackground) {
++        gBrowser.selectedTab = tab;
++        this.manager.lastTabByGroup.set(group.id, tab);
++        if (focusUrlBar) {
++          window.gURLBar?.focus?.();
++        }
++      }
++    } catch (error) {
++      console.error("PersonalPrivateTabs: cannot place private tab", error);
++    } finally {
++      this.manager.suppressEvents--;
++      this.manager.switching = false;
++      this.manager.ui?.scheduleUpdate();
++    }
++    this.updatePrivateUI();
++    return tab;
++  }
++
++  async togglePrivate(tab = gBrowser.selectedTab) {
++    if (
++      !tab?.isConnected ||
++      tab.closing ||
++      this.isWindowPrivate()
++    ) {
++      return null;
++    }
++    const wasPrivate = isPrivateTab(tab);
++    const group = tab.group?.isConnected ? tab.group : null;
++    const groupContainer = this.manager.getGroupContainerId(group);
++    const targetContextId = wasPrivate
++      ? groupContainer > 0
++        ? groupContainer
++        : 0
++      : PRIVATE_CONTAINER_ID;
++    const newTab = await this.manager.recreateTabInContext(
++      tab,
++      targetContextId,
++      {
++        targetGroup: group,
++        privateTab: !wasPrivate,
++      }
++    );
++    if (!newTab) {
++      return null;
++    }
++    if (!wasPrivate) {
++      this.markTabPrivate(newTab);
++    } else {
++      unmarkPrivateTab(newTab);
++      this.#scheduleClearIfNone();
++    }
++    this.manager.sync?.notifyLocalChange();
++    this.updatePrivateUI();
++    return newTab;
++  }
++
++  anyPrivateTabs({ excludeWindow = null } = {}) {
++    try {
++      for (const win of Services.wm.getEnumerator("navigator:browser")) {
++        if (win.closed || !win.gBrowser || win === excludeWindow) {
++          continue;
++        }
++        if (
++          win.gBrowser.tabs.some(
++            tab => !tab.closing && isPrivateTab(tab)
++          )
++        ) {
++          return true;
++        }
++      }
++    } catch (error) {
++      return true;
++    }
++    return false;
++  }
++
++  #scheduleClearIfNone() {
++    if (this._clearTimer || this._destroyed) {
++      return;
++    }
++    this._clearTimer = window.setTimeout(() => {
++      this._clearTimer = 0;
++      if (!this.anyPrivateTabs()) {
++        this.clearData();
++      }
++      this.updatePrivateUI();
++    }, 0);
++  }
++
++  clearData() {
++    try {
++      Services.clearData.deleteDataFromOriginAttributesPattern({
++        userContextId: PRIVATE_CONTAINER_ID,
++      });
++    } catch (error) {
++      console.error(
++        "PersonalPrivateTabs: cannot clear private container data",
++        error
++      );
++    }
++  }
++}
+diff --git a/browser/components/personal/content/personal-sync-engine.mjs b/browser/components/personal/content/personal-sync-engine.mjs
+index 8701930882b9..b5fd7fa842f1 100644
+--- a/browser/components/personal/content/personal-sync-engine.mjs
++++ b/browser/components/personal/content/personal-sync-engine.mjs
+@@ -42,12 +42,24 @@ export function compareClocks(a, b) {
+   return clockCompare(a, b);
+ }
+ 
++function normalizeOrder(value) {
++  if (value === null || value === undefined || value === "") {
++    return null;
++  }
++  const order = Number(value);
++  if (!Number.isFinite(order) || order < 0) {
++    return null;
++  }
++  return Math.floor(order);
++}
++
+ function normalizeGroupFields(fields, { deleted = false, updatedAt, deviceId }) {
+   return {
+     label: deleted ? "" : String(fields?.label ?? ""),
+     color: String(fields?.color || "blue"),
+     defaultLabel: deleted ? false : Boolean(fields?.defaultLabel),
+     pinnedToPanel: deleted ? true : fields?.pinnedToPanel !== false,
++    order: deleted ? null : normalizeOrder(fields?.order),
+     deleted: Boolean(deleted),
+     updatedAt: numberOrZero(updatedAt),
+     deviceId: String(deviceId || ""),
+@@ -81,6 +93,7 @@ function cloneGroup(group) {
+       color: group.color || "blue",
+       defaultLabel: false,
+       pinnedToPanel: true,
++      order: null,
+       deleted: true,
+       updatedAt: numberOrZero(group.updatedAt),
+       deviceId: String(group.deviceId || ""),
+@@ -91,6 +104,7 @@ function cloneGroup(group) {
+     color: String(group.color || "blue"),
+     defaultLabel: Boolean(group.defaultLabel),
+     pinnedToPanel: group.pinnedToPanel !== false,
++    order: normalizeOrder(group.order),
+     deleted: false,
+     updatedAt: numberOrZero(group.updatedAt),
+     deviceId: String(group.deviceId || ""),
+@@ -255,6 +269,7 @@ function groupFieldsFromSnapshot(group) {
+     label: group.defaultLabel ? "" : String(group.label ?? "").trim(),
+     color: String(group.color || "blue"),
+     pinnedToPanel: group.pinnedToPanel !== false,
++    order: normalizeOrder(group.order),
+   };
+ }
+ 
+@@ -272,7 +287,8 @@ function groupFieldsEqual(group, fields) {
+     group.label === fields.label &&
+     group.color === fields.color &&
+     group.defaultLabel === fields.defaultLabel &&
+-    group.pinnedToPanel === fields.pinnedToPanel
++    group.pinnedToPanel === fields.pinnedToPanel &&
++    normalizeOrder(group.order) === fields.order
+   );
+ }
+ 
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 3a46f4465a76..19fb7c9ea6c8 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -3,6 +3,12 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ import { tabsInOrder } from "chrome://browser/content/personal/personal-sync-engine.mjs";
++import {
++  ATTR_GROUP_CONTAINER,
++  getGroupContainerId,
++  getTabContainerId,
++  isPrivateTab,
++} from "chrome://browser/content/personal/personal-containers.mjs";
+ 
+ export const ATTR_CLOUD = "personal-cloud";
+ export const ATTR_CLOUD_ID = "personal-cloud-id";
+@@ -54,6 +60,8 @@ export function isSyncableTab(tab) {
+       !tab.hidden &&
+       tab.linkedBrowser &&
+       !tab.hasAttribute(ATTR_CLOSE_PLACEHOLDER) &&
++      !isPrivateTab(tab) &&
++      getTabContainerId(tab) === 0 &&
+       !NON_SYNCED_URLS.has(getTabSyncedUrl(tab))
+   );
+ }
+@@ -81,7 +89,11 @@ export function ensureGroupCloud(manager, group, { shouldSync = true } = {}) {
+   if (!group?.isConnected || !shouldSync) {
+     return false;
+   }
+-  if (group.hasAttribute(ATTR_LOCAL_ONLY)) {
++  if (
++    group.hasAttribute(ATTR_LOCAL_ONLY) ||
++    getGroupContainerId(group) > 0 ||
++    group.hasAttribute(ATTR_GROUP_CONTAINER)
++  ) {
+     return false;
+   }
+   let cloudId = group.getAttribute(ATTR_CLOUD_ID);
+@@ -109,7 +121,12 @@ export function markAllGroupsCloudByDefault(manager, shouldSync) {
+   }
+   let changed = false;
+   for (const group of Array.from(manager.groups || [])) {
+-    if (!group?.isConnected || group.hasAttribute(ATTR_LOCAL_ONLY)) {
++    if (
++      !group?.isConnected ||
++      group.hasAttribute(ATTR_LOCAL_ONLY) ||
++      getGroupContainerId(group) > 0 ||
++      group.hasAttribute(ATTR_GROUP_CONTAINER)
++    ) {
+       continue;
+     }
+     if (ensureGroupCloud(manager, group, { shouldSync: true })) {
+@@ -132,6 +149,8 @@ export function collectLocalSnapshot(manager) {
+     if (
+       !group?.isConnected ||
+       group.hasAttribute(ATTR_LOCAL_ONLY) ||
++      getGroupContainerId(group) > 0 ||
++      group.hasAttribute(ATTR_GROUP_CONTAINER) ||
+       !group.hasAttribute(ATTR_CLOUD)
+     ) {
+       continue;
+@@ -173,6 +192,9 @@ export function collectLocalSnapshot(manager) {
+       defaultLabel,
+       // Panel pinning is a local UI preference and is intentionally not synced.
+       pinnedToPanel: true,
++      // Order is the position among synced groups, independent of local-only
++      // and container groups that stay on this device.
++      order: groups.length,
+       tabs,
+     });
+   }
+@@ -454,14 +476,30 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+       ) || null;
+     const mainLocalOnly = Boolean(mainGroup?.hasAttribute(ATTR_LOCAL_ONLY));
+ 
+-    const entries = Object.entries(mergedGroups || {}).sort(([a], [b]) => {
+-      if (a === "main") {
++    const recordOrder = record => {
++      const value = record?.group?.order;
++      if (value === null || value === undefined) {
++        return null;
++      }
++      const order = Number(value);
++      return Number.isFinite(order) && order >= 0 ? Math.floor(order) : null;
++    };
++    const entries = Object.entries(mergedGroups || {}).sort(([aId, a], [bId, b]) => {
++      const aOrder = recordOrder(a);
++      const bOrder = recordOrder(b);
++      if (aOrder != null && bOrder != null && aOrder !== bOrder) {
++        return aOrder - bOrder;
++      }
++      if ((aOrder != null) !== (bOrder != null)) {
++        return aOrder != null ? -1 : 1;
++      }
++      if (aId === "main") {
+         return -1;
+       }
+-      if (b === "main") {
++      if (bId === "main") {
+         return 1;
+       }
+-      return a.localeCompare(b);
++      return aId.localeCompare(bId);
+     });
+ 
+     for (const [cloudId, record] of entries) {
+@@ -495,6 +533,21 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+       updateCloudGroup(manager, group, record, cloudId);
+       reconcileGroupTabs(manager, group, record);
+     }
++    const orderedGroups = entries
++      .filter(
++        ([cloudId, record]) =>
++          !(cloudId === "main" && mainLocalOnly) && !record.group.deleted
++      )
++      .map(([cloudId]) => domGroups.get(cloudId))
++      .filter(
++        group =>
++          group?.isConnected &&
++          group.hasAttribute(ATTR_CLOUD) &&
++          !group.hasAttribute(ATTR_LOCAL_ONLY)
++      );
++    if (orderedGroups.length > 1) {
++      manager.applyGroupOrder(orderedGroups, { notify: false });
++    }
+     // Let the manager's queued TabGroupCreate microtasks observe suppression
+     // while event suppression is still active.
+     await Promise.resolve();
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index cdb03390319b..1f9c0c95386d 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -1114,8 +1114,30 @@ export class PersonalSync {
+     return true;
+   }
+ 
++  makeGroupLocalOnly(group) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    group.removeAttribute("personal-cloud");
++    group.removeAttribute("personal-cloud-id");
++    group.setAttribute("personal-local-only", "true");
++    if (this.manager.isDefaultGroup(group) && this.state?.groups) {
++      delete this.state.groups.main;
++    }
++    if (this.active) {
++      this._forceSync = true;
++      this.notifyLocalChange();
++    }
++    this.manager.ui?.scheduleUpdate();
++    return true;
++  }
++
+   saveGroupToCloud(group) {
+-    if (!group?.isConnected || !this.active) {
++    if (
++      !group?.isConnected ||
++      !this.active ||
++      this.manager.isContainerGroup?.(group)
++    ) {
+       return false;
+     }
+     if (!this.shouldSyncGroups()) {
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index e726aa3063f8..708bec6c85e3 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -1,9 +1,30 @@
+ import { PersonalGroupsUI } from "chrome://browser/content/personal/personal-groups-ui.mjs";
+ import { PersonalSync } from "chrome://browser/content/personal/personal-sync.mjs";
++import { PersonalPrivateTabs } from "chrome://browser/content/personal/personal-private-tabs.mjs";
++import {
++  ATTR_GROUP_CONTAINER,
++  PRIVATE_CONTAINER_ID,
++  getContainerColor,
++  getContainerLabel,
++  getGroupContainerId as readGroupContainerId,
++  getPublicContainer,
++  getTabContainerId,
++  getTabUserContextId,
++  isPrivateContainerTab,
++  isPrivateTab,
++  isPublicContainerId,
++  markPrivateTab,
++  toContainerId,
++} from "chrome://browser/content/personal/personal-containers.mjs";
+ 
+ const { SessionStore } = ChromeUtils.importESModule(
+   "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs"
+ );
++const lazy = {};
++ChromeUtils.defineESModuleGetters(lazy, {
++  TabStateFlusher:
++    "moz-src:///browser/components/sessionstore/TabStateFlusher.sys.mjs",
++});
+ 
+ const PERSONAL_ACTIVE = "personal-active";
+ const PERSONAL_INACTIVE = "personal-inactive";
+@@ -43,6 +64,10 @@ class PersonalTabGroupsManager {
+     this._nativeGroupsCleanupScheduled = false;
+     this._originalMoveTabToStart = null;
+     this._originalMoveTabToEnd = null;
++    this._originalAddTab = null;
++    this._containerObserver = null;
++    this.privateTabs = null;
++    this._reopenQueue = Promise.resolve();
+   }
+ 
+   get groups() {
+@@ -107,7 +132,641 @@ class PersonalTabGroupsManager {
+     return Boolean(group?.hasAttribute(PERSONAL_LOCAL_ONLY));
+   }
+ 
++  getGroupContainerId(group) {
++    const containerId = readGroupContainerId(group);
++    if (!containerId || !isPublicContainerId(containerId)) {
++      return 0;
++    }
++    return containerId;
++  }
++
++  isContainerGroup(group) {
++    return this.getGroupContainerId(group) > 0;
++  }
++
++  getContainerName(containerId) {
++    try {
++      return String(
++        getPublicContainer(containerId)?.name ||
++          getContainerLabel(containerId) ||
++          ""
++      ).trim();
++    } catch (error) {
++      return "";
++    }
++  }
++
++  getGroupForContainer(containerId, exceptGroup = null) {
++    const targetId = toContainerId(containerId);
++    if (!targetId) {
++      return null;
++    }
++    for (const group of this.groups) {
++      if (group === exceptGroup || !group?.isConnected) {
++        continue;
++      }
++      if (this.getGroupContainerId(group) === targetId) {
++        return group;
++      }
++    }
++    return null;
++  }
++
++  ensureContainerGroup(containerId) {
++    const targetId = toContainerId(containerId);
++    if (!targetId || !isPublicContainerId(targetId)) {
++      return null;
++    }
++    const existing = this.getGroupForContainer(targetId);
++    if (existing) {
++      return existing;
++    }
++    const label = String(
++      getPublicContainer(targetId)?.name ||
++        getContainerLabel(targetId) ||
++        `Container ${targetId}`
++    ).trim();
++    const group = this.#addGroup([], label, getContainerColor(targetId));
++    if (!group) {
++      return null;
++    }
++    group.setAttribute(ATTR_GROUP_CONTAINER, String(targetId));
++    group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
++    group.removeAttribute(PERSONAL_CLOUD);
++    group.removeAttribute(PERSONAL_CLOUD_ID);
++    this.ui?.scheduleUpdate();
++    return group;
++  }
++
++  makeGroupLocalOnly(group) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    if (
++      this.sync?.active &&
++      typeof this.sync.makeGroupLocalOnly === "function"
++    ) {
++      this.sync.makeGroupLocalOnly(group);
++    } else {
++      group.removeAttribute(PERSONAL_CLOUD);
++      group.removeAttribute(PERSONAL_CLOUD_ID);
++      group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
++    }
++    this.ui?.scheduleUpdate();
++    return true;
++  }
++
++  async setGroupContainer(group, containerId) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    const targetId = toContainerId(containerId);
++    const currentId = this.getGroupContainerId(group);
++    if (targetId === currentId) {
++      return true;
++    }
++    if (targetId) {
++      if (!isPublicContainerId(targetId)) {
++        return false;
++      }
++      if (this.getGroupForContainer(targetId, group)) {
++        return false;
++      }
++      if (
++        group.hasAttribute(PERSONAL_CLOUD) ||
++        group.hasAttribute(PERSONAL_CLOUD_ID)
++      ) {
++        this.makeGroupLocalOnly(group);
++      } else if (!group.hasAttribute(PERSONAL_LOCAL_ONLY)) {
++        group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
++      }
++      group.setAttribute(ATTR_GROUP_CONTAINER, String(targetId));
++    } else {
++      group.removeAttribute(ATTR_GROUP_CONTAINER);
++    }
++    await this.#reopenTabsInGroupContext(group, targetId);
++    this.sync?.notifyLocalChange();
++    this.ui?.scheduleUpdate();
++    return true;
++  }
++
++  #getOrCreateOrdinaryGroup() {
++    const groups = [...gBrowser.tabGroups];
++    const main = groups.find(group => this.isDefaultGroup(group));
++    if (main && !this.isContainerGroup(main)) {
++      return main;
++    }
++    const ordinary = groups.find(group => !this.isContainerGroup(group));
++    if (ordinary) {
++      return ordinary;
++    }
++    const group = this.#addGroup([], "Default", DEFAULT_GROUP_COLOR);
++    if (group) {
++      group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
++    }
++    return group;
++  }
++
++  async #reopenTabsInGroupContext(group, targetId) {
++    const tabs = [...group.tabs];
++    for (const tab of tabs) {
++      if (!tab?.isConnected || isPrivateTab(tab)) {
++        continue;
++      }
++      if (getTabUserContextId(tab) === targetId) {
++        continue;
++      }
++      await this.recreateTabInContext(tab, targetId, { targetGroup: group });
++    }
++  }
++
++  async recreateTabInContext(
++    tab,
++    targetContextId,
++    { targetGroup = null, privateTab = false } = {}
++  ) {
++    const normalizedTarget = privateTab
++      ? PRIVATE_CONTAINER_ID
++      : toContainerId(targetContextId);
++    if (!tab?.isConnected || tab.closing) {
++      return null;
++    }
++    const sourceGroup =
++      tab.group?.isConnected && tab.group ? tab.group : null;
++    const destGroup =
++      targetGroup?.isConnected && targetGroup
++        ? targetGroup
++        : sourceGroup;
++    const wasSelected = tab === gBrowser.selectedTab;
++    const wasPinned = tab.hasAttribute(PERSONAL_PINNED);
++    const focusUrlbar = wasSelected && window.gURLBar?.focused;
++    if (!privateTab && destGroup === sourceGroup) {
++      const currentContext = isPrivateTab(tab)
++        ? PRIVATE_CONTAINER_ID
++        : getTabUserContextId(tab);
++      if (currentContext === normalizedTarget) {
++        return tab;
++      }
++    }
++    try {
++      await lazy.TabStateFlusher.flush(tab.linkedBrowser);
++    } catch (error) {
++      // The tab may race with navigation or close; retry once below.
++    }
++    if (!tab.isConnected || tab.closing) {
++      return null;
++    }
++    let state = {};
++    try {
++      state = JSON.parse(SessionStore.getTabState(tab));
++    } catch (error) {
++      state = {};
++    }
++    if (normalizedTarget === PRIVATE_CONTAINER_ID) {
++      state.userContextId = PRIVATE_CONTAINER_ID;
++      state.isPrivate = true;
++    } else if (normalizedTarget) {
++      state.userContextId = normalizedTarget;
++      delete state.isPrivate;
++    } else {
++      delete state.userContextId;
++      delete state.isPrivate;
++    }
++    if (state.attributes && typeof state.attributes === "object") {
++      delete state.attributes[PERSONAL_PINNED];
++      delete state.attributes["personal-sync-id"];
++      delete state.attributes["personal-private"];
++    }
++    delete state.pinned;
++    const sourceTabIndex = tab._tPos;
++    const sameGroup = Boolean(destGroup && destGroup === sourceGroup);
++    let newTab = null;
++    this.suppressEvents++;
++    this.switching = true;
++    try {
++      newTab = gBrowser.addTrustedTab(null, {
++        userContextId: normalizedTarget,
++        tabIndex: sameGroup ? sourceTabIndex : Infinity,
++        tabGroup: destGroup || undefined,
++        skipLoad: true,
++        inBackground: !wasSelected,
++        skipAnimation: true,
++      });
++      if (!newTab) {
++        return null;
++      }
++      if (destGroup?.isConnected && newTab.group !== destGroup) {
++        destGroup.addTabs([newTab]);
++      }
++      if (sameGroup && tab.isConnected && tab.group === destGroup) {
++        try {
++          destGroup.insertBefore(newTab, tab);
++        } catch (error) {
++          // Keep the native insertion position if the DOM move is rejected.
++        }
++      }
++      try {
++        SessionStore.setTabState(newTab, JSON.stringify(state));
++      } catch (error) {
++        // A minimal empty state is better than dropping the recreated tab.
++      }
++      if (wasPinned) {
++        newTab.setAttribute(PERSONAL_PINNED, "true");
++      } else {
++        newTab.removeAttribute(PERSONAL_PINNED);
++      }
++      newTab.removeAttribute("personal-sync-id");
++      if (normalizedTarget === PRIVATE_CONTAINER_ID) {
++        markPrivateTab(newTab);
++        this.privateTabs?.markTabPrivate(newTab);
++      }
++      if (wasSelected) {
++        gBrowser.selectedTab = newTab;
++        if (focusUrlbar) {
++          window.gURLBar?.focus?.();
++        }
++      }
++      if (tab.isConnected) {
++        gBrowser.removeTab(tab, {
++          animate: false,
++          skipSessionStore: true,
++          skipPermitUnload: true,
++        });
++      }
++      if (destGroup?.isConnected) {
++        this.lastTabByGroup.set(
++          destGroup.id,
++          wasSelected ? newTab : this.lastTabByGroup.get(destGroup.id) || newTab
++        );
++      }
++      return newTab;
++    } catch (error) {
++      console.error(
++        "PersonalTabGroups: cannot recreate tab in another context",
++        error
++      );
++      return null;
++    } finally {
++      this.switching = false;
++      this.suppressEvents--;
++      this.ui?.scheduleUpdate();
++    }
++  }
++
++  async reopenTabInContext(tab, containerId, options = {}) {
++    return this.recreateTabInContext(tab, toContainerId(containerId), {
++      ...options,
++      privateTab: false,
++    });
++  }
++
++  #needsContainerEnforcement(tab) {
++    if (!tab?.isConnected || !tab.group || isPrivateTab(tab)) {
++      return false;
++    }
++    const groupContainer = this.getGroupContainerId(tab.group);
++    const tabContainer = getTabUserContextId(tab);
++    if (groupContainer > 0 && tabContainer !== groupContainer) {
++      return true;
++    }
++    return (
++      groupContainer === 0 &&
++      tabContainer > 0 &&
++      isPublicContainerId(tabContainer)
++    );
++  }
++
++  async #enforceTabContainerPlacement(tab) {
++    if (
++      !this.initialized ||
++      this.suppressEvents ||
++      !tab?.isConnected ||
++      !tab.group ||
++      tab.closing ||
++      isPrivateTab(tab)
++    ) {
++      return;
++    }
++    const group = tab.group;
++    const groupContainer = this.getGroupContainerId(group);
++    const tabContainer = getTabUserContextId(tab);
++    if (groupContainer > 0 && tabContainer !== groupContainer) {
++      await this.recreateTabInContext(tab, groupContainer, {
++        targetGroup: group,
++      });
++      this.sync?.notifyLocalChange();
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (
++      groupContainer === 0 &&
++      tabContainer > 0 &&
++      isPublicContainerId(tabContainer)
++    ) {
++      const target =
++        this.getGroupForContainer(tabContainer) ||
++        this.ensureContainerGroup(tabContainer);
++      if (target && target !== group) {
++        const selected = gBrowser.selectedTab === tab;
++        this.suppressEvents++;
++        this.switching = true;
++        try {
++          target.addTabs([tab]);
++          this.#sortPinnedTabs(target);
++          if (selected) {
++            this.activateGroup(target, { skipSelect: true });
++          }
++        } catch (error) {
++          console.error(
++            "PersonalTabGroups: cannot move container tab to its group",
++            error
++          );
++        } finally {
++          this.suppressEvents--;
++          this.switching = false;
++        }
++        this.lastTabByGroup.set(target.id, tab);
++        this.sync?.notifyLocalChange();
++        this.ui?.scheduleUpdate();
++      }
++    }
++  }
++
++  reorderGroup(group, targetGroup, { before = true, notify = true } = {}) {
++    if (
++      !group?.isConnected ||
++      !targetGroup?.isConnected ||
++      group === targetGroup
++    ) {
++      return false;
++    }
++    const groups = [...gBrowser.tabGroups];
++    const fromIndex = groups.indexOf(group);
++    const targetIndex = groups.indexOf(targetGroup);
++    if (fromIndex === -1 || targetIndex === -1) {
++      return false;
++    }
++    const alreadyThere = before
++      ? groups[targetIndex - 1] === group
++      : groups[targetIndex + 1] === group;
++    if (alreadyThere) {
++      return true;
++    }
++    this.suppressEvents++;
++    try {
++      this.#moveGroupElement(group, targetGroup, before);
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot reorder group", error);
++      return false;
++    } finally {
++      this.suppressEvents--;
++    }
++    if (notify) {
++      this.sync?.notifyLocalChange();
++      this.ui?.scheduleUpdate();
++    }
++    return true;
++  }
++
++  #moveGroupElement(group, targetGroup, before) {
++    if (!group?.isConnected || !targetGroup?.isConnected) {
++      return false;
++    }
++    if (group.tabs.length) {
++      if (before) {
++        gBrowser.moveTabBefore(group, targetGroup);
++      } else {
++        gBrowser.moveTabAfter(group, targetGroup);
++      }
++      return true;
++    }
++    // Tabbrowser's empty-group move helper expects at least one tab to
++    // dispatch TabMove, so empty personal groups are reordered in the DOM.
++    const parent = targetGroup.parentNode;
++    if (!parent) {
++      return false;
++    }
++    if (before) {
++      parent.insertBefore(group, targetGroup);
++    } else {
++      parent.insertBefore(group, targetGroup.nextSibling);
++    }
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++    try {
++      group.dispatchEvent(
++        new window.CustomEvent("TabGroupMoved", { bubbles: true })
++      );
++    } catch (error) {
++      // Event dispatch is best-effort.
++    }
++    return true;
++  }
++
++  moveGroupByDirection(group, direction) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    const groups = [...gBrowser.tabGroups];
++    const index = groups.indexOf(group);
++    if (index === -1) {
++      return false;
++    }
++    const delta = direction === "left" ? -1 : 1;
++    const target = groups[index + delta];
++    if (!target) {
++      return false;
++    }
++    return this.reorderGroup(group, target, {
++      before: delta < 0,
++    });
++  }
++
++  applyGroupOrder(orderedGroups, { notify = false } = {}) {
++    const desired = [...new Set(orderedGroups || [])].filter(
++      group => group?.isConnected && group.parentElement
++    );
++    if (desired.length < 2) {
++      return false;
++    }
++    const allGroups = [...gBrowser.tabGroups];
++    const desiredSet = new Set(desired);
++    let cursor = 0;
++    const sequence = allGroups.map(group =>
++      desiredSet.has(group) ? desired[cursor++] : group
++    );
++    if (cursor !== desired.length) {
++      return false;
++    }
++    let changed = false;
++    this.suppressEvents++;
++    try {
++      for (let index = 1; index < sequence.length; index++) {
++        const previous = sequence[index - 1];
++        const current = sequence[index];
++        if (!previous?.isConnected || !current?.isConnected) {
++          continue;
++        }
++        if (previous.nextElementSibling === current) {
++          continue;
++        }
++        this.#moveGroupElement(current, previous, false);
++        changed = true;
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot apply group order", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    if (changed && notify) {
++      this.sync?.notifyLocalChange();
++      this.ui?.scheduleUpdate();
++    }
++    return changed;
++  }
++
++  #installAddTabOverride() {
++    if (this._originalAddTab) {
++      return;
++    }
++    this._originalAddTab = gBrowser.addTab;
++    gBrowser.addTab = (uriString, options = {}) => {
++      let nextOptions = options;
++      try {
++        if (
++          options &&
++          typeof options === "object" &&
++          options.userContextId == null
++        ) {
++          const explicitGroup = options.tabGroup?.isConnected
++            ? options.tabGroup
++            : null;
++          const targetGroup = explicitGroup || this.activeGroup;
++          const containerId = this.getGroupContainerId(targetGroup);
++          if (containerId > 0) {
++            nextOptions = { ...options, userContextId: containerId };
++          }
++        }
++      } catch (error) {
++        // Fall through with the original options.
++      }
++      return this._originalAddTab.call(gBrowser, uriString, nextOptions);
++    };
++  }
++
++  #attachContainerObserver() {
++    if (this._containerObserver) {
++      return;
++    }
++    this._containerObserver = (subject, topic) => {
++      if (topic !== "contextual-identity-deleted") {
++        return;
++      }
++      let containerId = 0;
++      try {
++        containerId = Number(
++          subject?.wrappedJSObject?.userContextId ??
++            subject?.userContextId ??
++            0
++        );
++      } catch (error) {
++        containerId = 0;
++      }
++      if (!containerId) {
++        return;
++      }
++      this.#handleContainerRemoved(containerId);
++    };
++    Services.obs.addObserver(this._containerObserver, "contextual-identity-deleted");
++  }
++
++  #handleContainerRemoved(containerId) {
++    const id = toContainerId(containerId);
++    if (!id) {
++      return;
++    }
++    const groups = [...gBrowser.tabGroups].filter(
++      group => readGroupContainerId(group) === id
++    );
++    if (!groups.length) {
++      return;
++    }
++    for (const group of groups) {
++      group.removeAttribute(ATTR_GROUP_CONTAINER);
++      if (!group.hasAttribute(PERSONAL_LOCAL_ONLY)) {
++        group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
++      }
++    }
++    this._reopenQueue = this._reopenQueue
++      .then(async () => {
++        for (const group of groups) {
++          if (!group?.isConnected) {
++            continue;
++          }
++          for (const tab of [...group.tabs]) {
++            if (
++              !tab?.isConnected ||
++              isPrivateTab(tab) ||
++              getTabUserContextId(tab) !== id
++            ) {
++              continue;
++            }
++            await this.recreateTabInContext(tab, 0, { targetGroup: group });
++          }
++        }
++      })
++      .catch(error =>
++        console.error(
++          "PersonalTabGroups: cannot reopen tabs after container removal",
++          error
++        )
++      );
++    this.sync?.notifyLocalChange();
++    this.ui?.scheduleUpdate();
++  }
++
++  #validateGroupContainers() {
++    for (const group of gBrowser.tabGroups) {
++      if (!group.hasAttribute(ATTR_GROUP_CONTAINER)) {
++        continue;
++      }
++      const rawId = readGroupContainerId(group);
++      if (rawId && isPublicContainerId(rawId)) {
++        continue;
++      }
++      group.removeAttribute(ATTR_GROUP_CONTAINER);
++      if (!group.hasAttribute(PERSONAL_LOCAL_ONLY)) {
++        group.setAttribute(PERSONAL_LOCAL_ONLY, "true");
++      }
++      if (!rawId) {
++        continue;
++      }
++      const tabs = [...group.tabs].filter(
++        tab => !isPrivateTab(tab) && getTabUserContextId(tab) === rawId
++      );
++      if (!tabs.length) {
++        continue;
++      }
++      this._reopenQueue = this._reopenQueue
++        .then(async () => {
++          for (const tab of tabs) {
++            if (tab?.isConnected && group.isConnected) {
++              await this.recreateTabInContext(tab, 0, { targetGroup: group });
++            }
++          }
++        })
++        .catch(error =>
++          console.error(
++            "PersonalTabGroups: cannot repair removed container tabs",
++            error
++          )
++        );
++    }
++  }
++
+   getGroupCloudVisualState(group) {
++    if (this.isContainerGroup(group)) {
++      return "inactive";
++    }
+     if (!this.sync?.active) {
+       return "inactive";
+     }
+@@ -250,15 +909,20 @@ class PersonalTabGroupsManager {
+       "personal-groups-default-name",
+       DEFAULT_GROUP_LABEL
+     );
++    this.privateTabs = new PersonalPrivateTabs(this);
++    this.privateTabs.prepareRestore();
+     this.#normalizeGroups();
+     this.#purgeNativeGroupHistory();
+     this.#attachNativeGroupsObserver();
+     this.ui = new PersonalGroupsUI(this);
+     this.ui.init();
+     this.#installMoveTabOverrides();
++    this.#installAddTabOverride();
++    this.#attachContainerObserver();
+     this.#applyUiFontSize();
+     this.#attachPrefObserver();
+     this.#attachListeners();
++    this.privateTabs.init();
+     if (!this._localeObserver) {
+       this._localeObserver = () => this.#scheduleLocaleRefresh();
+       Services.obs.addObserver(this._localeObserver, "intl:app-locales-changed");
+@@ -423,6 +1087,7 @@ class PersonalTabGroupsManager {
+     for (const group of groups) {
+       this.#ensureGroupAttrs(group);
+     }
++    this.#validateGroupContainers();
+ 
+     const mainKeep = this.#dedupeMainGroups();
+     groups = [...gBrowser.tabGroups];
+@@ -515,6 +1180,17 @@ class PersonalTabGroupsManager {
+       this._originalMoveTabToStart = null;
+       this._originalMoveTabToEnd = null;
+     }
++    if (this._originalAddTab) {
++      gBrowser.addTab = this._originalAddTab;
++      this._originalAddTab = null;
++    }
++    if (this._containerObserver) {
++      Services.obs.removeObserver(
++        this._containerObserver,
++        "contextual-identity-deleted"
++      );
++      this._containerObserver = null;
++    }
+     if (this._localeObserver) {
+       Services.obs.removeObserver(
+         this._localeObserver,
+@@ -543,6 +1219,10 @@ class PersonalTabGroupsManager {
+   }
+ 
+   #handleTabOpen(tab) {
++    if (isPrivateContainerTab(tab)) {
++      markPrivateTab(tab);
++      this.privateTabs?.markTabPrivate(tab);
++    }
+     if (
+       !this.initialized ||
+       this.suppressEvents ||
+@@ -560,6 +1240,9 @@ class PersonalTabGroupsManager {
+           group.isConnected
+         ) {
+           this.#removeClosePlaceholders(group, tab);
++          if (this.#needsContainerEnforcement(tab)) {
++            this.#enforceTabContainerPlacement(tab);
++          }
+         }
+       });
+       this.ui?.scheduleUpdate();
+@@ -871,6 +1554,9 @@ class PersonalTabGroupsManager {
+           group.isConnected
+         ) {
+           this.#removeClosePlaceholders(group, tab);
++          if (this.#needsContainerEnforcement(tab)) {
++            this.#enforceTabContainerPlacement(tab);
++          }
+         }
+       });
+     }
+@@ -913,20 +1599,47 @@ class PersonalTabGroupsManager {
+       return;
+     }
+     let group = this.activeGroup;
++    let shouldActivate = false;
++    const contextId = getTabContainerId(tab);
++    if (!isPrivateTab(tab) && contextId > 0 && isPublicContainerId(contextId)) {
++      group = this.getGroupForContainer(contextId);
++      if (!group) {
++        group = this.ensureContainerGroup(contextId);
++        shouldActivate = true;
++      }
++      if (group && gBrowser.selectedTab === tab) {
++        shouldActivate = true;
++      }
++    } else if (
++      !isPrivateTab(tab) &&
++      this.isContainerGroup(this.activeGroup)
++    ) {
++      // An ordinary (default-context) tab must never be mixed into a
++      // container-bound group. Route it to an ordinary group instead.
++      group = this.#getOrCreateOrdinaryGroup();
++      shouldActivate = gBrowser.selectedTab === tab;
++    }
+     if (!group?.isConnected) {
+       group = this.groups[0];
+-      this.activeGroup = group;
++      if (!this.activeGroup?.isConnected) {
++        this.activeGroup = group;
++      }
+     }
+     if (!group) {
+       return;
+     }
+     this.suppressEvents++;
++    this.switching = true;
+     try {
+       group.addTabs([tab]);
++      if (shouldActivate && group !== this.activeGroup) {
++        this.activateGroup(group, { skipSelect: true });
++      }
+     } catch (error) {
+       console.error("PersonalTabGroups: cannot adopt tab", error);
+     } finally {
+       this.suppressEvents--;
++      this.switching = false;
+     }
+     if (gBrowser.selectedTab === tab) {
+       this.lastTabByGroup.set(group.id, tab);
+@@ -1095,7 +1808,10 @@ class PersonalTabGroupsManager {
+     let tab = null;
+     this.suppressEvents++;
+     try {
+-      tab = gBrowser.addTrustedTab("about:newtab", { inBackground: false });
++      tab = gBrowser.addTrustedTab("about:newtab", {
++        inBackground: false,
++        userContextId: this.getGroupContainerId(group) || 0,
++      });
+       if (tab && placeholder) {
+         tab.setAttribute(PERSONAL_CLOSE_PLACEHOLDER, "true");
+       }
+@@ -1298,7 +2014,7 @@ class PersonalTabGroupsManager {
+   }
+ 
+   removeFromCloud(group) {
+-    if (!group?.isConnected) {
++    if (!group?.isConnected || this.isContainerGroup(group)) {
+       return false;
+     }
+     if (this.sync?.active) {
+@@ -1314,7 +2030,7 @@ class PersonalTabGroupsManager {
+   }
+ 
+   saveToCloud(group) {
+-    if (!group?.isConnected) {
++    if (!group?.isConnected || this.isContainerGroup(group)) {
+       return false;
+     }
+     if (this.sync?.active) {
+@@ -1394,45 +2110,78 @@ class PersonalTabGroupsManager {
+     return true;
+   }
+ 
+-  addTabsToGroup(tabs, target) {
++  async addTabsToGroup(tabs, target) {
+     if (!target?.isConnected) {
+       return false;
+     }
+-    const moving = [...new Set(tabs || [])].filter(
++    const candidates = [...new Set(tabs || [])].filter(
+       tab =>
+         tab?.isConnected && tab.group !== target && this.#isGroupableTab(tab)
+     );
+-    if (!moving.length) {
++    if (!candidates.length) {
+       return false;
+     }
+-    const selectedMoved = moving.includes(gBrowser.selectedTab);
++    const selectedBefore = gBrowser.selectedTab;
++    const selectedMoved = candidates.includes(selectedBefore);
++    const targetContainer = this.getGroupContainerId(target);
++    let movedAny = false;
++    let movedTab = null;
+     this.suppressEvents++;
+     this.switching = true;
+     try {
+-      target.addTabs(moving);
++      for (const tab of candidates) {
++        if (!tab?.isConnected) {
++          continue;
++        }
++        if (!isPrivateTab(tab) && getTabUserContextId(tab) !== targetContainer) {
++          const created = await this.recreateTabInContext(tab, targetContainer, {
++            targetGroup: target,
++          });
++          if (created?.isConnected) {
++            movedAny = true;
++            movedTab ||= created;
++          }
++          continue;
++        }
++        if (tab.group === target) {
++          movedAny = true;
++          movedTab ||= tab;
++          continue;
++        }
++        try {
++          target.addTabs([tab]);
++          movedAny = true;
++          movedTab ||= tab;
++        } catch (error) {
++          console.error("PersonalTabGroups: cannot move tabs to group", error);
++        }
++      }
+       this.#sortPinnedTabs(target);
+     } catch (error) {
+       console.error("PersonalTabGroups: cannot move tabs to group", error);
+-      return false;
+     } finally {
+       this.suppressEvents--;
+       this.switching = false;
+     }
+-    const movedTab = moving.find(tab => tab.isConnected && tab.group === target);
+     if (movedTab) {
+       this.#removeClosePlaceholders(target, movedTab);
+     }
+     this.sync?.notifyLocalChange();
+     if (selectedMoved) {
+-      this.activateGroup(target, { skipSelect: true });
+-      this.lastTabByGroup.set(target.id, gBrowser.selectedTab);
++      const selected = gBrowser.selectedTab;
++      if (this.activeGroup !== target) {
++        this.activateGroup(target, { skipSelect: true });
++      }
++      if (selected?.group === target) {
++        this.lastTabByGroup.set(target.id, selected);
++      }
+     } else {
+       this.ui?.scheduleUpdate();
+     }
+-    return true;
++    return movedAny;
+   }
+ 
+-  moveGroupTabsTo(group, target) {
++  async moveGroupTabsTo(group, target) {
+     if (
+       !group?.isConnected ||
+       !target?.isConnected ||
+@@ -1443,13 +2192,12 @@ class PersonalTabGroupsManager {
+     }
+     const tabs = [...group.tabs];
+     const wasActive = group === this.activeGroup;
++    if (tabs.length) {
++      await this.addTabsToGroup(tabs, target);
++    }
+     this.suppressEvents++;
+     this.switching = true;
+     try {
+-      if (tabs.length) {
+-        target.addTabs(tabs);
+-        this.#sortPinnedTabs(target);
+-      }
+       if (group.isConnected) {
+         this.#removeGroupNode(group);
+       }
+@@ -1463,10 +2211,6 @@ class PersonalTabGroupsManager {
+       this.suppressEvents--;
+       this.switching = false;
+     }
+-    const movedTab = tabs.find(tab => tab.isConnected && tab.group === target);
+-    if (movedTab) {
+-      this.#removeClosePlaceholders(target, movedTab);
+-    }
+     this.sync?.notifyLocalChange();
+     if (wasActive) {
+       this.activateGroup(target);
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 35193dc9a27b..bf3836b9479d 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -4,6 +4,8 @@
+ 
+ browser.jar:
+   content/browser/personal/personal-tab-groups.mjs       (content/personal-tab-groups.mjs)
++  content/browser/personal/personal-containers.mjs       (content/personal-containers.mjs)
++  content/browser/personal/personal-private-tabs.mjs     (content/personal-private-tabs.mjs)
+   content/browser/personal/personal-groups-ui.mjs        (content/personal-groups-ui.mjs)
+   content/browser/personal/personal-groups.css           (content/personal-groups.css)
+   content/browser/personal/personal-cloud.svg            (content/personal-cloud.svg)
+diff --git a/browser/components/sessionstore/TabGroupState.sys.mjs b/browser/components/sessionstore/TabGroupState.sys.mjs
+index 9853212cb245..f2cf44fc4118 100644
+--- a/browser/components/sessionstore/TabGroupState.sys.mjs
++++ b/browser/components/sessionstore/TabGroupState.sys.mjs
+@@ -26,6 +26,8 @@
+  *   Whether the group label is the localized automatic default name.
+  * @property {boolean} [personalMainGroup]
+  *   Whether this is the primary personal group (shown with the home chip).
++ * @property {string} [personalContainerId]
++ *   Local container userContextId bound to this personal group.
+  * @property {boolean} [personalCloud]
+  *   Reserved: whether this group is linked to a cloud account.
+  * @property {string} [personalCloudId]
+@@ -126,6 +128,10 @@ class _TabGroupState {
+     if (tabGroup.hasAttribute("personal-local-only")) {
+       data.personalLocalOnly = true;
+     }
++    let containerId = tabGroup.getAttribute("personal-container-id");
++    if (containerId) {
++      data.personalContainerId = containerId;
++    }
+     return data;
+   }
+ 
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 891b611663be..cf431868cd1e 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -4321,6 +4321,9 @@ export class Tabbrowser {
+     if (stateData.personalLocalOnly) {
+       group.setAttribute("personal-local-only", "true");
+     }
++    if (stateData.personalContainerId) {
++      group.setAttribute("personal-container-id", stateData.personalContainerId);
++    }
+     return group;
+   }
+ 
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 7e45ca4140fe..c21b3aec3b91 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -8,6 +8,8 @@ personal-groups-move-title = Move tabs to…
+ personal-groups-move-empty = No other groups
+ personal-groups-move-cancel = Cancel
+ personal-groups-menu-rename = Rename
++personal-groups-menu-move-left = Move group left
++personal-groups-menu-move-right = Move group right
+ personal-groups-menu-move = Move tabs to…
+ personal-groups-menu-cloud-remove = Remove from cloud
+ personal-groups-menu-unpin-panel = Unpin from panel
+@@ -94,6 +96,19 @@ personal-preferences-topbar-font-default =
+ ## Personal browser: end-to-end encrypted sync
+ 
+ personal-groups-menu-cloud-save = Make cloud group
++personal-groups-container-status = Container: { $name } (not synced)
++personal-groups-container-badge =
++    .title = Container: { $name } (not synced)
++    .aria-label = Container: { $name } (not synced)
++personal-groups-dialog-container = Container
++personal-groups-container-none = No container (regular group)
++personal-groups-container-occupied = { $name } (used by another group)
++personal-groups-dialog-container-title = Bind group to container?
++personal-groups-dialog-container-bind-message = Tabs in this group will be reopened in container “{ $name }”. Cookies and sessions are not transferred. The group will stay local and won't be synced.
++personal-groups-dialog-container-bind-confirm = Bind container
++personal-groups-dialog-container-unbind-title = Remove container from group?
++personal-groups-dialog-container-unbind-message = Tabs in this group will be reopened without a container. The group will stay local.
++personal-groups-dialog-container-unbind-confirm = Remove container
+ personal-groups-cloud-toggle-on-tooltip =
+     .title = Group sync is on. Click to turn it off
+     .aria-label = Group sync is on. Click to turn it off
+@@ -230,3 +245,20 @@ personal-sync-error-locked = Unlock the vault first.
+ personal-sync-error-inactive = Sync is not active in this window.
+ personal-sync-error-no-vault = Vault not found. Check the Yandex.Disk connection.
+ personal-sync-error-not-ready = Sync is still starting.
++
++## Personal browser: private tabs
++
++personal-toolbar-button-new-private-tab =
++    .label = New private tab
++    .tooltiptext = Open a new private tab
++personal-appmenuitem-new-private-tab = New private tab
++personal-menu-file-new-private-tab = New private tab
++personal-tab-context-new-private-tab = New private tab
++personal-tab-context-new-private-window = New private window
++personal-tab-context-toggle-private = { $isPrivate ->
++    [true] Exit private tab
++   *[false] Make tab private
++}
++personal-toolbar-context-new-private-tab = New private tab
++personal-toolbar-context-new-private-window = New private window
++personal-context-open-link-private-tab = Open Link in New Private Tab

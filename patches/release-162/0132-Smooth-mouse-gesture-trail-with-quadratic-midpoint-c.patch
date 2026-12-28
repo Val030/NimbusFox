@@ -1,0 +1,135 @@
+From c1746cf2ced502a15b7aac889d0340d1cba12b4d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 27 Dec 2026 17:53:22 +0300
+Subject: [PATCH 132/158] Smooth mouse gesture trail with quadratic midpoint
+ curves
+
+---
+ .../content/personal-mouse-gestures.mjs       | 71 ++++++++++++++++---
+ 1 file changed, 61 insertions(+), 10 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-mouse-gestures.mjs b/browser/components/personal/content/personal-mouse-gestures.mjs
+index b004f17f1aef..6fe7315aea80 100644
+--- a/browser/components/personal/content/personal-mouse-gestures.mjs
++++ b/browser/components/personal/content/personal-mouse-gestures.mjs
+@@ -432,7 +432,8 @@ export class PersonalMouseGesturesManager {
+       trailPoints: [point],
+       pendingTrailPoints: [],
+       pointCount: 1,
+-      lastDrawnPoint: point,
++      trailLastPoint: point,
++      trailLastEnd: point,
+       currentPoint: point,
+       showTrail,
+       showHint,
+@@ -533,6 +534,7 @@ export class PersonalMouseGesturesManager {
+         }
+         if (gesture.showTrail) {
+           this._flushTrail();
++          this._finishTrailPath();
+         }
+       }
+     }
+@@ -759,7 +761,8 @@ export class PersonalMouseGesturesManager {
+       Math.PI * 2
+     );
+     ctx.fill();
+-    gesture.lastDrawnPoint = point;
++    gesture.trailLastPoint = point;
++    gesture.trailLastEnd = point;
+   }
+ 
+   _recordTrailPoint(point) {
+@@ -800,20 +803,53 @@ export class PersonalMouseGesturesManager {
+     }
+     const ctx = this._ctx;
+     this._applyTrailStyle(gesture);
+-    const last = gesture.lastDrawnPoint || gesture.trailPoints[0] || pending[0];
+-    let previous = last;
++    const startEnd = gesture.trailLastEnd || gesture.trailLastPoint || pending[0];
++    let lastPoint = gesture.trailLastPoint || startEnd;
++    let endX = startEnd.x;
++    let endY = startEnd.y;
+     ctx.beginPath();
+-    ctx.moveTo(last.x, last.y);
++    ctx.moveTo(endX, endY);
+     for (let i = 0; i < pending.length; i++) {
+       const point = pending[i];
+-      ctx.lineTo(point.x, point.y);
+-      previous = point;
++      const midX = (lastPoint.x + point.x) / 2;
++      const midY = (lastPoint.y + point.y) / 2;
++      ctx.quadraticCurveTo(lastPoint.x, lastPoint.y, midX, midY);
++      lastPoint = point;
++      endX = midX;
++      endY = midY;
+     }
+     ctx.stroke();
+-    gesture.lastDrawnPoint = previous;
++    gesture.trailLastPoint = lastPoint;
++    gesture.trailLastEnd = { x: endX, y: endY };
+     pending.length = 0;
+   }
+ 
++  _finishTrailPath() {
++    const gesture = this._gesture;
++    if (
++      !gesture ||
++      !gesture.showTrail ||
++      gesture.cancelled ||
++      !this._ctx ||
++      !gesture.trailLastEnd ||
++      !gesture.trailLastPoint
++    ) {
++      return;
++    }
++    const end = gesture.trailLastEnd;
++    const target = gesture.trailLastPoint;
++    if (end.x === target.x && end.y === target.y) {
++      return;
++    }
++    const ctx = this._ctx;
++    this._applyTrailStyle(gesture);
++    ctx.beginPath();
++    ctx.moveTo(end.x, end.y);
++    ctx.lineTo(target.x, target.y);
++    ctx.stroke();
++    gesture.trailLastEnd = target;
++  }
++
+   _redrawTrail(gesture) {
+     const ctx = this._ctx;
+     if (!ctx || !gesture) {
+@@ -836,15 +872,30 @@ export class PersonalMouseGesturesManager {
+         Math.PI * 2
+       );
+       ctx.fill();
++      gesture.trailLastPoint = points[0];
++      gesture.trailLastEnd = points[0];
+     } else {
+       ctx.beginPath();
+       ctx.moveTo(points[0].x, points[0].y);
++      let lastPoint = points[0];
++      let endX = points[0].x;
++      let endY = points[0].y;
+       for (let i = 1; i < points.length; i++) {
+-        ctx.lineTo(points[i].x, points[i].y);
++        const point = points[i];
++        const midX = (lastPoint.x + point.x) / 2;
++        const midY = (lastPoint.y + point.y) / 2;
++        ctx.quadraticCurveTo(lastPoint.x, lastPoint.y, midX, midY);
++        lastPoint = point;
++        endX = midX;
++        endY = midY;
++      }
++      if (endX !== lastPoint.x || endY !== lastPoint.y) {
++        ctx.lineTo(lastPoint.x, lastPoint.y);
+       }
+       ctx.stroke();
++      gesture.trailLastPoint = lastPoint;
++      gesture.trailLastEnd = lastPoint;
+     }
+-    gesture.lastDrawnPoint = points[points.length - 1];
+     gesture.pendingTrailPoints.length = 0;
+   }
+ 

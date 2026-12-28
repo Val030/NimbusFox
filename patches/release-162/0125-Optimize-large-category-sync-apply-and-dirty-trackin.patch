@@ -1,0 +1,704 @@
+From 2c5862cd6cd184a0332805d569f1c31521068b36 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 26 Dec 2026 23:05:59 +0300
+Subject: [PATCH 125/158] Optimize large-category sync apply and dirty tracking
+
+---
+ .../content/personal-sync-bookmarks.mjs       | 189 ++++++++++++++++--
+ .../content/personal-sync-history.mjs         |  85 +++++---
+ .../content/personal-sync-passwords.mjs       |  10 +-
+ .../personal/content/personal-sync.mjs        |  92 ++++++++-
+ 4 files changed, 326 insertions(+), 50 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-sync-bookmarks.mjs b/browser/components/personal/content/personal-sync-bookmarks.mjs
+index 04c528ed9c73..45667596719c 100644
+--- a/browser/components/personal/content/personal-sync-bookmarks.mjs
++++ b/browser/components/personal/content/personal-sync-bookmarks.mjs
+@@ -187,6 +187,9 @@ export function createBookmarksAdapter() {
+     },
+ 
+     async apply(mergedRecords, localEntries) {
++      const startedAt = Date.now();
++      const timings = {};
++      this.lastApplyTimings = null;
+       const SOURCE_SYNC = PlacesUtils.bookmarks.SOURCES.SYNC;
+       const live = new Map();
+       const deletedIds = [];
+@@ -248,6 +251,7 @@ export function createBookmarksAdapter() {
+       }
+ 
+       const fallbackParent = PlacesUtils.bookmarks.unfiledGuid;
++      const folderChildrenChanged = new Set();
+       const parentKnown = guid =>
+         ROOT_GUIDS.has(guid) || live.has(guid) || localMap.has(guid);
+       const parentActual = guid =>
+@@ -292,14 +296,133 @@ export function createBookmarksAdapter() {
+         try {
+           await PlacesUtils.bookmarks.insert(info);
+           localMap.set(id, { ...fields, parentGuid: parent });
++          folderChildrenChanged.add(parent);
+           return true;
+         } catch (error) {
+           return false;
+         }
+       };
+ 
+-      // Create missing folders first (so children can be placed), then other
+-      // items. Repeat until stable to handle arbitrary nesting.
++      // Bulk-insert missing subtrees reachable from existing folders.
++      const missingIds = new Set();
++      for (const id of live.keys()) {
++        if (!ROOT_GUIDS.has(id) && !localMap.has(id)) {
++          missingIds.add(id);
++        }
++      }
++      const missingChildrenByParent = new Map();
++      for (const id of missingIds) {
++        const fields = live.get(id);
++        let parent = resolveParent(fields);
++        if (!parentActual(parent) && !missingIds.has(parent)) {
++          parent = fallbackParent;
++        }
++        let list = missingChildrenByParent.get(parent);
++        if (!list) {
++          list = [];
++          missingChildrenByParent.set(parent, list);
++        }
++        list.push(id);
++      }
++      const orderedChildIds = (parentId, ids) => {
++        const parentFields = live.get(parentId);
++        const wanted = parentFields?.children || [];
++        const remaining = new Set(ids);
++        const ordered = [];
++        for (const childId of wanted) {
++          if (remaining.delete(childId)) {
++            ordered.push(childId);
++          }
++        }
++        const extras = [...remaining].sort((a, b) => {
++          const left = live.get(a);
++          const right = live.get(b);
++          return (
++            (left?.dateAdded || 0) - (right?.dateAdded || 0) ||
++            a.localeCompare(b)
++          );
++        });
++        return ordered.concat(extras);
++      };
++      const buildMissingNode = (id, building) => {
++        if (building.has(id) || !missingIds.has(id)) {
++          return null;
++        }
++        const fields = live.get(id);
++        const type = typeForKind(fields.kind);
++        if (!type || ROOT_GUIDS.has(id)) {
++          return null;
++        }
++        if (fields.kind === "bookmark" && !fields.url) {
++          return null;
++        }
++        building.add(id);
++        const date = fields.dateAdded ? new Date(fields.dateAdded) : new Date();
++        const node = {
++          guid: id,
++          type,
++          title: fields.kind === "separator" ? "" : fields.title,
++          dateAdded: date,
++          lastModified: date,
++        };
++        if (fields.kind === "bookmark") {
++          node.url = fields.url;
++        }
++        if (fields.kind === "folder") {
++          const childIds = missingChildrenByParent.get(id) || [];
++          node.children = orderedChildIds(id, childIds)
++            .map(childId => buildMissingNode(childId, building))
++            .filter(Boolean);
++        }
++        building.delete(id);
++        return node;
++      };
++      const markInsertedTree = (node, parentGuid) => {
++        localMap.set(node.guid, {
++          ...live.get(node.guid),
++          parentGuid,
++        });
++        if (node.type === PlacesUtils.bookmarks.TYPE_FOLDER) {
++          folderChildrenChanged.add(node.guid);
++        }
++        for (const child of node.children || []) {
++          markInsertedTree(child, node.guid);
++        }
++      };
++      const bulkStartedAt = Date.now();
++      const actualParents = new Set([...ROOT_GUIDS, ...localMap.keys()]);
++      for (const parentId of actualParents) {
++        const childIds = missingChildrenByParent.get(parentId);
++        if (!childIds?.length || !parentActual(parentId)) {
++          continue;
++        }
++        const building = new Set();
++        const children = orderedChildIds(parentId, childIds)
++          .map(id => buildMissingNode(id, building))
++          .filter(Boolean);
++        if (!children.length) {
++          continue;
++        }
++        try {
++          await PlacesUtils.bookmarks.insertTree({
++            guid: parentId,
++            source: SOURCE_SYNC,
++            children,
++          });
++          for (const node of children) {
++            markInsertedTree(node, parentId);
++          }
++          folderChildrenChanged.add(parentId);
++        } catch (error) {
++          timings.bulkError = String(error?.message || error);
++          // Fall back to per-record insertion below.
++        }
++      }
++
++      timings.bulkInsertMs = Date.now() - bulkStartedAt;
++      const fallbackStartedAt = Date.now();
++      // Create any remaining missing folders first, then other items.
++      // Repeat until stable to handle arbitrary nesting and invalid records.
+       const folders = [...live.entries()].filter(
+         ([id, fields]) => fields.kind === "folder" && !ROOT_GUIDS.has(id)
+       );
+@@ -372,8 +495,9 @@ export function createBookmarksAdapter() {
+         }
+       }
+ 
++      timings.fallbackInsertMs = Date.now() - fallbackStartedAt;
++      const updateStartedAt = Date.now();
+       // Update existing items (title, url, parent moves).
+-      const folderChildrenChanged = new Set();
+       for (const [id, fields] of live) {
+         if (ROOT_GUIDS.has(id)) {
+           continue;
+@@ -428,23 +552,32 @@ export function createBookmarksAdapter() {
+         }
+       }
+ 
++      timings.updateMs = Date.now() - updateStartedAt;
++      const reorderStartedAt = Date.now();
+       // Effective child order: the folder's LWW children list filtered to live
+       // items whose parent really is this folder, followed by any concurrent
+       // additions that were not in the winning list.
++      const liveChildrenByParent = new Map();
++      for (const [id, fields] of live) {
++        if (ROOT_GUIDS.has(id)) {
++          continue;
++        }
++        const desiredParent = resolveParent(fields);
++        if (!parentActual(desiredParent)) {
++          continue;
++        }
++        let list = liveChildrenByParent.get(desiredParent);
++        if (!list) {
++          list = [];
++          liveChildrenByParent.set(desiredParent, list);
++        }
++        list.push({ id, fields });
++      }
+       for (const [folderId, folderFields] of live) {
+         if (folderFields.kind !== "folder") {
+           continue;
+         }
+-        const childrenOfFolder = [];
+-        for (const [id, fields] of live) {
+-          if (id === folderId || ROOT_GUIDS.has(id)) {
+-            continue;
+-          }
+-          const desiredParent = resolveParent(fields);
+-          if (desiredParent === folderId) {
+-            childrenOfFolder.push({ id, fields });
+-          }
+-        }
++        const childrenOfFolder = liveChildrenByParent.get(folderId) || [];
+         if (!childrenOfFolder.length) {
+           continue;
+         }
+@@ -470,6 +603,18 @@ export function createBookmarksAdapter() {
+         if (!ordered.length) {
+           continue;
+         }
++        const localFolder = localMap.get(folderId);
++        if (
++          !folderChildrenChanged.has(folderId) &&
++          localFolder &&
++          Array.isArray(localFolder.children) &&
++          localFolder.children.length === ordered.length &&
++          localFolder.children.every(
++            (childId, index) => childId === ordered[index]
++          )
++        ) {
++          continue;
++        }
+         try {
+           await PlacesUtils.bookmarks.reorder(folderId, ordered, {
+             source: SOURCE_SYNC,
+@@ -479,20 +624,29 @@ export function createBookmarksAdapter() {
+         }
+       }
+ 
++      timings.reorderMs = Date.now() - reorderStartedAt;
++      const tagsStartedAt = Date.now();
+       // Apply tags from the union across live bookmarks sharing a URL.
+       const tagsByURL = new Map();
+       for (const fields of live.values()) {
+-        if (fields.kind !== "bookmark" || !fields.url) {
++        if (fields.kind !== "bookmark" || !fields.url || !fields.tags?.length) {
+           continue;
+         }
+         if (!tagsByURL.has(fields.url)) {
+           tagsByURL.set(fields.url, new Set());
+         }
+-        for (const tag of fields.tags || []) {
++        for (const tag of fields.tags) {
+           tagsByURL.get(fields.url).add(tag);
+         }
+       }
+-      for (const [url, desiredSet] of tagsByURL) {
++      const urlsToCheck = new Set(tagsByURL.keys());
++      for (const fields of localMap.values()) {
++        if (fields.kind === "bookmark" && fields.url && fields.tags?.length) {
++          urlsToCheck.add(fields.url);
++        }
++      }
++      for (const url of urlsToCheck) {
++        const desiredSet = tagsByURL.get(url) || new Set();
+         const desired = [...desiredSet].sort();
+         try {
+           const uri = Services.io.newURI(url);
+@@ -509,6 +663,9 @@ export function createBookmarksAdapter() {
+           // Tagging is best-effort for non-taggable URLs.
+         }
+       }
++      timings.tagsMs = Date.now() - tagsStartedAt;
++      timings.totalMs = Date.now() - startedAt;
++      this.lastApplyTimings = timings;
+     },
+   };
+ }
+diff --git a/browser/components/personal/content/personal-sync-history.mjs b/browser/components/personal/content/personal-sync-history.mjs
+index 4546cbda120a..a5e3deeaf301 100644
+--- a/browser/components/personal/content/personal-sync-history.mjs
++++ b/browser/components/personal/content/personal-sync-history.mjs
+@@ -146,6 +146,8 @@ export function createHistoryAdapter() {
+           return new Date(ms);
+         }
+       };
++      const pendingInserts = [];
++      const pendingTitles = [];
+ 
+       for (const [id, record] of Object.entries(mergedRecords || {})) {
+         const url = String(id || record.url || "");
+@@ -174,15 +176,12 @@ export function createHistoryAdapter() {
+               date: clampDate(visit.date),
+               transition: visit.type,
+             }));
+-          if (!visits.length) {
+-            continue;
+-          }
+-          try {
+-            await PlacesUtils.history.insertMany([
+-              { url: fields.url, title: fields.title, visits },
+-            ]);
+-          } catch (error) {
+-            // Ignore malformed or non-insertable history URLs.
++          if (visits.length) {
++            pendingInserts.push({
++              url: fields.url,
++              title: fields.title,
++              visits,
++            });
+           }
+           continue;
+         }
+@@ -199,28 +198,58 @@ export function createHistoryAdapter() {
+             date: clampDate(visit.date),
+             transition: visit.type,
+           }));
++        if (missingVisits.length) {
++          pendingInserts.push({
++            url: fields.url,
++            title: fields.title,
++            visits: missingVisits,
++          });
++        } else if (local.title !== fields.title) {
++          pendingTitles.push({ url: fields.url, title: fields.title });
++        }
++      }
++
++      const INSERT_BATCH_SIZE = 500;
++      for (
++        let offset = 0;
++        offset < pendingInserts.length;
++        offset += INSERT_BATCH_SIZE
++      ) {
++        const batch = pendingInserts.slice(offset, offset + INSERT_BATCH_SIZE);
+         try {
+-          if (missingVisits.length) {
+-            await PlacesUtils.history.insertMany([
+-              {
+-                url: fields.url,
+-                title: fields.title,
+-                visits: missingVisits,
+-              },
+-            ]);
+-          } else if (local.title !== fields.title) {
+-            await PlacesUtils.withConnectionWrapper(
+-              "PersonalSync: history title",
+-              db =>
+-                db.executeCached(
+-                  `UPDATE moz_places SET title = :title
+-                   WHERE url_hash = hash(:url) AND url = :url`,
+-                  { url: fields.url, title: fields.title }
+-                )
+-            );
++          await PlacesUtils.history.insertMany(batch);
++        } catch (error) {
++          // Isolate malformed or non-insertable URLs so valid entries apply.
++          for (const entry of batch) {
++            try {
++              await PlacesUtils.history.insertMany([entry]);
++            } catch (entryError) {
++              // Ignore malformed or non-insertable history URLs.
++            }
+           }
++        }
++      }
++
++      if (pendingTitles.length) {
++        try {
++          await PlacesUtils.withConnectionWrapper(
++            "PersonalSync: history titles",
++            async db => {
++              for (const item of pendingTitles) {
++                try {
++                  await db.executeCached(
++                    `UPDATE moz_places SET title = :title
++                     WHERE url_hash = hash(:url) AND url = :url`,
++                    { url: item.url, title: item.title }
++                  );
++                } catch (error) {
++                  // Keep going with the remaining history records.
++                }
++              }
++            }
++          );
+         } catch (error) {
+-          // Keep going with the remaining history records.
++          // Keep going if the title batch cannot be applied.
+         }
+       }
+     },
+diff --git a/browser/components/personal/content/personal-sync-passwords.mjs b/browser/components/personal/content/personal-sync-passwords.mjs
+index 2005b8591608..a197019137f5 100644
+--- a/browser/components/personal/content/personal-sync-passwords.mjs
++++ b/browser/components/personal/content/personal-sync-passwords.mjs
+@@ -119,6 +119,7 @@ export function createPasswordsAdapter() {
+ 
+     async apply(mergedRecords) {
+       const { map: localMap } = await fetchLocalLogins();
++      const pendingAdds = [];
+ 
+       for (const [id, record] of Object.entries(mergedRecords || {})) {
+         const local = localMap.get(id) || null;
+@@ -178,11 +179,14 @@ export function createPasswordsAdapter() {
+         if (!login) {
+           continue;
+         }
++        pendingAdds.push(login);
++      }
++
++      if (pendingAdds.length) {
+         try {
+-          const created = await Services.logins.addLoginAsync(login);
+-          localMap.set(id, { login: created || login, fields });
++          await Services.logins.addLogins(pendingAdds);
+         } catch (error) {
+-          // Invalid or duplicate login: keep going with other entries.
++          // Invalid or duplicate logins are skipped by the login manager.
+         }
+       }
+     },
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 0a94a6c00e13..25b9703c75db 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -103,6 +103,7 @@ const CATEGORIES_SHADOW_AAD = "personal-sync/shadow/v1";
+ const SHADOW_VERSION = 2;
+ const SYNC_NETWORK_CONCURRENCY = 4;
+ const FOCUS_SYNC_MIN_INTERVAL_MS = 15000;
++const FULL_LOCAL_SCAN_INTERVAL_MS = 5 * 60 * 1000;
+ const UTF8_ENCODER = new TextEncoder();
+ const VALID_CLOUD_IDS = /^[A-Za-z0-9_-]+$/;
+ const INTERNAL_LOGIN_ORIGIN = "https://personal-sync.invalid";
+@@ -254,6 +255,8 @@ export class PersonalSync {
+     this._categoryErrors = {};
+     this._categoryPushTimer = 0;
+     this._pendingCategories = new Set();
++    this._dirtyCategories = new Set();
++    this._lastFullLocalScanAt = 0;
+     this._dataObservers = null;
+     this._addonListener = null;
+     this._syncAddonMissing = new Set();
+@@ -407,7 +410,17 @@ export class PersonalSync {
+           return;
+         }
+         if (
+-          !["add", "modify", "remove", "removeAll"].includes(String(data))
++          ![
++            "add",
++            "modify",
++            "remove",
++            "removeAll",
++            "addLogin",
++            "modifyLogin",
++            "removeLogin",
++            "removeAllLogins",
++            "importLogins",
++          ].includes(String(data))
+         ) {
+           return;
+         }
+@@ -935,6 +948,11 @@ export class PersonalSync {
+     this._dirty = true;
+     if (category) {
+       this._pendingCategories.add(category);
++      this._dirtyCategories.add(category);
++    } else {
++      for (const name of SYNC_CATEGORIES) {
++        this._dirtyCategories.add(name);
++      }
+     }
+     if (this._categoryPushTimer) {
+       return;
+@@ -964,6 +982,7 @@ export class PersonalSync {
+       getSyncPrefs().enabled &&
+       this.masterKeyBytes
+     ) {
++      this._dirtyCategories.add(category);
+       this._forceSync = true;
+       this.#scheduleInitialSync(0);
+     }
+@@ -1378,6 +1397,8 @@ export class PersonalSync {
+     this._categoryKeys.clear();
+     this._categoryErrors = {};
+     this._syncAddonMissing.clear();
++    this._dirtyCategories.clear();
++    this._lastFullLocalScanAt = 0;
+     setSyncPrefBool(SYNC_PREFS.enabled, true);
+     if (getSyncPrefs().rememberKey) {
+       try {
+@@ -1422,6 +1443,7 @@ export class PersonalSync {
+     this.state.lastError = null;
+     this.state.paused = false;
+     this._lastError = null;
++    this._forceSync = true;
+     await this.store.saveState();
+     this.markGroupsCloudByDefault();
+     this.#startPeriodicTimer();
+@@ -1599,6 +1621,8 @@ export class PersonalSync {
+     this._categoryKeys.clear();
+     this._categoryErrors = {};
+     this._pendingCategories.clear();
++    this._dirtyCategories.clear();
++    this._lastFullLocalScanAt = 0;
+     this._syncAddonMissing.clear();
+     await this.#removeCategoriesShadowFile();
+     this._forceSync = false;
+@@ -1926,9 +1950,11 @@ export class PersonalSync {
+     return changedIds.length > 0;
+   }
+ 
+-  async #syncCategory(adapter, provider, dataEntries, dirtySet) {
++  async #syncCategory(adapter, provider, dataEntries, dirtySet, timings = null) {
+     const category = adapter.category;
+     const catState = this.#ensureCategoryState(category);
++    const startedAt = Date.now();
++    const timing = timings ? (timings[category] ||= {}) : null;
+     try {
+       const categoryKey = await this.#getCategoryKey(category);
+       const remoteEntries = new Map();
+@@ -1965,6 +1991,15 @@ export class PersonalSync {
+         needDownload.push({ shard, entry, key });
+       }
+ 
++      if (catState.initialized && !needDownload.length && !dirtySet.size) {
++        if (timing) {
++          timing.skipped = true;
++        }
++        delete this._categoryErrors[category];
++        return;
++      }
++
++      const downloadStartedAt = Date.now();
+       const downloadedShards = new Map();
+       const downloaded = await runWithConcurrency(
+         needDownload,
+@@ -2014,12 +2049,17 @@ export class PersonalSync {
+           size: item.entry.size || 0,
+         };
+       }
++      if (timing) {
++        timing.downloadMs = Date.now() - downloadStartedAt;
++        timing.downloadedShards = downloadedShards.size;
++      }
+ 
+       const remoteMerged = {};
+       for (const records of downloadedShards.values()) {
+         Object.assign(remoteMerged, records);
+       }
+ 
++      const collectStartedAt = Date.now();
+       let localEntries;
+       try {
+         localEntries = await adapter.collect(
+@@ -2030,6 +2070,10 @@ export class PersonalSync {
+       } catch (error) {
+         throw normalizeError(error, "category-collect-failed");
+       }
++      if (timing) {
++        timing.collectMs = Date.now() - collectStartedAt;
++        timing.localEntries = localEntries.length;
++      }
+ 
+       const changedIds = [];
+       if (!catState.initialized) {
+@@ -2066,8 +2110,12 @@ export class PersonalSync {
+         }
+       );
+ 
++      const applyStartedAt = Date.now();
+       let applyResult = null;
+       if (categoryNeedsApply(merged, localEntries)) {
++        if (timing) {
++          timing.applied = true;
++        }
+         this._applying = true;
+         try {
+           applyResult = await adapter.apply(merged, localEntries);
+@@ -2077,6 +2125,12 @@ export class PersonalSync {
+           this._applying = false;
+         }
+       }
++      if (timing) {
++        timing.applyMs = Date.now() - applyStartedAt;
++        if (adapter.lastApplyTimings) {
++          timing.applyBreakdown = adapter.lastApplyTimings;
++        }
++      }
+       if (category === "addons") {
+         catState.missing = applyResult
+           ? [...new Set(applyResult.missingIds || [])]
+@@ -2115,6 +2169,7 @@ export class PersonalSync {
+         }
+         pendingUploads.push({ shard, key, records });
+       }
++      const uploadStartedAt = Date.now();
+       await runWithConcurrency(
+         pendingUploads,
+         SYNC_NETWORK_CONCURRENCY,
+@@ -2142,9 +2197,16 @@ export class PersonalSync {
+           };
+         }
+       );
++      if (timing) {
++        timing.uploadMs = Date.now() - uploadStartedAt;
++        timing.uploadedShards = pendingUploads.length;
++      }
+       delete this._categoryErrors[category];
+     } finally {
+       catState.dirtyShards = [...dirtySet];
++      if (timing) {
++        timing.totalMs = Date.now() - startedAt;
++      }
+     }
+   }
+ 
+@@ -2212,7 +2274,13 @@ export class PersonalSync {
+     let categoryLocalChanged = false;
+     let hasUninitializedCategories = false;
+     const categoryDirtySets = new Map();
++    const syncTimings = { categories: {} };
++    const forceFullScan = Boolean(this._forceSync);
+     if (await this.#ensureCategoriesLoaded()) {
++      const fullLocalScan =
++        forceFullScan ||
++        Date.now() - this._lastFullLocalScanAt >= FULL_LOCAL_SCAN_INTERVAL_MS;
++      const categoriesCollectStartedAt = Date.now();
+       for (const adapter of this.#getAdapters()) {
+         const category = adapter.category;
+         if (!getSyncCategoryEnabled(category)) {
+@@ -2225,6 +2293,10 @@ export class PersonalSync {
+         }
+         const dirtySet = new Set(catState.dirtyShards || []);
+         categoryDirtySets.set(category, dirtySet);
++        if (!fullLocalScan && !this._dirtyCategories.has(category)) {
++          continue;
++        }
++        this._dirtyCategories.delete(category);
+         try {
+           const changed = await this.#collectCategoryLocal(
+             adapter,
+@@ -2233,11 +2305,16 @@ export class PersonalSync {
+           );
+           categoryLocalChanged = categoryLocalChanged || changed;
+         } catch (error) {
++          this._dirtyCategories.add(category);
+           const normalized = normalizeError(error, "category-collect-failed");
+           this._categoryErrors[category] = normalized.code;
+         }
+         catState.dirtyShards = [...dirtySet];
+       }
++      if (fullLocalScan) {
++        this._lastFullLocalScanAt = Date.now();
++      }
++      syncTimings.categoriesCollectMs = Date.now() - categoriesCollectStartedAt;
+       await this.#saveCategoriesShadow();
+     }
+ 
+@@ -2253,6 +2330,7 @@ export class PersonalSync {
+     }
+     this._forceSync = false;
+     this._syncRunning = true;
++    const syncStartedAt = Date.now();
+     this.#emit();
+     try {
+       if (!this.groupsKey) {
+@@ -2718,7 +2796,13 @@ export class PersonalSync {
+             categoryDirtySets.get(category) ||
+             new Set(catState.dirtyShards || []);
+           try {
+-            await this.#syncCategory(adapter, provider, dataEntries, dirtySet);
++            await this.#syncCategory(
++              adapter,
++              provider,
++              dataEntries,
++              dirtySet,
++              syncTimings.categories
++            );
+           } catch (error) {
+             const normalized = normalizeError(error, "category-sync-failed");
+             this._categoryErrors[category] = normalized.code;
+@@ -2731,12 +2815,14 @@ export class PersonalSync {
+       this.state.lastSyncAt = Date.now();
+       this.state.lastError = null;
+       this._lastError = null;
++      syncTimings.totalMs = Date.now() - syncStartedAt;
+       await this.store.saveState();
+       this.#emit();
+       return {
+         ok: true,
+         localChanged: localChanged || containersLocalChanged,
+         categoryErrors: { ...this._categoryErrors },
++        timings: syncTimings,
+       };
+     } catch (error) {
+       const normalized = normalizeError(error);

@@ -1,0 +1,2217 @@
+From a62478512dd758cd9ba4822a761b9fc77b6b06d2 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 28 Dec 2026 20:46:08 +0300
+Subject: [PATCH 158/158] Round 54: add Dropbox App Folder provider (PKCE
+ OAuth, refresh, content_hash cache), shared loopback OAuth server and privacy
+ docs groundwork
+
+---
+ browser/app/profile/firefox.js                |  20 +
+ .../personal/content/personal-dropbox-auth.js |  37 +
+ .../content/personal-dropbox-auth.xhtml       |  43 +
+ .../content/personal-sync-dropbox-auth.mjs    | 265 ++++++
+ .../content/personal-sync-dropbox.mjs         | 775 ++++++++++++++++++
+ .../content/personal-sync-oauth-loopback.mjs  | 206 +++++
+ .../content/personal-sync-providers.mjs       | 198 ++++-
+ .../content/personal-sync-settings.mjs        |  28 +
+ .../personal/content/personal-sync-store.mjs  |  43 +
+ .../content/personal-sync-yandex-auth.mjs     | 209 +----
+ .../personal/content/personal-sync.mjs        |  42 +-
+ browser/components/personal/jar.mn            |   5 +
+ browser/locales/en-US/browser/personal.ftl    |  22 +
+ 13 files changed, 1672 insertions(+), 221 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-dropbox-auth.js
+ create mode 100644 browser/components/personal/content/personal-dropbox-auth.xhtml
+ create mode 100644 browser/components/personal/content/personal-sync-dropbox-auth.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-dropbox.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-oauth-loopback.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 35f7246dba21..b91b35d183c5 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1309,6 +1309,26 @@ pref(
+ pref("browser.personal.sync.yandex.apiBase", "https://cloud-api.yandex.net/v1/disk");
+ pref("browser.personal.sync.yandex.retryBaseDelayMs", 1000);
+ pref("browser.personal.sync.yandex.maxRetries", 4);
++pref("browser.personal.sync.dropbox.appKey", "y4kharsk3n13a3r");
++pref(
++  "browser.personal.sync.dropbox.oauthAuthorizeUrl",
++  "https://www.dropbox.com/oauth2/authorize"
++);
++pref(
++  "browser.personal.sync.dropbox.oauthTokenUrl",
++  "https://api.dropboxapi.com/oauth2/token"
++);
++pref(
++  "browser.personal.sync.dropbox.redirectUri",
++  "http://127.0.0.1:17894/callback"
++);
++pref("browser.personal.sync.dropbox.apiBase", "https://api.dropboxapi.com/2");
++pref(
++  "browser.personal.sync.dropbox.contentBase",
++  "https://content.dropboxapi.com/2"
++);
++pref("browser.personal.sync.dropbox.retryBaseDelayMs", 1000);
++pref("browser.personal.sync.dropbox.maxRetries", 4);
+ pref("browser.personal.sync.pushDelayMs", 700);
+ pref("browser.personal.sync.autoSyncIntervalSeconds", 30);
+ pref("browser.personal.sync.categories.bookmarks", true);
+diff --git a/browser/components/personal/content/personal-dropbox-auth.js b/browser/components/personal/content/personal-dropbox-auth.js
+new file mode 100644
+index 000000000000..ec51bf00d352
+--- /dev/null
++++ b/browser/components/personal/content/personal-dropbox-auth.js
+@@ -0,0 +1,37 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// NimbusFox Dropbox sign-in popup window. The OAuth URL is provided by the
++// active PersonalSync controller through the shared owner module.
++
++(function () {
++  "use strict";
++
++  const { getPendingAuthUrl } = ChromeUtils.importESModule(
++    "chrome://browser/content/personal/personal-sync-owner.mjs"
++  );
++
++  function loadAuthPage() {
++    const browser = document.getElementById("authBrowser");
++    const url = getPendingAuthUrl();
++    if (!browser || !url) {
++      window.close();
++      return;
++    }
++    try {
++      browser.loadURI(Services.io.newURI(url), {
++        triggeringPrincipal:
++          Services.scriptSecurityManager.getSystemPrincipal(),
++      });
++    } catch (error) {
++      console.error("PersonalSync: cannot load Dropbox auth page in popup", error);
++    }
++  }
++
++  if (document.readyState === "loading") {
++    window.addEventListener("DOMContentLoaded", loadAuthPage, { once: true });
++  } else {
++    loadAuthPage();
++  }
++})();
+diff --git a/browser/components/personal/content/personal-dropbox-auth.xhtml b/browser/components/personal/content/personal-dropbox-auth.xhtml
+new file mode 100644
+index 000000000000..a6bdb85ae25a
+--- /dev/null
++++ b/browser/components/personal/content/personal-dropbox-auth.xhtml
+@@ -0,0 +1,43 @@
++<?xml version="1.0"?>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++
++<?xml-stylesheet href="chrome://global/skin/global.css" type="text/css"?>
++
++<window xmlns:html="http://www.w3.org/1999/xhtml"
++        xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
++        id="personalDropboxAuth"
++        windowtype="Browser:PersonalDropboxAuth"
++        title="NimbusFox - Dropbox"
++        width="560"
++        height="720"
++        disablehistory="true"
++        sizemode="normal">
++
++  <linkset>
++    <html:link rel="stylesheet"
++               href="chrome://browser/content/personal/personal-yandex-auth.css"/>
++    <html:link rel="localization" href="branding/brand.ftl"/>
++    <html:link rel="localization" href="browser/personal.ftl"/>
++  </linkset>
++
++  <vbox id="authRoot" flex="1">
++    <hbox id="authHeader" class="auth-header" align="center">
++      <html:img id="authIcon" class="auth-icon"
++                src="chrome://branding/content/icon32.png" alt=""/>
++      <vbox class="auth-heading" flex="1">
++        <label class="auth-title" data-l10n-id="personal-sync-dropbox-popup-title">Dropbox sign-in</label>
++        <label class="auth-hint" data-l10n-id="personal-sync-dropbox-popup-hint">Sign in to your Dropbox account. The window will close automatically after access is granted.</label>
++      </vbox>
++    </hbox>
++    <browser id="authBrowser"
++             type="content"
++             remote="true"
++             flex="1"
++             disablehistory="true"
++             autoscroll="false"/>
++  </vbox>
++
++  <script src="chrome://browser/content/personal/personal-dropbox-auth.js"/>
++</window>
+diff --git a/browser/components/personal/content/personal-sync-dropbox-auth.mjs b/browser/components/personal/content/personal-sync-dropbox-auth.mjs
+new file mode 100644
+index 000000000000..762ae38543b9
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-dropbox-auth.mjs
+@@ -0,0 +1,265 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Dropbox OAuth popup flow: PKCE, popup window and loopback callback listener
++// (http://127.0.0.1:17894/callback).
++
++import {
++  buildDropboxAuthorizeUrl,
++  DROPBOX_LOOPBACK_REDIRECT_URI,
++  generatePkcePair,
++} from "chrome://browser/content/personal/personal-sync-dropbox.mjs";
++import {
++  isLoopbackRedirect,
++  OAuthLoopbackServer,
++} from "chrome://browser/content/personal/personal-sync-oauth-loopback.mjs";
++
++const { setPendingAuthUrl } = ChromeUtils.importESModule(
++  "chrome://browser/content/personal/personal-sync-owner.mjs"
++);
++
++const POPUP_URL = "chrome://browser/content/personal/personal-dropbox-auth.xhtml";
++const POPUP_NAME = "personal-dropbox-auth";
++const POPUP_FEATURES =
++  "chrome,dialog=no,resizable,width=560,height=720,centerscreen";
++const AUTH_TIMEOUT_MS = 10 * 60 * 1000;
++
++function oauthError(code, cause = null) {
++  const error = new Error(code);
++  error.code = code;
++  if (cause) {
++    error.cause = cause;
++  }
++  return error;
++}
++
++/**
++ * Owns one Dropbox OAuth attempt: popup window, loopback server, timers and
++ * cleanup.
++ */
++export class DropboxOAuthFlow {
++  constructor({ onCode, onError, onCancel }) {
++    this.onCode = onCode;
++    this.onError = onError;
++    this.onCancel = onCancel;
++    this.pending = null;
++    this._popup = null;
++    this._popupObserverRegistered = false;
++    this._popupObserver = subject => {
++      if (this._popup && subject === this._popup) {
++        this.#handlePopupClosed(subject);
++      }
++    };
++    this._timeoutTimer = 0;
++  }
++
++  get pendingInfo() {
++    if (!this.pending) {
++      return null;
++    }
++    return {
++      mode: this.pending.mode,
++      redirectUri: this.pending.redirectUri,
++      state: this.pending.state,
++      authUrl: this.pending.authUrl,
++    };
++  }
++
++  async start({ clientId, authorizeUrl, redirectUri }) {
++    this.cancel({ notify: false });
++    const pkce = await generatePkcePair();
++    const effectiveRedirectUri =
++      redirectUri || DROPBOX_LOOPBACK_REDIRECT_URI;
++    if (!isLoopbackRedirect(effectiveRedirectUri)) {
++      throw oauthError("dropbox-loopback-failed");
++    }
++    const server = new OAuthLoopbackServer({
++      redirectUri: effectiveRedirectUri,
++      expectedState: pkce.state,
++      onCallback: result => this.#handleLoopbackResult(result),
++    });
++    try {
++      server.start();
++    } catch (error) {
++      server.close();
++      throw oauthError("dropbox-loopback-failed", error);
++    }
++    let authUrl;
++    try {
++      authUrl = buildDropboxAuthorizeUrl({
++        appKey: clientId,
++        redirectUri: effectiveRedirectUri,
++        authorizeUrl,
++        challenge: pkce.challenge,
++        state: pkce.state,
++      });
++    } catch (error) {
++      server.close();
++      throw error;
++    }
++    const pending = {
++      clientId,
++      verifier: pkce.verifier,
++      state: pkce.state,
++      redirectUri: effectiveRedirectUri,
++      mode: "loopback",
++      authUrl,
++      server,
++      createdAt: Date.now(),
++    };
++    this.pending = pending;
++    try {
++      this.#openPopup(authUrl);
++    } catch (error) {
++      this.#cleanup({ closePopup: false });
++      throw error;
++    }
++    this._timeoutTimer = setTimeout(() => {
++      if (this.pending !== pending) {
++        return;
++      }
++      this.#finish({ notify: true, error: oauthError("dropbox-oauth-timeout") });
++    }, AUTH_TIMEOUT_MS);
++    return {
++      authUrl,
++      state: pkce.state,
++      mode: "loopback",
++      redirectUri: effectiveRedirectUri,
++      verifier: pkce.verifier,
++    };
++  }
++
++  #removePopupObserver() {
++    if (this._popupObserverRegistered) {
++      try {
++        Services.obs.removeObserver(this._popupObserver, "domwindowclosed");
++      } catch (error) {
++        // Ignore.
++      }
++      this._popupObserverRegistered = false;
++    }
++  }
++
++  closePopup() {
++    this.#clearTimers();
++    this.#removePopupObserver();
++    if (this._popup) {
++      const popup = this._popup;
++      this._popup = null;
++      try {
++        if (!popup.closed) {
++          popup.close();
++        }
++      } catch (error) {
++        // Ignore.
++      }
++    }
++    setPendingAuthUrl("");
++  }
++
++  cancel({ notify = true } = {}) {
++    const hadPending = Boolean(this.pending);
++    this.#cleanup({ closePopup: true });
++    if (notify && hadPending && this.onCancel) {
++      this.onCancel();
++    }
++  }
++
++  destroy() {
++    this.cancel({ notify: false });
++  }
++
++  #openPopup(authUrl) {
++    setPendingAuthUrl(authUrl);
++    let win;
++    try {
++      win = Services.ww.openWindow(
++        null,
++        POPUP_URL,
++        POPUP_NAME,
++        POPUP_FEATURES,
++        null
++      );
++    } catch (error) {
++      setPendingAuthUrl("");
++      throw oauthError("dropbox-popup-failed", error);
++    }
++    if (!win) {
++      setPendingAuthUrl("");
++      throw oauthError("dropbox-popup-failed");
++    }
++    this._popup = win;
++    try {
++      Services.obs.addObserver(this._popupObserver, "domwindowclosed");
++      this._popupObserverRegistered = true;
++    } catch (error) {
++      this._popupObserverRegistered = false;
++    }
++  }
++
++  #handlePopupClosed(win) {
++    if (this._popup !== win) {
++      return;
++    }
++    this.#removePopupObserver();
++    this._popup = null;
++    if (!this.pending) {
++      return;
++    }
++    this.#cleanup({ closePopup: false });
++    if (this.onCancel) {
++      this.onCancel();
++    }
++  }
++
++  #cleanup({ closePopup = false } = {}) {
++    this.#clearTimers();
++    const pending = this.pending;
++    this.pending = null;
++    if (pending?.server) {
++      pending.server.close();
++    }
++    if (closePopup) {
++      this.closePopup();
++    }
++  }
++
++  #finish({ notify = false, error = null } = {}) {
++    this.#cleanup({ closePopup: true });
++    if (error) {
++      if (this.onError) {
++        this.onError(error);
++      }
++    } else if (notify && this.onCancel) {
++      this.onCancel();
++    }
++  }
++
++  #handleLoopbackResult(result) {
++    if (!this.pending) {
++      return;
++    }
++    this.#clearTimers();
++    const pending = this.pending;
++    if (pending.server) {
++      pending.server.close();
++      pending.server = null;
++    }
++    if (result.error) {
++      this.#finish({
++        error: oauthError("dropbox-oauth-denied"),
++      });
++      return;
++    }
++    this.pending = null;
++    this.onCode(result.code);
++  }
++
++  #clearTimers() {
++    if (this._timeoutTimer) {
++      clearTimeout(this._timeoutTimer);
++      this._timeoutTimer = 0;
++    }
++  }
++}
+diff --git a/browser/components/personal/content/personal-sync-dropbox.mjs b/browser/components/personal/content/personal-sync-dropbox.mjs
+new file mode 100644
+index 000000000000..c2c33cd70d5b
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-dropbox.mjs
+@@ -0,0 +1,775 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Dropbox App Folder provider: OAuth 2.0 PKCE helpers, token exchange and a
++// Dropbox API v2 client that exposes the same storage surface as the
++// Yandex.Disk provider (list/getText/putText/delete/reset).
++
++import {
++  bytesToBase64Url,
++  generateRandomBytes,
++  sha256Base64Url,
++} from "chrome://browser/content/personal/personal-sync-crypto.mjs";
++
++const {
++  clearTimeout: timerClearTimeout,
++  setTimeout: timerSetTimeout,
++} = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
++
++// Public App key of the NimbusFox Dropbox app. PKCE protects the token
++// exchange, so no App secret is shipped or required.
++export const DEFAULT_DROPBOX_APP_KEY = "y4kharsk3n13a3r";
++export const DEFAULT_DROPBOX_AUTHORIZE_URL =
++  "https://www.dropbox.com/oauth2/authorize";
++export const DEFAULT_DROPBOX_TOKEN_URL =
++  "https://api.dropboxapi.com/oauth2/token";
++export const DROPBOX_API_BASE = "https://api.dropboxapi.com/2";
++export const DROPBOX_CONTENT_BASE = "https://content.dropboxapi.com/2";
++export const DROPBOX_LOOPBACK_REDIRECT_URI =
++  "http://127.0.0.1:17894/callback";
++export const DROPBOX_SCOPES =
++  "files.metadata.read files.content.read files.content.write";
++
++const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
++const DEFAULT_TOKEN_REQUEST_TIMEOUT_MS = 30000;
++const DROPBOX_HASH_BLOCK_BYTES = 4 * 1024 * 1024;
++
++function dropboxError(code, status = 0, cause = null) {
++  const error = new Error(code);
++  error.code = code;
++  if (status) {
++    error.status = status;
++  }
++  if (cause) {
++    error.cause = cause;
++  }
++  return error;
++}
++
++function createTimeoutController(timeoutMs) {
++  const timeout = Number(timeoutMs);
++  if (!(timeout > 0) || typeof AbortController === "undefined") {
++    return { signal: undefined, cancel: () => {} };
++  }
++  const controller = new AbortController();
++  const timer = timerSetTimeout(() => {
++    try {
++      controller.abort();
++    } catch (error) {
++      // Ignore abort failures.
++    }
++  }, timeout);
++  return {
++    signal: controller.signal,
++    cancel: () => {
++      try {
++        timerClearTimeout(timer);
++      } catch (error) {
++        // Ignore timer cleanup failures.
++      }
++    },
++  };
++}
++
++function isTransientStatus(status) {
++  return (
++    status === 0 ||
++    status === 408 ||
++    status === 425 ||
++    status === 429 ||
++    status === 500 ||
++    status === 502 ||
++    status === 503 ||
++    status === 504
++  );
++}
++
++function isRetryableDropboxError(error) {
++  if (!error) {
++    return false;
++  }
++  const code = error.code || error.message || "";
++  if (code === "dropbox-network" || code === "dropbox-rate-limited") {
++    return true;
++  }
++  if (code === "dropbox-api-error" || code === "dropbox-token-failed") {
++    return isTransientStatus(Number(error.status) || 0);
++  }
++  return false;
++}
++
++function attachRetryAfter(error, response) {
++  try {
++    const header = response?.headers?.get?.("Retry-After");
++    const seconds = Number(header);
++    if (Number.isFinite(seconds) && seconds > 0) {
++      error.retryAfterMs = Math.min(60000, Math.round(seconds * 1000));
++    }
++  } catch (headerError) {
++    // Ignore malformed Retry-After headers.
++  }
++  return error;
++}
++
++export async function generatePkcePair() {
++  const verifier = bytesToBase64Url(generateRandomBytes(64));
++  const challenge = await sha256Base64Url(verifier);
++  const state = bytesToBase64Url(generateRandomBytes(16));
++  return { verifier, challenge, state };
++}
++
++export function buildDropboxAuthorizeUrl({
++  appKey = DEFAULT_DROPBOX_APP_KEY,
++  redirectUri = DROPBOX_LOOPBACK_REDIRECT_URI,
++  authorizeUrl = DEFAULT_DROPBOX_AUTHORIZE_URL,
++  challenge,
++  state,
++}) {
++  const id = String(appKey ?? "").trim();
++  if (!id) {
++    throw dropboxError("dropbox-app-key-required");
++  }
++  if (!challenge || !state) {
++    throw dropboxError("dropbox-pkce-required");
++  }
++  let url;
++  try {
++    url = new URL(authorizeUrl);
++  } catch (error) {
++    throw dropboxError("dropbox-oauth-url-invalid");
++  }
++  url.searchParams.set("response_type", "code");
++  url.searchParams.set("client_id", id);
++  url.searchParams.set("redirect_uri", redirectUri);
++  url.searchParams.set("token_access_type", "offline");
++  url.searchParams.set("state", state);
++  url.searchParams.set("code_challenge", challenge);
++  url.searchParams.set("code_challenge_method", "S256");
++  return url.href;
++}
++
++async function postTokenRequest(
++  tokenUrl,
++  params,
++  timeoutMs = DEFAULT_TOKEN_REQUEST_TIMEOUT_MS
++) {
++  let response;
++  const timeout = createTimeoutController(timeoutMs);
++  try {
++    response = await fetch(tokenUrl, {
++      method: "POST",
++      headers: {
++        "Content-Type": "application/x-www-form-urlencoded",
++      },
++      body: new URLSearchParams(params).toString(),
++      credentials: "omit",
++      cache: "no-store",
++      signal: timeout.signal,
++    });
++  } catch (error) {
++    throw dropboxError("dropbox-network", 0, error);
++  } finally {
++    timeout.cancel();
++  }
++  const text = await response.text();
++  let payload = null;
++  try {
++    payload = JSON.parse(text);
++  } catch (error) {
++    payload = null;
++  }
++  if (!response.ok || !payload?.access_token) {
++    const details =
++      payload?.error_description || payload?.error || payload?.message || "";
++    const oauthError = String(payload?.error || "");
++    const code =
++      response.status === 401 || oauthError === "invalid_grant"
++        ? "dropbox-auth-required"
++        : "dropbox-token-failed";
++    const error = dropboxError(code, response.status);
++    error.oauthError = oauthError;
++    error.details = details;
++    throw error;
++  }
++  const expiresIn = Number(payload.expires_in);
++  return {
++    accessToken: String(payload.access_token),
++    refreshToken: payload.refresh_token
++      ? String(payload.refresh_token)
++      : null,
++    expiresAt:
++      Number.isFinite(expiresIn) && expiresIn > 0
++        ? Date.now() + expiresIn * 1000
++        : 0,
++    tokenType: String(payload.token_type || "bearer"),
++  };
++}
++
++/**
++ * Exchange a Dropbox authorization code using PKCE (no App secret).
++ *
++ * @param {object} options
++ * @returns {Promise<object>} token blob stored in the Login Manager
++ */
++export async function exchangeDropboxCode({
++  code,
++  appKey = DEFAULT_DROPBOX_APP_KEY,
++  verifier,
++  redirectUri = DROPBOX_LOOPBACK_REDIRECT_URI,
++  tokenUrl = DEFAULT_DROPBOX_TOKEN_URL,
++  timeoutMs = DEFAULT_TOKEN_REQUEST_TIMEOUT_MS,
++}) {
++  const trimmed = String(code || "").trim();
++  if (!trimmed) {
++    throw dropboxError("dropbox-code-required");
++  }
++  const id = String(appKey || "").trim();
++  if (!id) {
++    throw dropboxError("dropbox-app-key-required");
++  }
++  const token = await postTokenRequest(
++    tokenUrl,
++    {
++      grant_type: "authorization_code",
++      code: trimmed,
++      redirect_uri: redirectUri,
++      code_verifier: verifier,
++      client_id: id,
++    },
++    timeoutMs
++  );
++  return {
++    ...token,
++    appKey: id,
++    clientId: id,
++    scopes: DROPBOX_SCOPES,
++  };
++}
++
++function bytesToHex(buffer) {
++  const bytes = new Uint8Array(buffer);
++  let hex = "";
++  for (const byte of bytes) {
++    hex += byte.toString(16).padStart(2, "0");
++  }
++  return hex;
++}
++
++async function dropboxContentHash(text) {
++  const bytes = new TextEncoder().encode(String(text ?? ""));
++  if (bytes.length <= DROPBOX_HASH_BLOCK_BYTES) {
++    return bytesToHex(await crypto.subtle.digest("SHA-256", bytes));
++  }
++  const blockHashes = [];
++  for (let offset = 0; offset < bytes.length; offset += DROPBOX_HASH_BLOCK_BYTES) {
++    const chunk = bytes.subarray(offset, offset + DROPBOX_HASH_BLOCK_BYTES);
++    blockHashes.push(new Uint8Array(await crypto.subtle.digest("SHA-256", chunk)));
++  }
++  const combined = new Uint8Array(blockHashes.length * 32);
++  let position = 0;
++  for (const block of blockHashes) {
++    combined.set(block, position);
++    position += block.length;
++  }
++  return bytesToHex(await crypto.subtle.digest("SHA-256", combined));
++}
++
++function isDropboxNotFound(payload) {
++  if (!payload) {
++    return false;
++  }
++  const summary = String(payload.error_summary || "");
++  if (summary.includes("not_found")) {
++    return true;
++  }
++  try {
++    return JSON.stringify(payload.error || {}).includes("not_found");
++  } catch (error) {
++    return false;
++  }
++}
++
++function isDropboxConflict(payload) {
++  if (!payload) {
++    return false;
++  }
++  const summary = String(payload.error_summary || "");
++  return summary.includes("conflict") || summary.includes("exists");
++}
++
++function normalizeRelativeDir(relDir) {
++  return String(relDir || "")
++    .split("/")
++    .filter(Boolean);
++}
++
++export class DropboxProvider {
++  constructor({
++    token,
++    appKey = DEFAULT_DROPBOX_APP_KEY,
++    apiBase = DROPBOX_API_BASE,
++    contentBase = DROPBOX_CONTENT_BASE,
++    tokenUrl = DEFAULT_DROPBOX_TOKEN_URL,
++    fetchImpl = null,
++    onTokenUpdated = null,
++    retryBaseDelayMs = 1000,
++    maxRetries = 4,
++    requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
++  }) {
++    if (!token?.accessToken) {
++      throw dropboxError("dropbox-auth-required");
++    }
++    this.kind = "dropbox";
++    this.token = { ...token };
++    this.appKey = String(
++      appKey || token.appKey || token.clientId || DEFAULT_DROPBOX_APP_KEY
++    ).trim();
++    this.apiBase = String(apiBase || "").replace(/\/+$/, "");
++    this.contentBase = String(contentBase || "").replace(/\/+$/, "");
++    this.tokenUrl = tokenUrl;
++    this._fetch = fetchImpl || globalThis.fetch.bind(globalThis);
++    this.onTokenUpdated = onTokenUpdated;
++    this._ensuredDirs = new Set();
++    this._ensuredDirPromises = new Map();
++    this._refreshPromise = null;
++    const baseDelay = Number(retryBaseDelayMs);
++    this.retryBaseDelayMs =
++      Number.isFinite(baseDelay) && baseDelay >= 0 ? baseDelay : 1000;
++    const retries = Number(maxRetries);
++    this.maxRetries =
++      Number.isFinite(retries) && retries >= 0 ? Math.floor(retries) : 4;
++    const requestTimeout = Number(requestTimeoutMs);
++    this.requestTimeoutMs =
++      Number.isFinite(requestTimeout) && requestTimeout > 0
++        ? requestTimeout
++        : DEFAULT_REQUEST_TIMEOUT_MS;
++  }
++
++  #fullPath(rel = "") {
++    const segments = normalizeRelativeDir(rel);
++    return segments.length ? `/${segments.join("/")}` : "";
++  }
++
++  async cacheToken(text) {
++    return dropboxContentHash(text);
++  }
++
++  markExistingDirectory(relDir = "") {
++    const segments = normalizeRelativeDir(relDir);
++    let current = "";
++    for (const segment of segments) {
++      current = current ? `${current}/${segment}` : segment;
++      this._ensuredDirs.add(current);
++    }
++  }
++
++  async #ensureDirPath(relDir) {
++    const segments = normalizeRelativeDir(relDir);
++    let current = "";
++    for (const segment of segments) {
++      current = current ? `${current}/${segment}` : segment;
++      if (this._ensuredDirs.has(current)) {
++        continue;
++      }
++      let pending = this._ensuredDirPromises.get(current);
++      if (!pending) {
++        pending = (async () => {
++          try {
++            await this.#apiPost("/files/create_folder_v2", {
++              path: this.#fullPath(current),
++              autorename: false,
++            });
++          } catch (error) {
++            if (!error?.dropboxConflict) {
++              throw error;
++            }
++          }
++          this._ensuredDirs.add(current);
++        })().finally(() => {
++          this._ensuredDirPromises.delete(current);
++        });
++        this._ensuredDirPromises.set(current, pending);
++      }
++      await pending;
++    }
++  }
++
++  async #refreshToken(force = false) {
++    const expiresAt = Number(this.token.expiresAt) || 0;
++    const refreshToken = this.token.refreshToken;
++    if (!refreshToken) {
++      if (force) {
++        throw dropboxError("dropbox-auth-required");
++      }
++      return this.token.accessToken;
++    }
++    if (!force && expiresAt && Date.now() < expiresAt - 60000) {
++      return this.token.accessToken;
++    }
++    if (!force && !expiresAt) {
++      return this.token.accessToken;
++    }
++    if (this._refreshPromise) {
++      await this._refreshPromise;
++      return this.token.accessToken;
++    }
++    const appKey = this.appKey;
++    this._refreshPromise = (async () => {
++      const refreshed = await postTokenRequest(
++        this.tokenUrl,
++        {
++          grant_type: "refresh_token",
++          refresh_token: refreshToken,
++          client_id: appKey,
++        },
++        Math.min(this.requestTimeoutMs, DEFAULT_TOKEN_REQUEST_TIMEOUT_MS)
++      );
++      this.token = {
++        ...this.token,
++        accessToken: refreshed.accessToken,
++        refreshToken: refreshed.refreshToken || refreshToken,
++        expiresAt: refreshed.expiresAt,
++        appKey,
++        clientId: appKey,
++      };
++      if (this.onTokenUpdated) {
++        try {
++          await this.onTokenUpdated({ ...this.token });
++        } catch (error) {
++          console.error("PersonalSync: cannot save refreshed Dropbox token", error);
++        }
++      }
++    })().finally(() => {
++      this._refreshPromise = null;
++    });
++    await this._refreshPromise;
++    return this.token.accessToken;
++  }
++
++  async #getAccessToken() {
++    return this.#refreshToken(false);
++  }
++
++  async #withRetry(operation) {
++    let attempt = 0;
++    for (;;) {
++      try {
++        return await operation();
++      } catch (error) {
++        if (attempt >= this.maxRetries || !isRetryableDropboxError(error)) {
++          throw error;
++        }
++        const backoff = Math.min(
++          15000,
++          this.retryBaseDelayMs * 2 ** attempt
++        );
++        const delay = Math.min(
++          60000,
++          Math.max(backoff, Number(error.retryAfterMs) || 0)
++        );
++        attempt++;
++        if (delay > 0) {
++          await new Promise(resolve => timerSetTimeout(resolve, delay));
++        }
++      }
++    }
++  }
++
++  async #requestWithAuth({
++    base,
++    path,
++    method = "POST",
++    headers = {},
++    body = undefined,
++    allowRetry = true,
++  }) {
++    const accessToken = await this.#getAccessToken();
++    const url = `${base}${path}`;
++    const timeout = createTimeoutController(this.requestTimeoutMs);
++    let response;
++    try {
++      response = await this._fetch(url, {
++        method,
++        headers: {
++          Authorization: `Bearer ${accessToken}`,
++          ...headers,
++        },
++        body,
++        credentials: "omit",
++        cache: "no-store",
++        signal: timeout.signal,
++      });
++    } catch (error) {
++      throw dropboxError("dropbox-network", 0, error);
++    } finally {
++      timeout.cancel();
++    }
++    if (response.status === 401 && allowRetry && this.token?.refreshToken) {
++      try {
++        await response.text();
++      } catch (error) {
++        // Ignore response body cleanup failure.
++      }
++      await this.#refreshToken(true);
++      return this.#requestWithAuth({
++        base,
++        path,
++        method,
++        headers,
++        body,
++        allowRetry: false,
++      });
++    }
++    if (!response.ok) {
++      const text = await response.text().catch(() => "");
++      let payload = null;
++      try {
++        payload = JSON.parse(text);
++      } catch (error) {
++        payload = null;
++      }
++      const status = response.status;
++      let code = "dropbox-api-error";
++      if (status === 401) {
++        code = "dropbox-auth-required";
++      } else if (status === 403) {
++        code = "dropbox-forbidden";
++      } else if (status === 429) {
++        code = "dropbox-rate-limited";
++      }
++      const error = dropboxError(code, status);
++      error.details =
++        payload?.error_summary ||
++        payload?.error_description ||
++        payload?.error ||
++        text ||
++        "";
++      error.notFound = status === 409 && isDropboxNotFound(payload);
++      error.dropboxConflict = status === 409 && isDropboxConflict(payload);
++      if (status === 429) {
++        attachRetryAfter(error, response);
++      }
++      throw error;
++    }
++    return response;
++  }
++
++  async #apiPost(path, bodyObj) {
++    return this.#withRetry(async () => {
++      const response = await this.#requestWithAuth({
++        base: this.apiBase,
++        path,
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify(bodyObj ?? {}),
++      });
++      const text = await response.text();
++      if (!text) {
++        return {};
++      }
++      try {
++        return JSON.parse(text);
++      } catch (error) {
++        throw dropboxError("dropbox-invalid-response", response.status, error);
++      }
++    });
++  }
++
++  async #contentPost(path, apiArg, textBody = null) {
++    return this.#withRetry(async () => {
++      const headers = {
++        "Dropbox-API-Arg": JSON.stringify(apiArg),
++      };
++      if (textBody !== null) {
++        headers["Content-Type"] = "application/octet-stream";
++      }
++      try {
++        return await this.#requestWithAuth({
++          base: this.contentBase,
++          path,
++          method: "POST",
++          headers,
++          body: textBody === null ? undefined : String(textBody),
++        });
++      } catch (error) {
++        if (error?.notFound) {
++          return null;
++        }
++        throw error;
++      }
++    });
++  }
++
++  async testConnection() {
++    await this.list("");
++    return true;
++  }
++
++  async list(rel = "") {
++    return this.#withRetry(async () => {
++      const path = this.#fullPath(rel);
++      let payload;
++      try {
++        payload = await this.#apiPost("/files/list_folder", {
++          path,
++          recursive: false,
++          include_deleted: false,
++          include_non_downloadable_files: false,
++          limit: 200,
++        });
++      } catch (error) {
++        if (error?.notFound) {
++          return [];
++        }
++        throw error;
++      }
++      const entries = [...(payload?.entries || [])];
++      let cursor = payload?.cursor || "";
++      let hasMore = Boolean(payload?.has_more);
++      let page = 0;
++      while (hasMore && cursor && page < 50) {
++        page++;
++        let next;
++        try {
++          next = await this.#apiPost("/files/list_folder/continue", {
++            cursor,
++          });
++        } catch (error) {
++          if (error?.notFound) {
++            break;
++          }
++          throw error;
++        }
++        entries.push(...(next?.entries || []));
++        cursor = next?.cursor || "";
++        hasMore = Boolean(next?.has_more);
++      }
++      const result = [];
++      for (const entry of entries) {
++        if (!entry || !entry.name) {
++          continue;
++        }
++        const tag = entry[".tag"] || entry.tag;
++        if (tag !== "file" && tag !== "folder") {
++          continue;
++        }
++        result.push({
++          name: String(entry.name),
++          isDir: tag === "folder",
++          md5: tag === "file" ? entry.content_hash || null : null,
++          modified: entry.server_modified || 0,
++          size: Number(entry.size) || 0,
++        });
++      }
++      return result;
++    });
++  }
++
++  async getText(rel) {
++    const path = this.#fullPath(rel);
++    return this.#withRetry(async () => {
++      let response;
++      try {
++        response = await this.#requestWithAuth({
++          base: this.contentBase,
++          path: "/files/download",
++          method: "POST",
++          headers: {
++            "Dropbox-API-Arg": JSON.stringify({ path }),
++          },
++        });
++      } catch (error) {
++        if (error?.notFound) {
++          return null;
++        }
++        throw error;
++      }
++      return response.text();
++    });
++  }
++
++  async putText(rel, text) {
++    const parent = normalizeRelativeDir(rel).slice(0, -1).join("/");
++    await this.#ensureDirPath(parent);
++    const path = this.#fullPath(rel);
++    await this.#contentPost(
++      "/files/upload",
++      {
++        path,
++        mode: { ".tag": "overwrite" },
++        autorename: false,
++        mute: true,
++        strict_conflict: false,
++      },
++      String(text)
++    );
++    return true;
++  }
++
++  async delete(rel) {
++    return this.#withRetry(async () => {
++      try {
++        await this.#apiPost("/files/delete_v2", {
++          path: this.#fullPath(rel),
++        });
++      } catch (error) {
++        if (!error?.notFound) {
++          throw error;
++        }
++      }
++      return true;
++    });
++  }
++
++  async reset() {
++    return this.#withRetry(async () => {
++      let payload;
++      try {
++        payload = await this.#apiPost("/files/list_folder", {
++          path: "",
++          recursive: false,
++          include_deleted: false,
++          limit: 200,
++        });
++      } catch (error) {
++        if (error?.notFound) {
++          this._ensuredDirs.clear();
++          this._ensuredDirPromises.clear();
++          return true;
++        }
++        throw error;
++      }
++      const entries = [...(payload?.entries || [])];
++      let cursor = payload?.cursor || "";
++      let hasMore = Boolean(payload?.has_more);
++      let page = 0;
++      while (hasMore && cursor && page < 50) {
++        page++;
++        const next = await this.#apiPost("/files/list_folder/continue", {
++          cursor,
++        });
++        entries.push(...(next?.entries || []));
++        cursor = next?.cursor || "";
++        hasMore = Boolean(next?.has_more);
++      }
++      for (const entry of entries) {
++        if (!entry || !entry.name) {
++          continue;
++        }
++        const entryPath =
++          entry.path_lower || entry.path_display || `/${entry.name}`;
++        try {
++          await this.#apiPost("/files/delete_v2", { path: entryPath });
++        } catch (error) {
++          if (!error?.notFound) {
++            throw error;
++          }
++        }
++      }
++      this._ensuredDirs.clear();
++      this._ensuredDirPromises.clear();
++      return true;
++    });
++  }
++}
+diff --git a/browser/components/personal/content/personal-sync-oauth-loopback.mjs b/browser/components/personal/content/personal-sync-oauth-loopback.mjs
+new file mode 100644
+index 000000000000..e03647fe1c3e
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-oauth-loopback.mjs
+@@ -0,0 +1,206 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// One-shot localhost OAuth callback server shared by Personal Sync providers.
++
++const { NetUtil } = ChromeUtils.importESModule(
++  "resource://gre/modules/NetUtil.sys.mjs"
++);
++
++function makeHttpResponse(statusCode, statusText, body) {
++  const bytes = new TextEncoder().encode(body);
++  const header =
++    `HTTP/1.1 ${statusCode} ${statusText}\r\n` +
++    "Content-Type: text/plain; charset=utf-8\r\n" +
++    "Cache-Control: no-store\r\n" +
++    "Connection: close\r\n" +
++    `Content-Length: ${bytes.length}\r\n\r\n`;
++  return header + body;
++}
++
++export function isLoopbackRedirect(redirectUri) {
++  try {
++    const url = new URL(redirectUri);
++    return (
++      url.protocol === "http:" &&
++      ["127.0.0.1", "localhost"].includes(url.hostname)
++    );
++  } catch (error) {
++    return false;
++  }
++}
++
++/**
++ * Minimal one-shot HTTP listener for the OAuth loopback redirect. Accepts a
++ * GET on the exact redirect path, validates `state` and hands the code (or
++ * OAuth error) to the callback.
++ */
++export class OAuthLoopbackServer {
++  constructor({ redirectUri, expectedState, onCallback }) {
++    this.redirectUri = new URL(redirectUri);
++    this.expectedPath = this.redirectUri.pathname || "/";
++    this.port = Number(this.redirectUri.port || 80);
++    this.expectedState = expectedState;
++    this.onCallback = onCallback;
++    this._server = null;
++    this._closed = false;
++  }
++
++  start() {
++    const server = Cc["@mozilla.org/network/server-socket;1"].createInstance(
++      Ci.nsIServerSocket
++    );
++    try {
++      server.init(this.port, true, -1);
++    } catch (error) {
++      try {
++        server.close();
++      } catch (closeError) {
++        // Ignore.
++      }
++      throw error;
++    }
++    this._server = server;
++    server.asyncListen({
++      onSocketAccepted: (_socket, transport) =>
++        this.#handleTransport(transport),
++      onStopListening: () => {},
++    });
++    return server.port;
++  }
++
++  close() {
++    this._closed = true;
++    if (this._server) {
++      try {
++        this._server.close();
++      } catch (error) {
++        // Ignore.
++      }
++      this._server = null;
++    }
++  }
++
++  #handleTransport(transport) {
++    if (this._closed) {
++      try {
++        transport.close(Cr.NS_BINDING_ABORTED);
++      } catch (error) {
++        // Ignore.
++      }
++      return;
++    }
++    let input;
++    let output;
++    try {
++      input = transport
++        .openInputStream(0, 0, 0)
++        .QueryInterface(Ci.nsIAsyncInputStream);
++      output = transport.openOutputStream(0, 0, 0);
++    } catch (error) {
++      try {
++        transport.close(Cr.NS_BINDING_ABORTED);
++      } catch (closeError) {
++        // Ignore.
++      }
++      return;
++    }
++    input.asyncWait(
++      {
++        onInputStreamReady: readyInput => {
++          let requestText = "";
++          try {
++            const available = Math.min(readyInput.available(), 16384);
++            if (available > 0) {
++              requestText = NetUtil.readInputStreamToString(
++                readyInput,
++                available
++              );
++            }
++          } catch (error) {
++            requestText = "";
++          }
++          const outcome = this.#handleRequestText(requestText);
++          try {
++            output.write(outcome.response, outcome.response.length);
++            output.close();
++          } catch (error) {
++            // Ignore broken connections.
++          }
++          // Let the response bytes flush before tearing down the transport.
++          setTimeout(() => {
++            try {
++              transport.close(Cr.NS_OK);
++            } catch (error) {
++              // Ignore.
++            }
++          }, 50);
++          if (outcome.result) {
++            this.close();
++            queueMicrotask(() => this.onCallback(outcome.result));
++          }
++        },
++      },
++      0,
++      0,
++      Services.tm.mainThread
++    );
++  }
++
++  #handleRequestText(requestText) {
++    const fail = (status, text, body) => ({
++      response: makeHttpResponse(status, text, body),
++      result: null,
++    });
++    const firstLine = String(requestText).split(/\r?\n/, 1)[0] || "";
++    const parts = firstLine.split(" ");
++    if (parts.length < 2 || parts[0] !== "GET") {
++      return fail(405, "Method Not Allowed", "Method not allowed");
++    }
++    let url;
++    try {
++      url = new URL(`http://127.0.0.1${parts[1]}`);
++    } catch (error) {
++      return fail(400, "Bad Request", "Bad request");
++    }
++    if (url.pathname !== this.expectedPath) {
++      return fail(404, "Not Found", "Not found");
++    }
++    const state = url.searchParams.get("state") || "";
++    if (!this.expectedState || state !== this.expectedState) {
++      return fail(400, "Bad Request", "Invalid state");
++    }
++    const oauthErrorCode = url.searchParams.get("error");
++    if (oauthErrorCode) {
++      const description = url.searchParams.get("error_description") || "";
++      return {
++        response: makeHttpResponse(
++          200,
++          "OK",
++          "Authorization was not completed. You can close this window."
++        ),
++        result: { error: oauthErrorCode, errorDescription: description },
++      };
++    }
++    const code = url.searchParams.get("code") || "";
++    if (!code) {
++      return {
++        response: makeHttpResponse(
++          400,
++          "Bad Request",
++          "Confirmation code is missing. Close this window and try again."
++        ),
++        result: { error: "missing-code", errorDescription: "" },
++      };
++    }
++    return {
++      response: makeHttpResponse(
++        200,
++        "OK",
++        "Authorization complete. This window will close automatically."
++      ),
++      result: { code },
++    };
++  }
++}
+diff --git a/browser/components/personal/content/personal-sync-providers.mjs b/browser/components/personal/content/personal-sync-providers.mjs
+index 84425e8e8f60..e4c0ebb8d45d 100644
+--- a/browser/components/personal/content/personal-sync-providers.mjs
++++ b/browser/components/personal/content/personal-sync-providers.mjs
+@@ -6,6 +6,22 @@
+ // vault and category adapters talk to providers only through this descriptor.
+ 
+ import {
++  DEFAULT_DROPBOX_APP_KEY,
++  DEFAULT_DROPBOX_AUTHORIZE_URL,
++  DEFAULT_DROPBOX_TOKEN_URL,
++  DROPBOX_API_BASE,
++  DROPBOX_CONTENT_BASE,
++  DROPBOX_LOOPBACK_REDIRECT_URI,
++  DropboxProvider,
++  exchangeDropboxCode,
++} from "chrome://browser/content/personal/personal-sync-dropbox.mjs";
++import { DropboxOAuthFlow } from "chrome://browser/content/personal/personal-sync-dropbox-auth.mjs";
++import {
++  DEFAULT_YANDEX_AUTHORIZE_URL,
++  DEFAULT_YANDEX_CLIENT_ID,
++  DEFAULT_YANDEX_TOKEN_URL,
++  YANDEX_API_BASE,
++  YANDEX_LOOPBACK_REDIRECT_URI,
+   YandexDiskProvider,
+   exchangeYandexCode,
+ } from "chrome://browser/content/personal/personal-sync-yandex.mjs";
+@@ -13,9 +29,8 @@ import { YandexOAuthFlow } from "chrome://browser/content/personal/personal-sync
+ 
+ export const DEFAULT_SYNC_PROVIDER = "yandex";
+ 
+-export const SYNC_PROVIDERS = Object.freeze([
+-  {
+-    id: "yandex",
++const PROVIDER_UI = Object.freeze({
++  yandex: {
+     labelL10nId: "personal-sync-provider-yandex",
+     descriptionL10nId: "personal-sync-yandex-description",
+     loginL10nId: "personal-sync-yandex-login",
+@@ -29,7 +44,25 @@ export const SYNC_PROVIDERS = Object.freeze([
+     connectedNoticeL10nId: "personal-sync-yandex-connected-notice",
+     disconnectedNoticeL10nId: "personal-sync-yandex-disconnected-notice",
+   },
+-]);
++  dropbox: {
++    labelL10nId: "personal-sync-provider-dropbox",
++    descriptionL10nId: "personal-sync-dropbox-description",
++    loginL10nId: "personal-sync-dropbox-login",
++    connectedL10nId: "personal-sync-dropbox-connected",
++    disconnectL10nId: "personal-sync-dropbox-disconnect",
++    authWaitingL10nId: "personal-sync-dropbox-auth-waiting",
++    authFallbackL10nId: "personal-sync-dropbox-auth-fallback",
++    cancelAuthL10nId: "personal-sync-dropbox-cancel",
++    codeLabelL10nId: "personal-sync-dropbox-code-label",
++    completeAuthL10nId: "personal-sync-dropbox-complete-auth",
++    connectedNoticeL10nId: "personal-sync-dropbox-connected-notice",
++    disconnectedNoticeL10nId: "personal-sync-dropbox-disconnected-notice",
++  },
++});
++
++export const SYNC_PROVIDERS = Object.freeze(
++  Object.entries(PROVIDER_UI).map(([id, info]) => ({ id, ...info }))
++);
+ 
+ function providerError(code, cause = null) {
+   const error = new Error(code);
+@@ -40,6 +73,10 @@ function providerError(code, cause = null) {
+   return error;
+ }
+ 
++function accountKey(account, accountId) {
++  return String(account?.id || accountId || "yandex").trim() || "yandex";
++}
++
+ function yandexConfig(prefs, account = null) {
+   const overrides =
+     account?.config && typeof account.config === "object"
+@@ -53,19 +90,25 @@ function yandexConfig(prefs, account = null) {
+       overrides.authorizeUrl ??
+         overrides.yandexAuthorizeUrl ??
+         prefs.yandexAuthorizeUrl ??
+-        ""
++        DEFAULT_YANDEX_AUTHORIZE_URL
+     ),
+     tokenUrl: String(
+-      overrides.tokenUrl ?? overrides.yandexTokenUrl ?? prefs.yandexTokenUrl ?? ""
++      overrides.tokenUrl ??
++        overrides.yandexTokenUrl ??
++        prefs.yandexTokenUrl ??
++        DEFAULT_YANDEX_TOKEN_URL
+     ),
+     redirectUri: String(
+       overrides.redirectUri ??
+         overrides.yandexRedirectUri ??
+         prefs.yandexRedirectUri ??
+-        ""
++        YANDEX_LOOPBACK_REDIRECT_URI
+     ),
+     apiBase: String(
+-      overrides.apiBase ?? overrides.yandexApiBase ?? prefs.yandexApiBase ?? ""
++      overrides.apiBase ??
++        overrides.yandexApiBase ??
++        prefs.yandexApiBase ??
++        YANDEX_API_BASE
+     ),
+     retryBaseDelayMs:
+       overrides.retryBaseDelayMs ?? prefs.yandexRetryBaseDelayMs,
+@@ -74,8 +117,54 @@ function yandexConfig(prefs, account = null) {
+   };
+ }
+ 
+-function accountKey(account, accountId) {
+-  return String(account?.id || accountId || "yandex").trim() || "yandex";
++function dropboxConfig(prefs, account = null) {
++  const overrides =
++    account?.config && typeof account.config === "object"
++      ? account.config
++      : {};
++  return {
++    appKey: String(
++      overrides.appKey ??
++        overrides.dropboxAppKey ??
++        overrides.clientId ??
++        prefs.dropboxAppKey ??
++        DEFAULT_DROPBOX_APP_KEY
++    ),
++    authorizeUrl: String(
++      overrides.authorizeUrl ??
++        overrides.dropboxAuthorizeUrl ??
++        prefs.dropboxAuthorizeUrl ??
++        DEFAULT_DROPBOX_AUTHORIZE_URL
++    ),
++    tokenUrl: String(
++      overrides.tokenUrl ??
++        overrides.dropboxTokenUrl ??
++        prefs.dropboxTokenUrl ??
++        DEFAULT_DROPBOX_TOKEN_URL
++    ),
++    redirectUri: String(
++      overrides.redirectUri ??
++        overrides.dropboxRedirectUri ??
++        prefs.dropboxRedirectUri ??
++        DROPBOX_LOOPBACK_REDIRECT_URI
++    ),
++    apiBase: String(
++      overrides.apiBase ??
++        overrides.dropboxApiBase ??
++        prefs.dropboxApiBase ??
++        DROPBOX_API_BASE
++    ),
++    contentBase: String(
++      overrides.contentBase ??
++        overrides.dropboxContentBase ??
++        prefs.dropboxContentBase ??
++        DROPBOX_CONTENT_BASE
++    ),
++    retryBaseDelayMs:
++      overrides.retryBaseDelayMs ?? prefs.dropboxRetryBaseDelayMs,
++    maxRetries: overrides.maxRetries ?? prefs.dropboxMaxRetries,
++    requestTimeoutMs: overrides.requestTimeoutMs ?? prefs.requestTimeoutMs,
++  };
+ }
+ 
+ const PROVIDER_DEFINITIONS = new Map([
+@@ -83,7 +172,6 @@ const PROVIDER_DEFINITIONS = new Map([
+     "yandex",
+     {
+       id: "yandex",
+-      labelL10nId: "personal-sync-provider-yandex",
+ 
+       async isConnected({ prefs, store, account = null, accountId = null }) {
+         const token = await store.getProviderToken(
+@@ -160,6 +248,94 @@ const PROVIDER_DEFINITIONS = new Map([
+       },
+     },
+   ],
++  [
++    "dropbox",
++    {
++      id: "dropbox",
++
++      async isConnected({ prefs, store, account = null, accountId = null }) {
++        const token = await store.getProviderToken(
++          accountKey(account, accountId)
++        );
++        return Boolean(
++          token?.accessToken && dropboxConfig(prefs, account).appKey
++        );
++      },
++
++      async createInstance({ prefs, store, account = null, accountId = null }) {
++        const id = accountKey(account, accountId);
++        const config = dropboxConfig(prefs, account);
++        if (!config.appKey) {
++          throw providerError("dropbox-app-key-required");
++        }
++        const token = await store.getProviderToken(id);
++        if (!token?.accessToken) {
++          throw providerError("provider-not-connected");
++        }
++        return new DropboxProvider({
++          token,
++          appKey: config.appKey,
++          apiBase: config.apiBase,
++          contentBase: config.contentBase,
++          tokenUrl: config.tokenUrl,
++          retryBaseDelayMs: config.retryBaseDelayMs,
++          maxRetries: config.maxRetries,
++          requestTimeoutMs: config.requestTimeoutMs,
++          onTokenUpdated: async newToken => {
++            try {
++              await store.setProviderToken(id, newToken);
++            } catch (error) {
++              console.error(
++                "PersonalSync: cannot save refreshed Dropbox token",
++                error
++              );
++            }
++          },
++        });
++      },
++
++      prepareAuthStart({ prefs, clientId, redirectUri, account = null }) {
++        const config = dropboxConfig(prefs, account);
++        const appKey = String(clientId ?? config.appKey ?? "").trim();
++        if (!appKey) {
++          throw providerError("dropbox-app-key-required");
++        }
++        return {
++          clientId: appKey,
++          authorizeUrl: config.authorizeUrl,
++          redirectUri: redirectUri || config.redirectUri,
++        };
++      },
++
++      createAuthFlow(handlers) {
++        return new DropboxOAuthFlow(handlers);
++      },
++
++      async exchangeCode({ code, pending, prefs, account = null }) {
++        const config = dropboxConfig(prefs, account);
++        return exchangeDropboxCode({
++          code,
++          appKey: pending.clientId,
++          verifier: pending.verifier,
++          redirectUri: pending.redirectUri,
++          tokenUrl: config.tokenUrl,
++          timeoutMs: config.requestTimeoutMs,
++        });
++      },
++
++      async saveToken({ store, token, account = null, accountId = null }) {
++        await store.setProviderToken(accountKey(account, accountId), token);
++      },
++
++      async clearCredentials({ store, account = null, accountId = null }) {
++        await store.clearProviderToken(accountKey(account, accountId));
++      },
++
++      isIgnoredResetError(code) {
++        return code === "dropbox-auth-required" || code === "dropbox-forbidden";
++      },
++    },
++  ],
+ ]);
+ 
+ export function getSyncProviderByKind(kind) {
+diff --git a/browser/components/personal/content/personal-sync-settings.mjs b/browser/components/personal/content/personal-sync-settings.mjs
+index c26fcae3dd9a..9f9d56010336 100644
+--- a/browser/components/personal/content/personal-sync-settings.mjs
++++ b/browser/components/personal/content/personal-sync-settings.mjs
+@@ -41,6 +41,18 @@ const ERROR_MAP = {
+   "yandex-auth-required": "personal-sync-error-yandex-auth",
+   "yandex-forbidden": "personal-sync-error-yandex-forbidden",
+   "yandex-network": "personal-sync-error-network",
++  "dropbox-app-key-required": "personal-sync-error-dropbox-app-key-required",
++  "dropbox-code-required": "personal-sync-error-dropbox-code-required",
++  "dropbox-oauth-denied": "personal-sync-error-dropbox-denied",
++  "dropbox-oauth-timeout": "personal-sync-error-dropbox-timeout",
++  "dropbox-popup-failed": "personal-sync-error-dropbox-popup",
++  "dropbox-loopback-failed": "personal-sync-error-dropbox-popup",
++  "dropbox-token-failed": "personal-sync-error-dropbox-token-failed",
++  "dropbox-auth-required": "personal-sync-error-dropbox-auth",
++  "dropbox-forbidden": "personal-sync-error-dropbox-forbidden",
++  "dropbox-network": "personal-sync-error-network",
++  "dropbox-rate-limited": "personal-sync-error-network",
++  "dropbox-api-error": "personal-sync-error-general",
+   network: "personal-sync-error-network",
+   "decrypt-failed": "personal-sync-error-decrypt",
+   "invalid-remote-vault": "personal-sync-error-corrupt",
+@@ -89,6 +101,22 @@ const ERROR_FALLBACKS = {
+     "Yandex authorization is required. Sign in again.",
+   "personal-sync-error-yandex-forbidden":
+     "Yandex.Disk denied access. Check the app permissions.",
++  "personal-sync-error-dropbox-app-key-required":
++    "Dropbox App key is missing.",
++  "personal-sync-error-dropbox-code-required":
++    "Paste the confirmation code from Dropbox.",
++  "personal-sync-error-dropbox-denied":
++    "Dropbox did not grant access. Try signing in again.",
++  "personal-sync-error-dropbox-timeout":
++    "Dropbox sign-in timed out. Try again.",
++  "personal-sync-error-dropbox-popup":
++    "Cannot open the Dropbox sign-in window or local callback port.",
++  "personal-sync-error-dropbox-token-failed":
++    "Dropbox rejected the confirmation code. Try signing in again.",
++  "personal-sync-error-dropbox-auth":
++    "Dropbox authorization is required. Sign in again.",
++  "personal-sync-error-dropbox-forbidden":
++    "Dropbox denied access. Check the app permissions.",
+   "personal-sync-error-network":
+     "Cannot reach the server. Check your connection.",
+   "personal-sync-error-decrypt":
+diff --git a/browser/components/personal/content/personal-sync-store.mjs b/browser/components/personal/content/personal-sync-store.mjs
+index fe2db386384a..e5ecd7863aad 100644
+--- a/browser/components/personal/content/personal-sync-store.mjs
++++ b/browser/components/personal/content/personal-sync-store.mjs
+@@ -13,6 +13,14 @@ import {
+   YANDEX_API_BASE,
+   YANDEX_LOOPBACK_REDIRECT_URI,
+ } from "chrome://browser/content/personal/personal-sync-yandex.mjs";
++import {
++  DEFAULT_DROPBOX_APP_KEY,
++  DEFAULT_DROPBOX_AUTHORIZE_URL,
++  DEFAULT_DROPBOX_TOKEN_URL,
++  DROPBOX_API_BASE,
++  DROPBOX_CONTENT_BASE,
++  DROPBOX_LOOPBACK_REDIRECT_URI,
++} from "chrome://browser/content/personal/personal-sync-dropbox.mjs";
+ 
+ // Local preferences, profile state and Login Manager secrets for Personal Sync.
+ 
+@@ -37,6 +45,14 @@ export const SYNC_PREFS = {
+   yandexApiBase: "browser.personal.sync.yandex.apiBase",
+   yandexRetryBaseDelayMs: "browser.personal.sync.yandex.retryBaseDelayMs",
+   yandexMaxRetries: "browser.personal.sync.yandex.maxRetries",
++  dropboxAppKey: "browser.personal.sync.dropbox.appKey",
++  dropboxAuthorizeUrl: "browser.personal.sync.dropbox.oauthAuthorizeUrl",
++  dropboxTokenUrl: "browser.personal.sync.dropbox.oauthTokenUrl",
++  dropboxRedirectUri: "browser.personal.sync.dropbox.redirectUri",
++  dropboxApiBase: "browser.personal.sync.dropbox.apiBase",
++  dropboxContentBase: "browser.personal.sync.dropbox.contentBase",
++  dropboxRetryBaseDelayMs: "browser.personal.sync.dropbox.retryBaseDelayMs",
++  dropboxMaxRetries: "browser.personal.sync.dropbox.maxRetries",
+   pushDelayMs: "browser.personal.sync.pushDelayMs",
+   autoSyncIntervalSeconds: "browser.personal.sync.autoSyncIntervalSeconds",
+ };
+@@ -275,6 +291,33 @@ export function getSyncPrefs() {
+       prefInt(SYNC_PREFS.yandexRetryBaseDelayMs, 1000)
+     ),
+     yandexMaxRetries: Math.max(0, prefInt(SYNC_PREFS.yandexMaxRetries, 4)),
++    dropboxAppKey:
++      prefString(SYNC_PREFS.dropboxAppKey, DEFAULT_DROPBOX_APP_KEY) ||
++      DEFAULT_DROPBOX_APP_KEY,
++    dropboxAuthorizeUrl: prefString(
++      SYNC_PREFS.dropboxAuthorizeUrl,
++      DEFAULT_DROPBOX_AUTHORIZE_URL
++    ),
++    dropboxTokenUrl: prefString(
++      SYNC_PREFS.dropboxTokenUrl,
++      DEFAULT_DROPBOX_TOKEN_URL
++    ),
++    dropboxRedirectUri:
++      prefString(SYNC_PREFS.dropboxRedirectUri, DROPBOX_LOOPBACK_REDIRECT_URI) ||
++      DROPBOX_LOOPBACK_REDIRECT_URI,
++    dropboxApiBase: prefString(SYNC_PREFS.dropboxApiBase, DROPBOX_API_BASE),
++    dropboxContentBase: prefString(
++      SYNC_PREFS.dropboxContentBase,
++      DROPBOX_CONTENT_BASE
++    ),
++    dropboxRetryBaseDelayMs: Math.max(
++      0,
++      prefInt(SYNC_PREFS.dropboxRetryBaseDelayMs, 1000)
++    ),
++    dropboxMaxRetries: Math.max(
++      0,
++      prefInt(SYNC_PREFS.dropboxMaxRetries, 4)
++    ),
+     pushDelayMs: Math.max(100, prefInt(SYNC_PREFS.pushDelayMs, 700)),
+     autoSyncIntervalSeconds: Math.max(
+       0,
+diff --git a/browser/components/personal/content/personal-sync-yandex-auth.mjs b/browser/components/personal/content/personal-sync-yandex-auth.mjs
+index 8cae09d55df1..8019d8a51136 100644
+--- a/browser/components/personal/content/personal-sync-yandex-auth.mjs
++++ b/browser/components/personal/content/personal-sync-yandex-auth.mjs
+@@ -11,15 +11,17 @@ import {
+   generatePkcePair,
+   YANDEX_VERIFICATION_REDIRECT_URI,
+ } from "chrome://browser/content/personal/personal-sync-yandex.mjs";
++import {
++  isLoopbackRedirect,
++  OAuthLoopbackServer,
++} from "chrome://browser/content/personal/personal-sync-oauth-loopback.mjs";
++
++export { OAuthLoopbackServer as YandexLoopbackServer } from "chrome://browser/content/personal/personal-sync-oauth-loopback.mjs";
+ 
+ const { setPendingAuthUrl } = ChromeUtils.importESModule(
+   "chrome://browser/content/personal/personal-sync-owner.mjs"
+ );
+ 
+-const { NetUtil } = ChromeUtils.importESModule(
+-  "resource://gre/modules/NetUtil.sys.mjs"
+-);
+-
+ const POPUP_URL = "chrome://browser/content/personal/personal-yandex-auth.xhtml";
+ const POPUP_NAME = "personal-yandex-auth";
+ const POPUP_FEATURES =
+@@ -36,203 +38,6 @@ function oauthError(code, cause = null) {
+   return error;
+ }
+ 
+-function makeHttpResponse(statusCode, statusText, body) {
+-  const bytes = new TextEncoder().encode(body);
+-  const header =
+-    `HTTP/1.1 ${statusCode} ${statusText}\r\n` +
+-    "Content-Type: text/plain; charset=utf-8\r\n" +
+-    "Cache-Control: no-store\r\n" +
+-    "Connection: close\r\n" +
+-    `Content-Length: ${bytes.length}\r\n\r\n`;
+-  return header + body;
+-}
+-
+-function isLoopbackRedirect(redirectUri) {
+-  try {
+-    const url = new URL(redirectUri);
+-    return (
+-      url.protocol === "http:" &&
+-      ["127.0.0.1", "localhost"].includes(url.hostname)
+-    );
+-  } catch (error) {
+-    return false;
+-  }
+-}
+-
+-/**
+- * Minimal one-shot HTTP listener for the OAuth loopback redirect. Accepts a
+- * GET on the exact redirect path, validates `state` and hands the code (or
+- * OAuth error) to the callback.
+- */
+-export class YandexLoopbackServer {
+-  constructor({ redirectUri, expectedState, onCallback }) {
+-    this.redirectUri = new URL(redirectUri);
+-    this.expectedPath = this.redirectUri.pathname || "/";
+-    this.port = Number(this.redirectUri.port || 80);
+-    this.expectedState = expectedState;
+-    this.onCallback = onCallback;
+-    this._server = null;
+-    this._closed = false;
+-  }
+-
+-  start() {
+-    const server = Cc["@mozilla.org/network/server-socket;1"].createInstance(
+-      Ci.nsIServerSocket
+-    );
+-    try {
+-      server.init(this.port, true, -1);
+-    } catch (error) {
+-      try {
+-        server.close();
+-      } catch (closeError) {
+-        // Ignore.
+-      }
+-      throw error;
+-    }
+-    this._server = server;
+-    server.asyncListen({
+-      onSocketAccepted: (_socket, transport) =>
+-        this.#handleTransport(transport),
+-      onStopListening: () => {},
+-    });
+-    return server.port;
+-  }
+-
+-  close() {
+-    this._closed = true;
+-    if (this._server) {
+-      try {
+-        this._server.close();
+-      } catch (error) {
+-        // Ignore.
+-      }
+-      this._server = null;
+-    }
+-  }
+-
+-  #handleTransport(transport) {
+-    if (this._closed) {
+-      try {
+-        transport.close(Cr.NS_BINDING_ABORTED);
+-      } catch (error) {
+-        // Ignore.
+-      }
+-      return;
+-    }
+-    let input;
+-    let output;
+-    try {
+-      input = transport
+-        .openInputStream(0, 0, 0)
+-        .QueryInterface(Ci.nsIAsyncInputStream);
+-      output = transport.openOutputStream(0, 0, 0);
+-    } catch (error) {
+-      try {
+-        transport.close(Cr.NS_BINDING_ABORTED);
+-      } catch (closeError) {
+-        // Ignore.
+-      }
+-      return;
+-    }
+-    input.asyncWait(
+-      {
+-        onInputStreamReady: readyInput => {
+-          let requestText = "";
+-          try {
+-            const available = Math.min(readyInput.available(), 16384);
+-            if (available > 0) {
+-              requestText = NetUtil.readInputStreamToString(
+-                readyInput,
+-                available
+-              );
+-            }
+-          } catch (error) {
+-            requestText = "";
+-          }
+-          const outcome = this.#handleRequestText(requestText);
+-          try {
+-            output.write(outcome.response, outcome.response.length);
+-            output.close();
+-          } catch (error) {
+-            // Ignore broken connections.
+-          }
+-          // Let the response bytes flush before tearing down the transport.
+-          setTimeout(() => {
+-            try {
+-              transport.close(Cr.NS_OK);
+-            } catch (error) {
+-              // Ignore.
+-            }
+-          }, 50);
+-          if (outcome.result) {
+-            this.close();
+-            queueMicrotask(() => this.onCallback(outcome.result));
+-          }
+-        },
+-      },
+-      0,
+-      0,
+-      Services.tm.mainThread
+-    );
+-  }
+-
+-  #handleRequestText(requestText) {
+-    const fail = (status, text, body) => ({
+-      response: makeHttpResponse(status, text, body),
+-      result: null,
+-    });
+-    const firstLine = String(requestText).split(/\r?\n/, 1)[0] || "";
+-    const parts = firstLine.split(" ");
+-    if (parts.length < 2 || parts[0] !== "GET") {
+-      return fail(405, "Method Not Allowed", "Method not allowed");
+-    }
+-    let url;
+-    try {
+-      url = new URL(`http://127.0.0.1${parts[1]}`);
+-    } catch (error) {
+-      return fail(400, "Bad Request", "Bad request");
+-    }
+-    if (url.pathname !== this.expectedPath) {
+-      return fail(404, "Not Found", "Not found");
+-    }
+-    const state = url.searchParams.get("state") || "";
+-    if (!this.expectedState || state !== this.expectedState) {
+-      return fail(400, "Bad Request", "Invalid state");
+-    }
+-    const oauthErrorCode = url.searchParams.get("error");
+-    if (oauthErrorCode) {
+-      const description = url.searchParams.get("error_description") || "";
+-      return {
+-        response: makeHttpResponse(
+-          200,
+-          "OK",
+-          "Authorization was not completed. You can close this window."
+-        ),
+-        result: { error: oauthErrorCode, errorDescription: description },
+-      };
+-    }
+-    const code = url.searchParams.get("code") || "";
+-    if (!code) {
+-      return {
+-        response: makeHttpResponse(
+-          400,
+-          "Bad Request",
+-          "Confirmation code is missing. Close this window and try again."
+-        ),
+-        result: { error: "missing-code", errorDescription: "" },
+-      };
+-    }
+-    return {
+-      response: makeHttpResponse(
+-        200,
+-        "OK",
+-        "Authorization complete. This window will close automatically."
+-      ),
+-      result: { code },
+-    };
+-  }
+-}
+-
+ /**
+  * Owns one Yandex OAuth attempt: popup window, loopback server (when
+  * available) or verification-page capture, timers and cleanup.
+@@ -273,7 +78,7 @@ export class YandexOAuthFlow {
+     let mode = "verification_code";
+     let server = null;
+     if (isLoopbackRedirect(effectiveRedirectUri)) {
+-      const candidate = new YandexLoopbackServer({
++      const candidate = new OAuthLoopbackServer({
+         redirectUri: effectiveRedirectUri,
+         expectedState: pkce.state,
+         onCallback: result => this.#handleLoopbackResult(result),
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 0e1b21a6263f..3fbfb41961ed 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -1080,6 +1080,23 @@ export class PersonalSync {
+     }
+   }
+ 
++  async #providerCacheToken(provider, text) {
++    if (typeof provider?.cacheToken === "function") {
++      try {
++        const token = await provider.cacheToken(text);
++        if (token) {
++          return String(token);
++        }
++      } catch (error) {
++        console.error(
++          "PersonalSync: cannot compute provider cache token",
++          error
++        );
++      }
++    }
++    return md5Hex(text);
++  }
++
+   #getLegacyProviderAccountId() {
+     const prefs = getSyncPrefs();
+     const kind = prefs.provider || "yandex";
+@@ -1798,12 +1815,17 @@ export class PersonalSync {
+     const vaultText = JSON.stringify(created.vault);
+     const vaultMd5 = md5Hex(vaultText);
+     const uploadedIds = new Set();
++    const uploadedTokens = new Map();
+     const uploadErrors = new Map();
+     await Promise.all(
+       reachable.map(async context => {
+         try {
+           await context.provider.putText(VAULT_FILE, vaultText);
+           uploadedIds.add(context.accountId);
++          uploadedTokens.set(
++            context.accountId,
++            await this.#providerCacheToken(context.provider, vaultText)
++          );
+         } catch (error) {
+           const normalized = this.#setProviderError(
+             context.accountId,
+@@ -1845,7 +1867,7 @@ export class PersonalSync {
+       this._categoriesShadow.providers[context.accountId] = {
+         vault: uploaded
+           ? {
+-              md5: vaultMd5,
++              md5: uploadedTokens.get(context.accountId) || vaultMd5,
+               modified: Date.now(),
+               size: utf8ByteLength(vaultText),
+             }
+@@ -2072,7 +2094,6 @@ export class PersonalSync {
+       throw normalizeError(error, "passphrase-change-failed");
+     }
+     const newVaultText = JSON.stringify(newVault);
+-    const newVaultMd5 = md5Hex(newVaultText);
+     let uploadedCount = 0;
+     let firstUploadError = null;
+     await Promise.all(
+@@ -2083,7 +2104,10 @@ export class PersonalSync {
+           const cache = this.#getProviderCache(context.accountId);
+           if (cache) {
+             cache.vault = {
+-              md5: newVaultMd5,
++              md5: await this.#providerCacheToken(
++                context.provider,
++                newVaultText
++              ),
+               modified: Date.now(),
+               size: utf8ByteLength(newVaultText),
+             };
+@@ -2947,7 +2971,7 @@ export class PersonalSync {
+           const normalized = normalizeRemoteRecord(record, cloudId);
+           target.remoteGroups.set(cloudId, normalized);
+           target.cache.groups[cloudId] = {
+-            md5: md5Hex(encrypted),
++            md5: await this.#providerCacheToken(target.provider, encrypted),
+             modified: Date.now(),
+             size: utf8ByteLength(encrypted),
+             record: normalizeRemoteRecord(normalized, cloudId),
+@@ -3003,7 +3027,7 @@ export class PersonalSync {
+           const normalized = normalizeContainerRecord(record, syncId);
+           target.remoteContainers.set(syncId, normalized);
+           target.cache.containers[syncId] = {
+-            md5: md5Hex(encrypted),
++            md5: await this.#providerCacheToken(target.provider, encrypted),
+             modified: Date.now(),
+             size: utf8ByteLength(encrypted),
+             record: normalizeContainerRecord(normalized, syncId),
+@@ -3340,7 +3364,6 @@ export class PersonalSync {
+           }
+           encryptedByShard.set(shard, {
+             encrypted,
+-            md5: md5Hex(encrypted),
+             size: utf8ByteLength(encrypted),
+           });
+         }
+@@ -3376,7 +3399,10 @@ export class PersonalSync {
+                   throw normalizeError(error, "remote-write-failed");
+                 }
+                 plan.target.cache.files[item.key] = {
+-                  md5: pack.md5,
++                  md5: await this.#providerCacheToken(
++                    plan.target.provider,
++                    pack.encrypted
++                  ),
+                   modified: Date.now(),
+                   size: pack.size,
+                 };
+@@ -3655,7 +3681,7 @@ export class PersonalSync {
+             target.remoteVault = this.state.vault;
+             target.status = "ok";
+             target.cache.vault = {
+-              md5: vaultMd5,
++              md5: await this.#providerCacheToken(target.provider, vaultText),
+               modified: Date.now(),
+               size: vaultSize,
+             };
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index c02ef82452d5..46238949da78 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -39,6 +39,9 @@ browser.jar:
+   content/browser/personal/personal-sync-store.mjs       (content/personal-sync-store.mjs)
+   content/browser/personal/personal-sync-yandex.mjs      (content/personal-sync-yandex.mjs)
+   content/browser/personal/personal-sync-yandex-auth.mjs (content/personal-sync-yandex-auth.mjs)
++  content/browser/personal/personal-sync-dropbox.mjs     (content/personal-sync-dropbox.mjs)
++  content/browser/personal/personal-sync-dropbox-auth.mjs (content/personal-sync-dropbox-auth.mjs)
++  content/browser/personal/personal-sync-oauth-loopback.mjs (content/personal-sync-oauth-loopback.mjs)
+   content/browser/personal/personal-sync-providers.mjs   (content/personal-sync-providers.mjs)
+   content/browser/personal/personal-sync-engine.mjs      (content/personal-sync-engine.mjs)
+   content/browser/personal/personal-sync-groups.mjs      (content/personal-sync-groups.mjs)
+@@ -58,3 +61,5 @@ browser.jar:
+   content/browser/personal/personal-yandex-auth.xhtml    (content/personal-yandex-auth.xhtml)
+   content/browser/personal/personal-yandex-auth.css      (content/personal-yandex-auth.css)
+   content/browser/personal/personal-yandex-auth.js       (content/personal-yandex-auth.js)
++  content/browser/personal/personal-dropbox-auth.xhtml   (content/personal-dropbox-auth.xhtml)
++  content/browser/personal/personal-dropbox-auth.js      (content/personal-dropbox-auth.js)
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index ce4d4f58568c..a7f4df1507ca 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -507,6 +507,20 @@ personal-sync-yandex-connected-notice = Yandex.Disk connected.
+ personal-sync-yandex-disconnected-notice = Yandex.Disk disconnected.
+ personal-sync-yandex-popup-title = Sign in to Yandex.Disk
+ personal-sync-yandex-popup-hint = Sign in to your Yandex account. The window will close automatically after access is granted.
++personal-sync-provider-dropbox = Dropbox
++personal-sync-dropbox-description = Bookmarks, passwords, history, addresses, cards, settings, extensions, themes, tab groups and tabs are synced end-to-end encrypted through your Dropbox app folder (Apps/NimbusFox).
++personal-sync-dropbox-login = Sign in to Dropbox
++personal-sync-dropbox-auth-waiting = Finish signing in in the opened window. It will close automatically.
++personal-sync-dropbox-auth-fallback = Finish signing in in the opened window. It will close automatically.
++personal-sync-dropbox-cancel = Cancel sign-in
++personal-sync-dropbox-code-label = Confirmation code
++personal-sync-dropbox-complete-auth = Finish sign-in
++personal-sync-dropbox-connected = Dropbox is connected
++personal-sync-dropbox-disconnect = Disconnect Dropbox
++personal-sync-dropbox-connected-notice = Dropbox connected.
++personal-sync-dropbox-disconnected-notice = Dropbox disconnected.
++personal-sync-dropbox-popup-title = Sign in to Dropbox
++personal-sync-dropbox-popup-hint = Sign in to your Dropbox account. The window will close automatically after access is granted.
+ personal-sync-success-provider = Connection checked successfully.
+ personal-sync-provider-connect-first = Connect a cloud drive to create or join an encrypted vault.
+ personal-sync-checking-remote = Checking cloud data…
+@@ -569,6 +583,14 @@ personal-sync-error-yandex-timeout = Sign-in timed out. Try again.
+ personal-sync-error-yandex-popup = Cannot open the Yandex sign-in window.
+ personal-sync-error-yandex-auth = Yandex authorization is required. Sign in again.
+ personal-sync-error-yandex-forbidden = Yandex.Disk denied access. Check the app permissions.
++personal-sync-error-dropbox-app-key-required = Dropbox App key is missing.
++personal-sync-error-dropbox-code-required = Paste the confirmation code from Dropbox.
++personal-sync-error-dropbox-denied = Dropbox did not grant access. Try signing in again.
++personal-sync-error-dropbox-timeout = Dropbox sign-in timed out. Try again.
++personal-sync-error-dropbox-popup = Cannot open the Dropbox sign-in window or local callback port.
++personal-sync-error-dropbox-token-failed = Dropbox rejected the confirmation code. Try signing in again.
++personal-sync-error-dropbox-auth = Dropbox authorization is required. Sign in again.
++personal-sync-error-dropbox-forbidden = Dropbox denied access. Check the app permissions.
+ personal-sync-error-network = Cannot reach the server. Check your connection.
+ personal-sync-error-decrypt = Cannot decrypt cloud data. Check the vault key or reset cloud data.
+ personal-sync-error-corrupt = Cloud data is corrupted.

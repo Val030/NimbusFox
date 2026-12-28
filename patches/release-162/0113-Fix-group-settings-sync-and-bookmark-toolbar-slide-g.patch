@@ -1,0 +1,268 @@
+From 3a19c244305b715ccba1f43c92d14747e63cc378 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 25 Dec 2026 22:44:13 +0300
+Subject: [PATCH 113/158] Fix group settings sync and bookmark toolbar slide
+ geometry
+
+---
+ .../content/personal-group-bookmarks.mjs      | 107 ++++++++++++------
+ .../personal/content/personal-groups.css      |  15 ++-
+ .../personal/content/personal-sync-engine.mjs |  13 +++
+ 3 files changed, 98 insertions(+), 37 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-group-bookmarks.mjs b/browser/components/personal/content/personal-group-bookmarks.mjs
+index 3c59531a7b12..8aa39b6ebce2 100644
+--- a/browser/components/personal/content/personal-group-bookmarks.mjs
++++ b/browser/components/personal/content/personal-group-bookmarks.mjs
+@@ -244,18 +244,40 @@ export class PersonalGroupBookmarks {
+     return 1;
+   }
+ 
+-  #createSlideLayer(items, rect) {
+-    const layer = document.createXULElement("hbox");
+-    layer.className = "personal-bookmarks-slide-layer";
+-    layer.setAttribute("role", "presentation");
+-    layer.style.left = `${rect.left}px`;
+-    layer.style.top = `${rect.top}px`;
++  #createSlideLayer(sourceScrollbox, rect) {
++    const parent =
++      document.getElementById("personal-bookmarks") ||
++      document.getElementById("PlacesToolbar");
++    if (!parent) {
++      return null;
++    }
++    const parentRect = parent.getBoundingClientRect();
++    const layer = sourceScrollbox.cloneNode(true);
++    layer.removeAttribute("id");
++    layer.removeAttribute("flex");
++    layer.classList.add("personal-bookmarks-slide-layer");
++    layer.setAttribute("aria-hidden", "true");
++    layer.style.position = "absolute";
++    layer.style.left = `${
++      rect.left - parentRect.left - parent.clientLeft
++    }px`;
++    layer.style.top = `${rect.top - parentRect.top - parent.clientTop}px`;
+     layer.style.width = `${rect.width}px`;
+     layer.style.height = `${rect.height}px`;
+-    for (const item of items) {
+-      layer.append(item);
++    layer.style.minWidth = "0";
++    layer.style.minHeight = "0";
++    layer.style.margin = "0";
++    layer.style.flex = "none";
++    layer.style.visibility = "visible";
++    layer.style.pointerEvents = "none";
++    layer.style.zIndex = "10";
++    layer.style.transform = "translateX(0)";
++    parent.append(layer);
++    try {
++      layer.scrollLeft = sourceScrollbox.scrollLeft;
++    } catch (error) {
++      // Ignore scroll position copy failures.
+     }
+-    document.documentElement.append(layer);
+     return layer;
+   }
+ 
+@@ -278,25 +300,24 @@ export class PersonalGroupBookmarks {
+     }
+   }
+ 
+-  async #runSlide(oldItems, oldRect, scrollbox, direction, token) {
+-    const newItems = [...scrollbox.children].map(item => item.cloneNode(true));
+-    const width = oldRect.width;
++  async #runSlide(oldLayer, newLayer, width, direction, token) {
+     const offset = direction >= 0 ? width : -width;
+-    const oldLayer = this.#createSlideLayer(oldItems, oldRect);
+-    const newLayer = this.#createSlideLayer(newItems, oldRect);
+     newLayer.style.transform = `translateX(${offset}px)`;
+-    this._slideLayers = [oldLayer, newLayer];
+-    this._slideScrollbox = scrollbox;
+-    scrollbox.style.visibility = "hidden";
+-    let animations = [];
++    newLayer.getBoundingClientRect();
+     try {
+-      animations = [
++      const animations = [
+         oldLayer.animate(
+-          [{ transform: "translateX(0)" }, { transform: `translateX(${-offset}px)` }],
++          [
++            { transform: "translateX(0)" },
++            { transform: `translateX(${-offset}px)` },
++          ],
+           { duration: SLIDE_DURATION_MS, easing: SLIDE_EASING }
+         ),
+         newLayer.animate(
+-          [{ transform: `translateX(${offset}px)` }, { transform: "translateX(0)" }],
++          [
++            { transform: `translateX(${offset}px)` },
++            { transform: "translateX(0)" },
++          ],
+           { duration: SLIDE_DURATION_MS, easing: SLIDE_EASING }
+         ),
+       ];
+@@ -334,17 +355,11 @@ export class PersonalGroupBookmarks {
+     if (view.place === desiredPlace && this._currentGuid === effective.guid) {
+       this._customActive = effective.custom;
+       this.#updateOtherBookmarks();
+-      if (effective.custom) {
+-        const scrollbox = view._rootElt;
+-        if (scrollbox) {
+-          scrollbox.style.visibility = "";
+-        }
+-      }
+       return;
+     }
+     const scrollbox = view._rootElt;
+-    let oldItems = null;
+     let oldRect = null;
++    let oldLayer = null;
+     if (
+       animate &&
+       scrollbox?.isConnected &&
+@@ -355,24 +370,52 @@ export class PersonalGroupBookmarks {
+       const rect = scrollbox.getBoundingClientRect();
+       if (rect.width > 1 && rect.height > 1) {
+         oldRect = rect;
+-        oldItems = [...scrollbox.children].map(item => item.cloneNode(true));
++        oldLayer = this.#createSlideLayer(scrollbox, rect);
++        if (oldLayer) {
++          this._slideLayers = [oldLayer];
++          this._slideScrollbox = scrollbox;
++          scrollbox.style.visibility = "hidden";
++        }
+       }
+     }
+     this._customActive = effective.custom;
+     this.#updateOtherBookmarks();
+     this._currentGuid = effective.guid;
+     view.place = desiredPlace;
++    let rebuilt = true;
+     try {
+-      await view.promiseRebuilt();
++      const rebuiltPromise = view.promiseRebuilt?.();
++      if (rebuiltPromise) {
++        await rebuiltPromise;
++      } else {
++        await new Promise(resolve => window.requestAnimationFrame(resolve));
++      }
+     } catch (error) {
++      rebuilt = false;
+       console.error("PersonalTabGroups: cannot rebuild bookmarks toolbar", error);
+     }
+     if (token !== this._applyToken) {
+       return;
+     }
++    if (!rebuilt) {
++      this.#finishSlide();
++      return;
++    }
+     this.#updateOtherBookmarks();
+-    if (oldItems && oldRect && scrollbox?.isConnected) {
+-      await this.#runSlide(oldItems, oldRect, scrollbox, direction, token);
++    if (oldLayer && oldRect && scrollbox?.isConnected) {
++      const newLayer = this.#createSlideLayer(scrollbox, oldRect);
++      if (newLayer) {
++        this._slideLayers.push(newLayer);
++        await this.#runSlide(
++          oldLayer,
++          newLayer,
++          oldRect.width,
++          direction,
++          token
++        );
++      } else {
++        this.#finishSlide();
++      }
+     }
+   }
+ }
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 1c3c468b6963..9bfdd132f914 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1717,22 +1717,27 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+ }
+ 
+ .personal-bookmarks-slide-layer {
+-  position: fixed;
+-  z-index: 10000;
+-  display: flex;
+-  align-items: center;
++  position: absolute;
++  z-index: 10;
+   overflow: hidden;
+   pointer-events: none;
+-  contain: layout paint;
+   will-change: transform;
+ }
+ 
++.personal-bookmarks-slide-layer > .bookmark-item > .toolbarbutton-icon {
++  margin-inline-end: 0;
++}
++
+ .personal-bookmarks-slide-layer
+   > .bookmark-item
+   > .toolbarbutton-icon[label]:not([label=""]) {
+   margin-inline-end: var(--space-xsmall);
+ }
+ 
++.personal-bookmarks-slide-layer > toolbarseparator {
++  padding: var(--space-xsmall);
++}
++
+ 
+ /* Tab folders (stacks) inside personal groups. */
+ 
+diff --git a/browser/components/personal/content/personal-sync-engine.mjs b/browser/components/personal/content/personal-sync-engine.mjs
+index b54bc8ad0ec5..d26643bc9581 100644
+--- a/browser/components/personal/content/personal-sync-engine.mjs
++++ b/browser/components/personal/content/personal-sync-engine.mjs
+@@ -146,6 +146,10 @@ function normalizeGroupFields(fields, { deleted = false, updatedAt, deviceId })
+     defaultLabel: deleted ? false : Boolean(fields?.defaultLabel),
+     pinnedToPanel: deleted ? true : fields?.pinnedToPanel !== false,
+     noSuspend: deleted ? false : Boolean(fields?.noSuspend),
++    downloadDir: deleted ? "" : String(fields?.downloadDir ?? "").trim(),
++    bookmarksToolbarFolder: deleted
++      ? ""
++      : String(fields?.bookmarksToolbarFolder ?? "").trim(),
+     containerId: deleted ? "" : String(fields?.containerId || ""),
+     order: deleted ? null : normalizeOrder(fields?.order),
+     deleted: Boolean(deleted),
+@@ -209,6 +213,8 @@ function cloneGroup(group) {
+       defaultLabel: false,
+       pinnedToPanel: true,
+       noSuspend: false,
++      downloadDir: "",
++      bookmarksToolbarFolder: "",
+       containerId: "",
+       order: null,
+       deleted: true,
+@@ -223,6 +229,8 @@ function cloneGroup(group) {
+     defaultLabel: Boolean(group.defaultLabel),
+     pinnedToPanel: group.pinnedToPanel !== false,
+     noSuspend: Boolean(group.noSuspend),
++    downloadDir: String(group.downloadDir || "").trim(),
++    bookmarksToolbarFolder: String(group.bookmarksToolbarFolder || "").trim(),
+     containerId: String(group.containerId || ""),
+     order: normalizeOrder(group.order),
+     deleted: false,
+@@ -450,6 +458,8 @@ function groupFieldsFromSnapshot(group) {
+     icon: String(group.icon || ""),
+     pinnedToPanel: group.pinnedToPanel !== false,
+     noSuspend: Boolean(group.noSuspend),
++    downloadDir: String(group.downloadDir || "").trim(),
++    bookmarksToolbarFolder: String(group.bookmarksToolbarFolder || "").trim(),
+     containerId: String(group.containerId || ""),
+     order: normalizeOrder(group.order),
+   };
+@@ -501,6 +511,9 @@ function groupFieldsEqual(group, fields) {
+     group.defaultLabel === fields.defaultLabel &&
+     group.pinnedToPanel === fields.pinnedToPanel &&
+     Boolean(group.noSuspend) === fields.noSuspend &&
++    String(group.downloadDir || "").trim() === fields.downloadDir &&
++    String(group.bookmarksToolbarFolder || "").trim() ===
++      fields.bookmarksToolbarFolder &&
+     String(group.containerId || "") === String(fields.containerId || "") &&
+     normalizeOrder(group.order) === fields.order
+   );

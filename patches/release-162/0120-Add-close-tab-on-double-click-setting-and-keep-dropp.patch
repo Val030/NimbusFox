@@ -1,0 +1,228 @@
+From aa9445fdb7e7c1e90fc0dbf693adc7a6e9998361 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 26 Dec 2026 18:12:49 +0300
+Subject: [PATCH 120/158] Add close-tab-on-double-click setting and keep
+ dropped bookmarks inside folders
+
+---
+ .../personal/content/personal-sync-prefs.mjs  |  1 +
+ .../personal/content/personal-tab-groups.mjs  | 53 +++++++++++++++++++
+ .../preferences/config/nimbus-fox.mjs         | 11 ++++
+ .../tabbrowser/content/drag-and-drop.mjs      | 41 +++++++++++++-
+ browser/components/tabbrowser/content/tab.mjs |  8 ++-
+ browser/locales/en-US/browser/personal.ftl    |  3 ++
+ 6 files changed, 114 insertions(+), 3 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-sync-prefs.mjs b/browser/components/personal/content/personal-sync-prefs.mjs
+index cc55624cc69d..a96386f42cd0 100644
+--- a/browser/components/personal/content/personal-sync-prefs.mjs
++++ b/browser/components/personal/content/personal-sync-prefs.mjs
+@@ -12,6 +12,7 @@ const EXTRA_PREFS = new Set([
+   "browser.tabs.insertAfterCurrent",
+   "browser.tabs.insertAfterCurrentExceptPinned",
+   "browser.tabs.selectMRUOnClose",
++  "browser.tabs.closeTabByDblclick",
+   "browser.tabs.tabMinWidth",
+   "browser.urlbar.trimURLs",
+   "browser.toolbars.bookmarks.visibility",
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 5b8f3b27f560..6fc48e773d84 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -1205,6 +1205,59 @@ class PersonalTabGroupsManager {
+     return newTab;
+   }
+ 
++  placeTabsInStack(tabs, group, stackId, beforeTab) {
++    const stack = lookupStackById(group, stackId);
++    if (
++      !group?.isConnected ||
++      !stack ||
++      !beforeTab?.isConnected ||
++      beforeTab.group !== group ||
++      getTabStackId(beforeTab) !== stack.id
++    ) {
++      return false;
++    }
++    const added = (tabs || []).filter(
++      tab =>
++        tab?.isConnected &&
++        tab.group === group &&
++        tab.parentNode === group &&
++        isStackableTab(tab)
++    );
++    if (!added.length) {
++      return false;
++    }
++    let moved = false;
++    this.suppressEvents++;
++    try {
++      let anchor = beforeTab;
++      for (let index = added.length - 1; index >= 0; index--) {
++        const tab = added[index];
++        setTabStackId(tab, stack.id);
++        if (tab.nextSibling !== anchor) {
++          group.insertBefore(tab, anchor);
++          moved = true;
++        }
++        anchor = tab;
++      }
++    } catch (error) {
++      console.error(
++        "PersonalTabGroups: cannot place dropped folder tabs",
++        error
++      );
++    } finally {
++      this.suppressEvents--;
++    }
++    if (stack.collapsed) {
++      this.updateStack(group, stack.id, { collapsed: false });
++    }
++    this.#ensureStackContiguous(group, stack.id);
++    if (moved) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++    }
++    this.#notifyStacksChanged(group);
++    return true;
++  }
++
+   #stackHeaderFor(group, stackId) {
+     if (!group?.isConnected || !stackId) {
+       return null;
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 926a7628b617..1b5e41745373 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -99,6 +99,7 @@ Preferences.addAll([
+   { id: "browser.tabs.insertAfterCurrent", type: "bool" },
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+   { id: "browser.tabs.selectMRUOnClose", type: "bool" },
++  { id: "browser.tabs.closeTabByDblclick", type: "bool" },
+   { id: "browser.personal.ui.fontSize", type: "int" },
+   { id: "browser.urlbar.trimURLs", type: "bool" },
+   { id: PREF_GESTURES_ENABLED, type: "bool" },
+@@ -151,6 +152,11 @@ Preferences.addSetting({
+   pref: "browser.personal.tabs.alwaysShowCloseButtons",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabCloseByDblclick",
++  pref: "browser.tabs.closeTabByDblclick",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabSuspendEnabled",
+   pref: PREF_TAB_SUSPEND_ENABLED,
+@@ -514,6 +520,11 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-tabs-always-show-close-buttons",
+         control: "moz-checkbox",
+       },
++      {
++        id: "nimbusFoxTabCloseByDblclick",
++        l10nId: "personal-nimbusfox-tabs-close-on-double-click",
++        control: "moz-checkbox",
++      },
+     ],
+   },
+   nimbusFoxTabSuspend: {
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index da885811d3e4..a1800d63459e 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -760,17 +760,30 @@ export class TabDragAndDrop {
+ 
+         let nextItem = this._tabbrowserTabs.dragAndDropElements[newIndex];
+         let tabGroup = isTab(nextItem) && nextItem.group;
+-        gBrowser.loadTabs(urls, {
++        const stackTarget = replace
++          ? null
++          : this.#getPersonalStackDropTarget(newIndex);
++        const tabs = gBrowser.loadTabs(urls, {
+           inBackground,
+           replace,
+           allowThirdPartyFixup: true,
+           targetTab,
+           elementIndex: newIndex,
+           tabGroup,
+-          userContextId,
++          userContextId: stackTarget
++            ? stackTarget.beforeTab.userContextId
++            : userContextId,
+           triggeringPrincipal,
+           policyContainer,
+         });
++        if (stackTarget && tabs?.length) {
++          this._tabbrowserTabs.ownerDocument.defaultView?.PersonalTabGroups?.placeTabsInStack?.(
++            tabs,
++            stackTarget.group,
++            stackTarget.stackId,
++            stackTarget.beforeTab
++          );
++        }
+       })();
+     }
+ 
+@@ -1368,6 +1381,30 @@ export class TabDragAndDrop {
+       ?.endTabDragCollapse?.();
+   }
+ 
++  #getPersonalStackDropTarget(dropIndex) {
++    const elements = this._tabbrowserTabs.dragAndDropElements;
++    const next = elements[dropIndex];
++    if (!isTab(next)) {
++      return null;
++    }
++    const stackId = next.getAttribute(PERSONAL_STACK_ID_ATTR) || "";
++    if (!stackId) {
++      return null;
++    }
++    const prev = elements[dropIndex - 1];
++    const prevStackId = isPersonalStackHeader(prev)
++      ? prev.parentNode === next.group
++        ? prev.dataset.stackId || ""
++        : ""
++      : isTab(prev)
++        ? prev.getAttribute(PERSONAL_STACK_ID_ATTR) || ""
++        : "";
++    if (prevStackId !== stackId) {
++      return null;
++    }
++    return { group: next.group, stackId, beforeTab: next };
++  }
++
+   #personalDragContext(draggedTab, movingTabs = null) {
+     const win = this._tabbrowserTabs.ownerDocument.defaultView;
+     if (!win?.PersonalTabGroups || !isTab(draggedTab) || draggedTab.pinned) {
+diff --git a/browser/components/tabbrowser/content/tab.mjs b/browser/components/tabbrowser/content/tab.mjs
+index 379006e24d10..9b84b05b6994 100644
+--- a/browser/components/tabbrowser/content/tab.mjs
++++ b/browser/components/tabbrowser/content/tab.mjs
+@@ -778,7 +778,13 @@ export class MozTabbrowserTab extends MozElements.MozTab {
+       lazy.closeTabByDblclick &&
+       this._selectedOnFirstMouseDown &&
+       this.selected &&
+-      !event.target.classList.contains("tab-icon-overlay")
++      !event.target.classList.contains("tab-icon-overlay") &&
++      !(
++        Services.prefs.getBoolPref(
++          "browser.personal.tabs.protectPinned",
++          false
++        ) && gBrowser.isPinnedTab(this)
++      )
+     ) {
+       gBrowser.removeTab(this, {
+         animate: true,
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 0df754eca67e..54f432d7a64a 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -155,6 +155,9 @@ personal-nimbusfox-tabs-protect-pinned =
+ personal-nimbusfox-tabs-always-show-close-buttons =
+     .label = Always show close buttons on tabs
+     .description = Keep the × button visible on every tab when tabs are narrow or the tab strip overflows.
++personal-nimbusfox-tabs-close-on-double-click =
++    .label = Close tab on double-click
++    .description = Double-click the active tab to close it. Double-clicking a background tab selects it first.
+ personal-nimbusfox-tab-suspend-group =
+     .label = Suspend tabs
+     .description = Unloads tabs from memory to save RAM. Changes apply immediately. The timer below is optional; manual suspension and memory-pressure unloading still respect the protection settings below.

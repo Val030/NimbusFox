@@ -1,0 +1,216 @@
+From db74483b9486bb70b5534d2f1b8b46c58f20d02d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 28 Dec 2026 15:41:46 +0300
+Subject: [PATCH 149/158] Add New Tab search and settings button toggles to
+ NimbusFox settings
+
+---
+ browser/actors/AboutNewTabChild.sys.mjs       | 66 +++++++++++++++++++
+ browser/app/profile/00-personal.js            |  2 +
+ .../preferences/config/nimbus-fox.mjs         | 21 ++++++
+ browser/components/preferences/main.js        |  4 ++
+ .../newtab/lib/AboutPreferences.sys.mjs       |  1 -
+ browser/locales/en-US/browser/personal.ftl    |  6 ++
+ 6 files changed, 99 insertions(+), 1 deletion(-)
+
+diff --git a/browser/actors/AboutNewTabChild.sys.mjs b/browser/actors/AboutNewTabChild.sys.mjs
+index 88149c9a7415..250eb6d8ef17 100644
+--- a/browser/actors/AboutNewTabChild.sys.mjs
++++ b/browser/actors/AboutNewTabChild.sys.mjs
+@@ -45,6 +45,7 @@ export class AboutNewTabChild extends RemotePageChild {
+         portID,
+         url: this.contentWindow.document.documentURI.replace(/[\#|\?].*$/, ""),
+       });
++      this.setupNimbusFoxNewTabControls();
+ 
+       if (lazy.NEWTAB_REMOTE_RENDERER_ENABLED) {
+         let xrayedWin = Cu.waiveXrays(this.contentWindow);
+@@ -56,6 +57,7 @@ export class AboutNewTabChild extends RemotePageChild {
+       if (!this.contentWindow.document.body.firstElementChild) {
+         return; // about:newtab is a blank page
+       }
++      this.setupNimbusFoxNewTabControls();
+ 
+       if (lazy.NEWTAB_REMOTE_RENDERER_ENABLED) {
+         // We asynchronously request the parent to assign the right renderer
+@@ -125,6 +127,17 @@ export class AboutNewTabChild extends RemotePageChild {
+         }
+       }
+     } else if (event.type == "unload") {
++      if (this._nimbusfoxPrefObserver) {
++        try {
++          Services.prefs.removeObserver(
++            "browser.personal.newtab.showCustomizeButton",
++            this._nimbusfoxPrefObserver
++          );
++        } catch (e) {
++          // Ignore failures while tearing down the actor.
++        }
++        this._nimbusfoxPrefObserver = null;
++      }
+       try {
+         this.sendAsyncMessage("Unload");
+       } catch (e) {
+@@ -159,6 +172,59 @@ export class AboutNewTabChild extends RemotePageChild {
+     }
+   }
+ 
++  setupNimbusFoxNewTabControls() {
++    const doc = this.contentWindow?.document;
++    if (!doc?.head || doc.getElementById("nimbusfox-newtab-controls-style")) {
++      return;
++    }
++    const style = doc.createElement("style");
++    style.id = "nimbusfox-newtab-controls-style";
++    style.textContent = `
++      :root[nimbusfox-hide-customize-button] .personalizeButtonWrapper .open-customization-button,
++      :root[nimbusfox-hide-customize-button] .personalizeButtonWrapper .personalize-button {
++        display: none !important;
++      }
++    `;
++    doc.head.appendChild(style);
++    this.updateNimbusFoxNewTabControls();
++    if (!this._nimbusfoxPrefObserver) {
++      this._nimbusfoxPrefObserver = {
++        observe: (subject, topic, data) => {
++          if (
++            topic === "nsPref:changed" &&
++            data === "browser.personal.newtab.showCustomizeButton"
++          ) {
++            this.updateNimbusFoxNewTabControls();
++          }
++        },
++      };
++      Services.prefs.addObserver(
++        "browser.personal.newtab.showCustomizeButton",
++        this._nimbusfoxPrefObserver
++      );
++    }
++  }
++
++  updateNimbusFoxNewTabControls() {
++    const doc = this.contentWindow?.document;
++    if (!doc?.documentElement) {
++      return;
++    }
++    let showButton = true;
++    try {
++      showButton = Services.prefs.getBoolPref(
++        "browser.personal.newtab.showCustomizeButton",
++        true
++      );
++    } catch (e) {
++      showButton = true;
++    }
++    doc.documentElement.toggleAttribute(
++      "nimbusfox-hide-customize-button",
++      !showButton
++    );
++  }
++
+   observe(subject, topic) {
+     if (topic !== "intl:l10n-sources-changed") {
+       return;
+diff --git a/browser/app/profile/00-personal.js b/browser/app/profile/00-personal.js
+index c4ffdcaa76e7..655ffc013f80 100644
+--- a/browser/app/profile/00-personal.js
++++ b/browser/app/profile/00-personal.js
+@@ -155,6 +155,8 @@ pref("browser.newtabpage.activity-stream.mobileDownloadModal.variant-b", false);
+ pref("browser.newtabpage.activity-stream.mobileDownloadModal.variant-c", false);
+ // NimbusFox: New Tab shows only user-pinned/added shortcuts by default.
+ pref("browser.personal.newtab.showFrequentShortcuts", false);
++pref("browser.newtabpage.activity-stream.showSearch", true);
++pref("browser.personal.newtab.showCustomizeButton", true);
+ 
+ // Address bar remote suggestions (Merino/trending/add-ons/MDN) off.
+ pref("browser.urlbar.quicksuggest.settingsUi", 0);
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index af3bf5d14fd4..312ebe1938db 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -117,6 +117,7 @@ Preferences.addAll([
+   { id: PREF_GESTURES_MAP, type: "string" },
+   { id: "browser.personal.qr.autoScanVideo", type: "bool" },
+   { id: "browser.personal.newtab.showFrequentShortcuts", type: "bool" },
++  { id: "browser.personal.newtab.showCustomizeButton", type: "bool" },
+ ]);
+ 
+ // The Privacy pane registers this pref too; allow either pane to load first.
+@@ -177,6 +178,16 @@ Preferences.addSetting({
+   pref: "browser.tabs.closeTabByDblclick",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxNewTabShowSearch",
++  pref: "browser.newtabpage.activity-stream.showSearch",
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxNewTabShowCustomize",
++  pref: "browser.personal.newtab.showCustomizeButton",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxNewTabShowFrequent",
+   pref: "browser.personal.newtab.showFrequentShortcuts",
+@@ -571,6 +582,16 @@ SettingGroupManager.registerGroups({
+     l10nId: "personal-nimbusfox-newtab-group",
+     headingLevel: 2,
+     items: [
++      {
++        id: "nimbusFoxNewTabShowSearch",
++        l10nId: "personal-nimbusfox-newtab-show-search",
++        control: "moz-checkbox",
++      },
++      {
++        id: "nimbusFoxNewTabShowCustomize",
++        l10nId: "personal-nimbusfox-newtab-show-customize",
++        control: "moz-checkbox",
++      },
+       {
+         id: "nimbusFoxNewTabShowFrequent",
+         l10nId: "personal-nimbusfox-newtab-show-frequent",
+diff --git a/browser/components/preferences/main.js b/browser/components/preferences/main.js
+index 8758dac127e5..9e497fa8fb54 100644
+--- a/browser/components/preferences/main.js
++++ b/browser/components/preferences/main.js
+@@ -79,6 +79,10 @@ Preferences.addAll([
+   // Startup
+   { id: "browser.privatebrowsing.autostart", type: "bool" },
+ 
++  // New Tab (also used by the NimbusFox New Tab settings section; registered
++  // here so the pref is available before any pane or the newtab Home feed).
++  { id: "browser.newtabpage.activity-stream.showSearch", type: "bool" },
++
+   // AI Controls, these pref values can affect settings on the main pane and
+   // have base Settings here
+   { id: "browser.ai.control.default", type: "string" },
+diff --git a/browser/extensions/newtab/lib/AboutPreferences.sys.mjs b/browser/extensions/newtab/lib/AboutPreferences.sys.mjs
+index 7f040d461158..0af055a52459 100644
+--- a/browser/extensions/newtab/lib/AboutPreferences.sys.mjs
++++ b/browser/extensions/newtab/lib/AboutPreferences.sys.mjs
+@@ -100,7 +100,6 @@ export class AboutPreferences {
+     const { Preferences } = window;
+ 
+     Preferences.addAll([
+-      { id: "browser.newtabpage.activity-stream.showSearch", type: "bool" },
+       {
+         id: "browser.newtabpage.activity-stream.hideLogo",
+         type: "bool",
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 81019aa8ec32..3cd3281d10a4 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -167,6 +167,12 @@ personal-nimbusfox-tabs-close-on-double-click =
+ personal-nimbusfox-newtab-group =
+     .label = New Tab
+     .description = Shortcuts shown on the New Tab page. Changes apply immediately.
++personal-nimbusfox-newtab-show-search =
++    .label = Show search on New Tab
++    .description = Show the search bar on the New Tab page.
++personal-nimbusfox-newtab-show-customize =
++    .label = Show New Tab settings button
++    .description = Show the edit button in the bottom-right corner of the New Tab page.
+ personal-nimbusfox-newtab-show-frequent =
+     .label = Show frequently visited sites
+     .description = Automatically add sites you visit often to New Tab shortcuts. When off, only shortcuts you pin or add yourself are shown.

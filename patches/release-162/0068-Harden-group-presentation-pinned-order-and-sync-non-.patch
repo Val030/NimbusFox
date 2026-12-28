@@ -1,0 +1,82 @@
+From 73a0220e017b73972a8ced77acc0efbcc4ccccee Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sun, 20 Dec 2026 23:48:01 +0300
+Subject: [PATCH 068/158] Harden group presentation, pinned order and sync
+ non-tab URLs
+
+---
+ .../personal/content/personal-sync-groups.mjs |  2 ++
+ .../personal/content/personal-tab-groups.mjs  | 19 ++++++++++++++++++-
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 38ce410fa576..50d3456d31b7 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -50,6 +50,7 @@ export function getGroupCloudId(manager, group) {
+ }
+ 
+ const NON_SYNCED_URLS = new Set([
++  "chrome://browser/content/blanktab.html",
+   "about:newtab",
+   "about:home",
+   "about:welcome",
+@@ -599,6 +600,7 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+   } finally {
+     manager.suppressEvents--;
+     if (finished) {
++      manager.normalizePinnedTabOrder?.();
+       manager.ensureValidActiveGroupAfterSync();
+     }
+   }
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index eba9054e27c4..684238357a94 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -377,7 +377,7 @@ class PersonalTabGroupsManager {
+       delete state.attributes["personal-private"];
+     }
+     delete state.pinned;
+-    const sourceTabIndex = tab._tPos;
++    const sourceTabIndex = tab.index;
+     const sameGroup = Boolean(destGroup && destGroup === sourceGroup);
+     let newTab = null;
+     this.suppressEvents++;
+@@ -1362,6 +1362,7 @@ class PersonalTabGroupsManager {
+           if (this.#needsContainerEnforcement(tab)) {
+             this.#enforceTabContainerPlacement(tab);
+           }
++          this.#updateGroupPresentation();
+         }
+       });
+       this.ui?.scheduleUpdate();
+@@ -1676,6 +1677,7 @@ class PersonalTabGroupsManager {
+           if (this.#needsContainerEnforcement(tab)) {
+             this.#enforceTabContainerPlacement(tab);
+           }
++          this.#updateGroupPresentation();
+         }
+       });
+     }
+@@ -1913,6 +1915,21 @@ class PersonalTabGroupsManager {
+     gBrowser.tabContainer._invalidateCachedTabs?.();
+   }
+ 
++  normalizePinnedTabOrder() {
++    if (!this.initialized || window.closed) {
++      return;
++    }
++    this.suppressEvents++;
++    try {
++      for (const group of gBrowser.tabGroups) {
++        this.#sortPinnedTabs(group);
++      }
++    } finally {
++      this.suppressEvents--;
++    }
++    this.ui?.scheduleUpdate();
++  }
++
+   #removeGroupNode(group) {
+     if (!group?.isConnected) {
+       return;

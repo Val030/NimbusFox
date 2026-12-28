@@ -1,0 +1,90 @@
+From ad27620de3cafb6f4ababa2b14c80400683e3e5a Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Mon, 28 Dec 2026 17:19:51 +0300
+Subject: [PATCH 150/158] Refresh New Tab live when synced pins or frequent
+ shortcuts pref change
+
+---
+ .../newtab/lib/TopSitesFeed.sys.mjs           | 41 ++++++++++++++++++-
+ 1 file changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/browser/extensions/newtab/lib/TopSitesFeed.sys.mjs b/browser/extensions/newtab/lib/TopSitesFeed.sys.mjs
+index ddfe06c2910c..84879ed005d2 100644
+--- a/browser/extensions/newtab/lib/TopSitesFeed.sys.mjs
++++ b/browser/extensions/newtab/lib/TopSitesFeed.sys.mjs
+@@ -78,6 +78,7 @@ const DEFAULT_SITES_PREF = "default.sites";
+ const SHOWN_ON_NEWTAB_PREF = "feeds.topsites";
+ const SHOW_FREQUENT_SHORTCUTS_PREF =
+   "browser.personal.newtab.showFrequentShortcuts";
++const PINNED_LINKS_PREF = "browser.newtabpage.pinned";
+ export const DEFAULT_TOP_SITES = [];
+ const MIN_FAVICON_SIZE = 96;
+ const CACHED_LINK_PROPS_TO_MIGRATE = ["screenshot", "customScreenshot"];
+@@ -1096,6 +1097,10 @@ export class TopSitesFeed {
+     Services.prefs.addObserver(REMOTE_SETTING_DEFAULTS_PREF, this);
+     Services.prefs.addObserver(DEFAULT_SITES_OVERRIDE_PREF, this);
+     Services.prefs.addObserver(DEFAULT_SITES_EXPERIMENTS_PREF_BRANCH, this);
++    // NimbusFox: react to external writes of these prefs (Personal Sync,
++    // about:preferences) so new tab updates without a browser restart.
++    Services.prefs.addObserver(PINNED_LINKS_PREF, this);
++    Services.prefs.addObserver(SHOW_FREQUENT_SHORTCUTS_PREF, this);
+     lazy.NimbusFeatures.newtab.onUpdate(this._nimbusChangeListener);
+     this.frecencyBoostProvider.init();
+     this._updateSponsoredScoring();
+@@ -1129,6 +1134,8 @@ export class TopSitesFeed {
+     Services.prefs.removeObserver(REMOTE_SETTING_DEFAULTS_PREF, this);
+     Services.prefs.removeObserver(DEFAULT_SITES_OVERRIDE_PREF, this);
+     Services.prefs.removeObserver(DEFAULT_SITES_EXPERIMENTS_PREF_BRANCH, this);
++    Services.prefs.removeObserver(PINNED_LINKS_PREF, this);
++    Services.prefs.removeObserver(SHOW_FREQUENT_SHORTCUTS_PREF, this);
+     lazy.NimbusFeatures.newtab.offUpdate(this._nimbusChangeListener);
+     this.frecencyBoostProvider.uninit();
+     SponsoredTopSitesScoreProvider.uninit();
+@@ -1157,7 +1164,12 @@ export class TopSitesFeed {
+         this._readDefaults();
+         break;
+       case "nsPref:changed":
+-        if (
++        if (data === PINNED_LINKS_PREF) {
++          this._onPinnedLinksPrefChanged();
++        } else if (data === SHOW_FREQUENT_SHORTCUTS_PREF) {
++          this.frecentCache.expire();
++          this.refresh({ broadcast: true });
++        } else if (
+           data === REMOTE_SETTING_DEFAULTS_PREF ||
+           data === DEFAULT_SITES_OVERRIDE_PREF ||
+           data.startsWith(DEFAULT_SITES_EXPERIMENTS_PREF_BRANCH)
+@@ -1168,6 +1180,33 @@ export class TopSitesFeed {
+     }
+   }
+ 
++  /**
++   * Handles changes of `browser.newtabpage.pinned` made outside of this feed
++   * (for example when Personal Sync applies a record from another device).
++   * PinnedLinks caches the parsed pref in memory, and pinnedCache in turn
++   * caches the resolved links, so without dropping both caches the new tab
++   * keeps showing the previous pins and the next local pin/unpin would save
++   * the stale list back over the synced value.
++   */
++  _onPinnedLinksPrefChanged() {
++    const rawValue = Services.prefs.getStringPref(PINNED_LINKS_PREF, "");
++    let cachedValue = "";
++    try {
++      // Local pin/unpin updates PinnedLinks first and only then saves the
++      // pref, so equal values mean this change originated from this feed and
++      // needs no extra refresh. Anything different is an external write.
++      cachedValue = JSON.stringify(lazy.NewTabUtils.pinnedLinks.links);
++    } catch (error) {
++      cachedValue = "";
++    }
++    if (rawValue === cachedValue) {
++      return;
++    }
++    lazy.NewTabUtils.pinnedLinks.resetCache();
++    this.pinnedCache.expire();
++    this.refresh({ broadcast: true });
++  }
++
+   _dedupeKey(site) {
+     return site && site.hostname;
+   }
