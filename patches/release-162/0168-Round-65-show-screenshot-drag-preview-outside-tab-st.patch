@@ -1,0 +1,338 @@
+From 23937acb192338ec9fae8eb0e004ce74603def80 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 02:33:42 +0300
+Subject: [PATCH 168/168] Round 65: show screenshot drag preview outside tab
+ strip regardless of hover prefs; parallel emergency memory guard
+
+---
+ .../content/personal-tab-suspension.mjs       | 142 +++++++++++-------
+ .../tabbrowser/content/drag-and-drop.mjs      |  78 ++++++----
+ 2 files changed, 134 insertions(+), 86 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index 00760626aaf7..2a555ab655bf 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -120,12 +120,11 @@ export {
+ };
+ 
+ const SCAN_INTERVAL_MS = 5_000;
+-const MEMORY_GUARD_BATCH_LIMIT = 100;
+-const MEMORY_GUARD_MINI_BATCH = 20;
+-const MEMORY_GUARD_MINI_PAUSE_MS = 150;
++const MEMORY_GUARD_BATCH_LIMIT = 200;
++const MEMORY_GUARD_EMERGENCY_CONCURRENCY = 8;
++const MEMORY_GUARD_NEXT_PASS_DELAY_MS = 250;
+ const MEMORY_GUARD_STOP_RATIO = 1.25;
+ const MEMORY_GUARD_PRESSURE_WINDOW_MS = 15_000;
+-const MEMORY_GUARD_STATE_TIMEOUT_MS = 80;
+ const MEMORY_GUARD_FLUSH_TIMEOUT_MS = 80;
+ const BYTES_PER_MIB = 1024 * 1024;
+ const TAB_MENU_ID = "tabContextMenu";
+@@ -1769,11 +1768,8 @@ export class PersonalTabSuspensionManager {
+     const title = tab.label || url;
+ 
+     let contentState = null;
+-    if (this.keepYouTubeTime || this.restoreScroll) {
+-      contentState = await this.#collectTabState(
+-        tab,
+-        emergency ? MEMORY_GUARD_STATE_TIMEOUT_MS : ACTOR_QUERY_TIMEOUT_MS
+-      );
++    if (!emergency && (this.keepYouTubeTime || this.restoreScroll)) {
++      contentState = await this.#collectTabState(tab, ACTOR_QUERY_TIMEOUT_MS);
+     }
+     if (
+       !tab.isConnected ||
+@@ -2113,63 +2109,83 @@ export class PersonalTabSuspensionManager {
+     this._memoryGuardActive = true;
+     this._memoryGuardBusy = true;
+     let frozen = 0;
++    let hitBatchLimit = false;
++    let result = null;
+     try {
+       const candidates = this.getMemoryGuardCandidates(now);
+-      for (
+-        let index = 0;
+-        index < candidates.length && frozen < MEMORY_GUARD_BATCH_LIMIT;
+-        index++
+-      ) {
+-        if (this.win.closed || this._memoryGuardDestroyed) {
+-          break;
++      let nextIndex = 0;
++      const memoryRecovered = () => {
++        if (memoryOverride || pressureActive || this.win.closed) {
++          return false;
+         }
+-        const tab = candidates[index];
++        if (this._memoryGuardDestroyed) {
++          return true;
++        }
++        const current = this._readSystemMemory();
++        if (!current) {
++          return false;
++        }
++        const physicalOk = Number(current.availableBytes) >= stopBytes;
++        const currentCommit = current.availableCommitBytes;
++        const currentCommitKnown =
++          currentCommit !== null &&
++          currentCommit !== undefined &&
++          Number.isFinite(Number(currentCommit));
++        const commitOk =
++          !commitKnown || !currentCommitKnown
++            ? true
++            : Number(currentCommit) >= commitStopBytes;
++        return physicalOk && commitOk;
++      };
++      while (
++        nextIndex < candidates.length &&
++        frozen < MEMORY_GUARD_BATCH_LIMIT
++      ) {
+         if (
+-          !tab?.isConnected ||
+-          tab.closing ||
+-          tab.selected ||
+-          !this.canSuspendTab(tab, { manual: false })
++          this.win.closed ||
++          this._memoryGuardDestroyed ||
++          memoryRecovered()
+         ) {
+-          continue;
++          break;
+         }
+-        let suspended = false;
+-        try {
+-          suspended = await this.suspendTab(tab, {
+-            manual: false,
+-            emergency: true,
+-          });
+-        } catch (error) {
+-          suspended = false;
++        const wave = [];
++        while (
++          wave.length < MEMORY_GUARD_EMERGENCY_CONCURRENCY &&
++          nextIndex < candidates.length &&
++          frozen + wave.length < MEMORY_GUARD_BATCH_LIMIT
++        ) {
++          const tab = candidates[nextIndex++];
++          if (
++            !tab?.isConnected ||
++            tab.closing ||
++            tab.selected ||
++            !this.canSuspendTab(tab, { manual: false })
++          ) {
++            continue;
++          }
++          wave.push(tab);
+         }
+-        if (suspended) {
+-          frozen++;
++        if (!wave.length) {
++          continue;
+         }
+-        if ((index + 1) % MEMORY_GUARD_MINI_BATCH === 0) {
+-          if (this.win.closed || this._memoryGuardDestroyed) {
+-            break;
+-          }
+-          await new Promise(resolve =>
+-            this.win.setTimeout(resolve, MEMORY_GUARD_MINI_PAUSE_MS)
+-          );
+-          if (!memoryOverride && !pressureActive) {
+-            const current = this._readSystemMemory();
+-            if (current) {
+-              const physicalOk = Number(current.availableBytes) >= stopBytes;
+-              const currentCommit = current.availableCommitBytes;
+-              const currentCommitKnown =
+-                currentCommit !== null &&
+-                currentCommit !== undefined &&
+-                Number.isFinite(Number(currentCommit));
+-              const commitOk =
+-                !commitKnown || !currentCommitKnown
+-                  ? true
+-                  : Number(currentCommit) >= commitStopBytes;
+-              if (physicalOk && commitOk) {
+-                break;
+-              }
+-            }
++        const outcomes = await Promise.allSettled(
++          wave.map(tab =>
++            this.suspendTab(tab, { manual: false, emergency: true })
++          )
++        );
++        for (const outcome of outcomes) {
++          if (outcome.status === "fulfilled" && outcome.value) {
++            frozen++;
+           }
+         }
++        if (frozen >= MEMORY_GUARD_BATCH_LIMIT) {
++          hitBatchLimit = true;
++          break;
++        }
++        await new Promise(resolve => this.win.setTimeout(resolve, 0));
++      }
++      if (frozen >= MEMORY_GUARD_BATCH_LIMIT) {
++        hitBatchLimit = true;
+       }
+       let reason = "below-threshold";
+       if (!belowTrigger && pressureActive) {
+@@ -2177,7 +2193,7 @@ export class PersonalTabSuspensionManager {
+       } else if (!belowTrigger && (commitLow || commitBelowStop)) {
+         reason = "low-commit";
+       }
+-      return {
++      result = {
+         triggered: true,
+         frozen,
+         reason,
+@@ -2186,6 +2202,18 @@ export class PersonalTabSuspensionManager {
+     } finally {
+       this._memoryGuardBusy = false;
+     }
++    if (
++      !memoryOverride &&
++      hitBatchLimit &&
++      !this.win.closed &&
++      !this._memoryGuardDestroyed &&
++      this.memoryGuardEnabled
++    ) {
++      this.win.setTimeout(() => {
++        this.runMemoryGuard().catch(() => {});
++      }, MEMORY_GUARD_NEXT_PASS_DELAY_MS);
++    }
++    return result;
+   }
+ 
+   async suspendInactiveTabs(now = Date.now()) {
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index a5f69f2d32ef..0baa74b50174 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -214,6 +214,9 @@ export class TabDragAndDrop {
+     }
+ 
+     let draggedTab = event.dataTransfer.mozGetDataAt(TAB_DROP_TYPE, 0);
++    if (document == draggedTab.ownerDocument) {
++      this.#setOwnDragPreviewOutside(event, false);
++    }
+     if (
+       (dropEffect == "move" || dropEffect == "copy") &&
+       document == draggedTab.ownerDocument &&
+@@ -976,6 +979,19 @@ export class TabDragAndDrop {
+     }
+ 
+     this._tabDropIndicator.hidden = true;
++    const stripRect = this._tabbrowserTabs.getBoundingClientRect();
++    const x = Number(event.clientX);
++    const y = Number(event.clientY);
++    const insideStrip =
++      Number.isFinite(x) &&
++      Number.isFinite(y) &&
++      x >= stripRect.left &&
++      x <= stripRect.right &&
++      y >= stripRect.top &&
++      y <= stripRect.bottom;
++    if (!insideStrip) {
++      this.#setOwnDragPreviewOutside(event, true);
++    }
+     event.stopPropagation();
+   }
+ 
+@@ -1302,20 +1318,15 @@ export class TabDragAndDrop {
+       blankCanvas,
+       cardCanvas,
+       activeCanvas: cardCanvas,
++      ownerDocument: document,
+       outside: false,
+       cancelled: false,
+     };
+-    if (!this.#shouldCaptureTabPreview(tab)) {
+-      return preview;
+-    }
+     const sourceTab = isSplitViewWrapper(tab)
+       ? tab.tabs.find(t => t.selected) || tab.tabs[0]
+       : tab;
+     const browser = sourceTab?.linkedBrowser;
+-    if (
+-      !browser ||
+-      lazy.PrivateBrowsingUtils.isBrowserPrivate(browser)
+-    ) {
++    if (!browser) {
+       return preview;
+     }
+     const scale = window.devicePixelRatio || 1;
+@@ -1339,23 +1350,6 @@ export class TabDragAndDrop {
+     return preview;
+   }
+ 
+-  #shouldCaptureTabPreview(tab) {
+-    if (isTabGroupLabel(tab)) {
+-      return false;
+-    }
+-    try {
+-      return (
+-        Services.prefs.getBoolPref("browser.tabs.hoverPreview.enabled", true) &&
+-        Services.prefs.getBoolPref(
+-          "browser.tabs.hoverPreview.showThumbnails",
+-          true
+-        )
+-      );
+-    } catch {
+-      return false;
+-    }
+-  }
+-
+   #drawTabDragCard(tab) {
+     const dpr = window.devicePixelRatio || 1;
+     const cssWidth = 200;
+@@ -1420,12 +1414,38 @@ export class TabDragAndDrop {
+     }
+   }
+ 
+-  #onWindowDragEnter = event => {
+-    let dragData = null;
++  #dragPreviewFromEvent(event) {
+     try {
+-      dragData = event.dataTransfer?.mozGetDataAt(TAB_DROP_TYPE, 0)?._dragData;
++      const dragData = event.dataTransfer?.mozGetDataAt(
++        TAB_DROP_TYPE,
++        0
++      )?._dragData;
++      if (dragData?.dragPreview) {
++        return dragData.dragPreview;
++      }
+     } catch {}
+-    this.#setDragPreviewOutside(dragData?.dragPreview, false);
++    const movingTab = this._tabbrowserTabs.dragAndDropElements.find(
++      item => item._dragData?.dragPreview
++    );
++    return movingTab?._dragData?.dragPreview || null;
++  }
++
++  #setOwnDragPreviewOutside(event, outside) {
++    const preview = this.#dragPreviewFromEvent(event);
++    if (
++      !preview ||
++      preview.ownerDocument !== this._tabbrowserTabs.ownerDocument
++    ) {
++      return;
++    }
++    this.#setDragPreviewOutside(preview, outside);
++  }
++
++  #onWindowDragEnter = event => {
++    if (!this._tabbrowserTabs.contains(event.target)) {
++      return;
++    }
++    this.#setOwnDragPreviewOutside(event, false);
+   };
+ 
+   /**
+@@ -1450,8 +1470,8 @@ export class TabDragAndDrop {
+     if (dragData) {
+       delete dragData.shouldCreateGroupOnDrop;
+       delete dragData.shouldDropIntoCollapsedTabGroup;
+-      this.#setDragPreviewOutside(dragData.dragPreview, true);
+     }
++    this.#setOwnDragPreviewOutside(event, true);
+   };
+ 
+   get #dragSession() {

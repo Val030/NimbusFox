@@ -1,7 +1,7 @@
 From 0bb07a7e9c999419aa0f5f34ddf5c5d117782c78 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 27 Dec 2026 21:47:25 +0300
-Subject: [PATCH 139/167] Separate QR button icons and reset FullZoom on
+Subject: [PATCH 139/168] Separate QR button icons and reset FullZoom on
  Alt+middle click
 
 ---

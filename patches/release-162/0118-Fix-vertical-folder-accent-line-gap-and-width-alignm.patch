@@ -1,7 +1,7 @@
 From e3844d25ca7343d08e0569d7f6987562fc55246f Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sat, 26 Dec 2026 17:13:31 +0300
-Subject: [PATCH 118/167] Fix vertical folder accent line gap and width
+Subject: [PATCH 118/168] Fix vertical folder accent line gap and width
  alignment
 
 ---

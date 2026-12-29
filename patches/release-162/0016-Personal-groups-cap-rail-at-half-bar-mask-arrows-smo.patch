@@ -1,7 +1,7 @@
 From d260b7fc14bc690c29a21b4254ddcc653275c38c Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Wed, 16 Dec 2026 23:27:25 +0300
-Subject: [PATCH 016/167] Personal groups: cap rail at half bar, mask arrows,
+Subject: [PATCH 016/168] Personal groups: cap rail at half bar, mask arrows,
  smooth scrolling
 
 ---

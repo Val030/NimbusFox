@@ -1,7 +1,7 @@
 From d9ae42d3be23bbc1ecd07c0bfc76934a7ea8f3de Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 20 Dec 2026 01:44:21 +0300
-Subject: [PATCH 049/167] Protect pinned tabs from closing with wheel or Ctrl+W
+Subject: [PATCH 049/168] Protect pinned tabs from closing with wheel or Ctrl+W
 
 Block mouse-wheel (middle-click) and Ctrl+W closing for native pinned tabs and personal-group pinned tabs when browser.personal.tabs.protectPinned is enabled (default on). Unpinning still works and context-menu/programmatic closing is unchanged. Add a NimbusFox toggle in Tab behavior and localized strings.
 ---
