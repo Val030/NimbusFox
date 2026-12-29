@@ -1,7 +1,7 @@
 From 475aef5b80c5416b680221097e200805a5b9830b Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 27 Dec 2026 19:06:16 +0300
-Subject: [PATCH 134/163] Add local QR code recognition for videos and pages
+Subject: [PATCH 134/164] Add local QR code recognition for videos and pages
 
 ---
  browser/app/profile/firefox.js                |     3 +

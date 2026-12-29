@@ -1,7 +1,7 @@
 From 8b221c7718b33f7523a52c0eb7928d82e57d5e45 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 20 Dec 2026 22:38:46 +0300
-Subject: [PATCH 066/163] Default Always show full address toggle to off
+Subject: [PATCH 066/164] Default Always show full address toggle to off
 
 ---
  browser/app/profile/firefox.js | 2 +-

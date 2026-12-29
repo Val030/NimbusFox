@@ -1,7 +1,7 @@
 From e88d8f216b6d5a8e525d449a20ecbb82c57b69b7 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Mon, 21 Dec 2026 15:48:21 +0300
-Subject: [PATCH 072/163] Fix multiselect suspension, merge settings card and
+Subject: [PATCH 072/164] Fix multiselect suspension, merge settings card and
  integrate native tab unload
 
 ---

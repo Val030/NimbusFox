@@ -1,7 +1,7 @@
 From c1cb696f927a1944b6bae2258ecf518f6eb8b669 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Thu, 17 Dec 2026 10:51:28 +0300
-Subject: [PATCH 022/163] Add UI fixes round 9: protect main group, hide
+Subject: [PATCH 022/164] Add UI fixes round 9: protect main group, hide
  ungroup/saved menus, purge native group history
 
 ---

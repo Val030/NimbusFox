@@ -1,7 +1,7 @@
 From c2821dbb5318dcc71e2f149400870a2f16003c72 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sat, 26 Dec 2026 18:29:16 +0300
-Subject: [PATCH 121/163] Fix descender clipping in folder header names
+Subject: [PATCH 121/164] Fix descender clipping in folder header names
 
 ---
  browser/components/personal/content/personal-groups.css | 1 +

@@ -1,0 +1,9 @@
+crash-reports-title = Сообщения о падениях NimbusFox
+local-only-label = NimbusFox не отправляет отчёты о падениях. Данные остаются только на этом компьютере.
+local-reports-label = Локальные отчёты о падениях
+no-local-reports-label = Локальных отчётов о падениях нет.
+delete-button-label = Очистить все
+delete-confirm-title = Очистить отчёты о падениях?
+delete-unsubmitted-description = Локальные файлы отчётов о падениях будут удалены с этого компьютера. Это действие нельзя отменить.
+id-heading = Идентификатор сообщения
+date-crashed-heading = Дата падения

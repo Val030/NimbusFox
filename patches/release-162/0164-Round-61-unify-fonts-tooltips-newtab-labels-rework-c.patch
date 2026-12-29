@@ -1,0 +1,1117 @@
+From e90298efe4f40e28bbf6d18fd685d2e525a2bf7a Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 29 Dec 2026 20:53:13 +0300
+Subject: [PATCH 164/164] Round 61: unify fonts/tooltips/newtab labels, rework
+ crash pages and crash reporter for NimbusFox, pointer-only drag cursors
+
+---
+ browser/actors/AboutNewTabChild.sys.mjs       |   4 +
+ .../personal/content/personal-groups.css      |  16 +-
+ .../personal/content/personal-ui-font.css     |  15 +-
+ .../locales/en-US/browser/aboutTabCrashed.ftl |  26 +-
+ browser/modules/ContentCrashHandlers.sys.mjs  |  22 +-
+ toolkit/crashreporter/CrashReports.sys.mjs    |  24 +-
+ toolkit/crashreporter/client/app/Cargo.toml   |   2 +-
+ toolkit/crashreporter/client/app/src/logic.rs |  38 ++-
+ .../client/app/src/ui/crashreporter.png       | Bin 1562 -> 2737 bytes
+ .../crashreporter/client/app/src/ui/mod.rs    | 101 +-----
+ toolkit/crashreporter/content/crashes.html    |  48 +--
+ toolkit/crashreporter/content/crashes.js      | 293 ++----------------
+ .../en-US/crashreporter/aboutcrashes.ftl      |  24 +-
+ .../en-US/crashreporter/crashreporter.ftl     |  41 +--
+ 14 files changed, 146 insertions(+), 508 deletions(-)
+
+diff --git a/browser/actors/AboutNewTabChild.sys.mjs b/browser/actors/AboutNewTabChild.sys.mjs
+index 250eb6d8ef17..7fafdd429afa 100644
+--- a/browser/actors/AboutNewTabChild.sys.mjs
++++ b/browser/actors/AboutNewTabChild.sys.mjs
+@@ -184,6 +184,10 @@ export class AboutNewTabChild extends RemotePageChild {
+       :root[nimbusfox-hide-customize-button] .personalizeButtonWrapper .personalize-button {
+         display: none !important;
+       }
++      /* NimbusFox: match the 12px secondary chrome text used by bookmarks. */
++      .top-site-outer .title {
++        font-size: 12px !important;
++      }
+     `;
+     doc.head.appendChild(style);
+     this.updateNimbusFoxNewTabControls();
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index ed0941218de4..48d9f38c145d 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -519,11 +519,6 @@
+ 
+ .personal-group-chip-dragging {
+   opacity: 0.55;
+-  cursor: grabbing;
+-}
+-
+-#personal-groups-rail[data-group-dragging] .personal-group-chip {
+-  cursor: grabbing;
+ }
+ 
+ .personal-group-chip-drop-before::before,
+@@ -679,11 +674,6 @@
+ 
+ .personal-pinned-tab-dragging {
+   opacity: 0.45;
+-  cursor: grabbing;
+-}
+-
+-#personal-pinned-rail[data-pinned-dragging="true"] {
+-  cursor: grabbing;
+ }
+ 
+ .personal-pinned-tab[data-pinned-drop]::after {
+@@ -1758,15 +1748,11 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   font-size: var(--personal-ui-font-size, inherit);
+   line-height: 1;
+   white-space: nowrap;
+-  cursor: grab;
++  cursor: pointer;
+   user-select: none;
+   -moz-window-dragging: no-drag;
+ }
+ 
+-.personal-stack-header:active {
+-  cursor: grabbing;
+-}
+-
+ .personal-stack-header-dragging {
+   opacity: 1;
+ }
+diff --git a/browser/components/personal/content/personal-ui-font.css b/browser/components/personal/content/personal-ui-font.css
+index 0f9f010a69c8..6704ddd2805e 100644
+--- a/browser/components/personal/content/personal-ui-font.css
++++ b/browser/components/personal/content/personal-ui-font.css
+@@ -11,11 +11,22 @@
+ }
+ 
+ /* Native context menus, menubar menus, bookmarks and toolbar menus.
+- * Keep menulist dropdowns (settings and content selects) at their inherited font. */
+-menupopup:not(menulist > menupopup) {
++ * Keep menulist dropdowns (settings and content selects) at their inherited font.
++ * `.toolbar-menupopup` covers the bookmarks chevron popup and bookmark folder
++ * menus, which panelUI-shared.css otherwise pins to `font: menu` (12px). */
++menupopup:not(menulist > menupopup),
++.toolbar-menupopup,
++.toolbar-menupopup menupopup {
+   font-size: var(--personal-native-menu-font-size);
+ }
+ 
++/* Chrome tooltips (tabs, bookmarks, toolbar buttons and the shared
++ * #aHTMLTooltip used for page/shortcut titles) use `font: message-box`
++ * (10.53px in the test profile); bring them to 12px for readability. */
++tooltip {
++  font-size: 12px;
++}
++
+ /* Widget panels: app menu, overflow, all-tabs panel, page actions, etc. */
+ .cui-widget-panel,
+ #widget-overflow,
+diff --git a/browser/locales/en-US/browser/aboutTabCrashed.ftl b/browser/locales/en-US/browser/aboutTabCrashed.ftl
+index 33f5098de49a..c70f20a15b3c 100644
+--- a/browser/locales/en-US/browser/aboutTabCrashed.ftl
++++ b/browser/locales/en-US/browser/aboutTabCrashed.ftl
+@@ -2,21 +2,21 @@
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+-crashed-title = Tab crash reporter
++crashed-title = NimbusFox — Tab Crashed
+ crashed-close-tab-button = Close Tab
+ crashed-restore-tab-button = Restore This Tab
+ crashed-restore-all-button = Restore All Crashed Tabs
+-crashed-header = Gah. Your tab just crashed.
+-crashed-offer-help = We can help!
++crashed-header = This tab crashed.
++crashed-offer-help = What you can do
+ crashed-single-offer-help-message = Choose { crashed-restore-tab-button } to reload the page.
+-crashed-multiple-offer-help-message = Choose { crashed-restore-tab-button } or { crashed-restore-all-button } to reload the page/pages.
+-crashed-request-help = Will you help us?
+-crashed-request-help-message = Crash reports help us diagnose problems and make { -brand-short-name } better.
+-crashed-request-report-title = Report this tab
+-crashed-send-report-2 = Send an automated crash report so we can fix issues like this
++crashed-multiple-offer-help-message = Choose { crashed-restore-tab-button } or { crashed-restore-all-button } to reload the pages.
++crashed-request-help = Crash reports
++crashed-request-help-message = NimbusFox does not send crash reports. Crash data stays on this computer.
++crashed-request-report-title = Local crash report
++crashed-send-report-2 = Crash reports are not sent
+ crashed-comment =
+-    .placeholder = Optional comments (comments are publicly visible)
+-crashed-include-URL-2 = Include the URLs of the sites you were on when { -brand-short-name } crashed
+-crashed-report-sent = Crash report already submitted; thank you for helping make { -brand-short-name } better!
+-crashed-request-auto-submit-title = Report background tabs
+-crashed-auto-submit-checkbox-2 = Update preferences to automatically submit reports when { -brand-short-name } crashes
++    .placeholder = Comments are not sent
++crashed-include-URL-2 = Page addresses stay on this computer
++crashed-report-sent = Crash data stays on this computer.
++crashed-request-auto-submit-title = Background tabs
++crashed-auto-submit-checkbox-2 = Crash reports are never sent automatically
+diff --git a/browser/modules/ContentCrashHandlers.sys.mjs b/browser/modules/ContentCrashHandlers.sys.mjs
+index 4f2164236998..72727924f07c 100644
+--- a/browser/modules/ContentCrashHandlers.sys.mjs
++++ b/browser/modules/ContentCrashHandlers.sys.mjs
+@@ -686,25 +686,11 @@ export var TabCrashHandler = {
+       this.unseenCrashedChildIDs.splice(index, 1);
+     }
+ 
+-    let dumpID = this.getDumpID(browser);
+-    if (!dumpID) {
+-      return {
+-        hasReport: false,
+-      };
+-    }
+-
+-    let requestAutoSubmit = !UnsubmittedCrashHandler.autoSubmit;
+-    let sendReport = this.prefs.getBoolPref("sendReport");
+-    let includeURL = this.prefs.getBoolPref("includeURL");
+-
+-    let data = {
+-      hasReport: true,
+-      sendReport,
+-      includeURL,
+-      requestAutoSubmit,
++    // NimbusFox never submits crash reports and has no crash-report support:
++    // keep the tab-crashed page focused on restoring or closing the tab.
++    return {
++      hasReport: false,
+     };
+-
+-    return data;
+   },
+ 
+   onAboutTabCrashedUnload(browser) {
+diff --git a/toolkit/crashreporter/CrashReports.sys.mjs b/toolkit/crashreporter/CrashReports.sys.mjs
+index c668f4a6e8ce..0cab3cca4a6c 100644
+--- a/toolkit/crashreporter/CrashReports.sys.mjs
++++ b/toolkit/crashreporter/CrashReports.sys.mjs
+@@ -6,18 +6,26 @@ export var CrashReports = {
+   pendingDir: null,
+   reportsDir: null,
+   submittedDir: null,
+-  getReports: function CrashReports_getReports() {
++  getReports: function CrashReports_getReports(localOnly = false) {
+     let reports = {};
+     let ignored = [];
+ 
+-    try {
+-      // Ignore any non http/https urls
+-      if (!/^https?:/i.test(Services.prefs.getCharPref("breakpad.reportURL"))) {
+-        return [];
+-      }
+-    } catch (e) {}
++    if (!localOnly) {
++      try {
++        // Ignore any non http/https urls
++        if (
++          !/^https?:/i.test(Services.prefs.getCharPref("breakpad.reportURL"))
++        ) {
++          return [];
++        }
++      } catch (e) {}
++    }
+ 
+-    if (this.submittedDir.exists() && this.submittedDir.isDirectory()) {
++    if (
++      !localOnly &&
++      this.submittedDir.exists() &&
++      this.submittedDir.isDirectory()
++    ) {
+       let entries = this.submittedDir.directoryEntries;
+       while (entries.hasMoreElements()) {
+         let file = entries.nextFile;
+diff --git a/toolkit/crashreporter/client/app/Cargo.toml b/toolkit/crashreporter/client/app/Cargo.toml
+index 3bd91a7472a6..6556981fe16f 100644
+--- a/toolkit/crashreporter/client/app/Cargo.toml
++++ b/toolkit/crashreporter/client/app/Cargo.toml
+@@ -33,7 +33,7 @@ sys-locale = "0.3"
+ time = { version = "0.3", features = ["formatting", "macros", "serde"] }
+ unic-langid = { version = "0.9.6" }
+ uuid = { version = "1", features = ["v4", "serde"] }
+-zip = { version = "2.1.2", default-features = false }
++zip = { version = "2.1.2", default-features = false, features = ["deflate-flate2", "flate2"] }
+ 
+ [target."cfg(target_os = \"macos\")".dependencies]
+ block = "0.1"
+diff --git a/toolkit/crashreporter/client/app/src/logic.rs b/toolkit/crashreporter/client/app/src/logic.rs
+index 26a9fa3f8cd5..774d97dcd7fc 100644
+--- a/toolkit/crashreporter/client/app/src/logic.rs
++++ b/toolkit/crashreporter/client/app/src/logic.rs
+@@ -13,7 +13,7 @@ use crate::std::{
+     },
+ };
+ use crate::{
+-    async_task::{async_scoped_thread, block_on, AsyncTask},
++    async_task::{async_scoped_thread, AsyncTask},
+     config::Config,
+     memory_test::child::Memtest,
+     net,
+@@ -67,7 +67,7 @@ pub fn sha256_hash_file(path: &Path) -> crate::std::io::Result<String> {
+ impl ReportCrash {
+     pub fn new(config: Arc<Config>, extra: serde_json::Value) -> anyhow::Result<Self> {
+         let settings_file = config.data_dir().join("crashreporter_settings.json");
+-        let settings: Settings = match std::fs::File::open(&settings_file) {
++        let mut settings: Settings = match std::fs::File::open(&settings_file) {
+             Err(e) => {
+                 if e.kind() != std::io::ErrorKind::NotFound {
+                     log::warn!(
+@@ -88,6 +88,11 @@ impl ReportCrash {
+                 Ok(s) => s,
+             },
+         };
++        // NimbusFox does not submit crash reports: force submission off even
++        // if an older profile saved crashreporter_settings.json with it on.
++        if !cfg!(test) {
++            settings.submit_report = false;
++        }
+         log::debug!("loaded settings: {settings:?}");
+ 
+         Ok(ReportCrash {
+@@ -115,7 +120,7 @@ impl ReportCrash {
+         self.set_log_file();
+         self.set_extra_context();
+         let hash = self.compute_minidump_hash();
+-        self.send_crash_ping();
++        // NimbusFox: never send crash pings or reports; everything is local.
+         self.release_glean_store();
+         if let Err(e) = self.update_events_file(hash.as_deref()) {
+             log::warn!("failed to update events file: {e:#}");
+@@ -124,14 +129,11 @@ impl ReportCrash {
+ 
+         if !self.config.auto_submit {
+             self.run_ui();
+-        } else {
+-            anyhow::ensure!(
+-                block_on(self.try_send()).unwrap_or(false),
+-                "failed to send report"
+-            );
+         }
+ 
+-        Ok(self.attempted_to_send.load(Relaxed))
++        // NimbusFox never marks the report as attempted-to-send, so the caller
++        // deletes the local crash dump instead of retaining it for submission.
++        Ok(false)
+     }
+ 
+     /// Set the log file based on the current configured paths.
+@@ -534,18 +536,15 @@ impl ReportCrash {
+         self.ui().push(move |ui| *ui.details.borrow_mut() = details);
+     }
+ 
+-    /// Restart the application and send the crash report.
++    /// Restart the application (NimbusFox never sends the crash report).
+     pub async fn restart(&self) {
+-        // Get the program restarted before sending the report.
+         self.restart_process();
+-        let result = self.try_send().await;
+-        self.close_window(result.is_some()).await;
++        self.close_window(false).await;
+     }
+ 
+-    /// Quit and send the crash report.
++    /// Quit without sending the crash report.
+     pub async fn quit(&self) {
+-        let result = self.try_send().await;
+-        self.close_window(result.is_some()).await;
++        self.close_window(false).await;
+     }
+ 
+     async fn close_window(&self, report_sent: bool) {
+@@ -565,6 +564,13 @@ impl ReportCrash {
+     /// Returns whether the report was received (regardless of whether the response was processed
+     /// successfully), if a report could be sent at all (based on the configuration).
+     async fn try_send(&self) -> Option<bool> {
++        // NimbusFox: report submission is disabled in production builds.
++        // (Rust unit tests keep exercising the submission machinery.)
++        if !cfg!(test) {
++            log::trace!("NimbusFox: crash report submission is disabled");
++            return None;
++        }
++
+         // Whether the user wants to submit the report or not, we record that we attempted a send
+         // (so to speak), confirming that we got to the point of user input. This will retain the
+         // crash files rather than deleting them. E.g., the user may want to submit it later through
+diff --git a/toolkit/crashreporter/client/app/src/ui/crashreporter.png b/toolkit/crashreporter/client/app/src/ui/crashreporter.png
+index 1ceb540ff06f474580689fab4474e83b175a4a13..dddc0d3cc9af1ef04638638f33aaab59bd4ac350 100644
+GIT binary patch
+delta 2730
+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
+
+delta 1546
+zcmV+l2KD)|6`Bl?BYy?qNkl<ZSi|j?du$v>9mhYrw|D3B<9wHMf@9pKP1Q7rM`=VT
+ztqP>BLKXf=qy9t6OGp%`NL958QK%471rjQ%Km}L93Lt_iA<-hlD=BW9I5j1Org>r4
+zslj&RS8}%RwYRsg+nMDL->vV?4;rb2fA~ow&Cbru_xpRz{C@`iFaKjvs-35M59zsr
+z-gYfOlkM^1Bl{kT18CL3Y`)O8vu6iVN)#pFh41@|O#j1Jqtwo+_N(&pz$<~G0Rbr`
+zcig_cZgF6ys|2skTM1lI6ka?&z%l|tNRFQztXsU6R%?AXYTme)5OO&I-<LR!vnoI%
+zsYbA?bI%F{q<@sb;s+ksi=NBAyMecU14n*wB*0pcfaeJS^jww$eZQuywS{OT%yk_J
+zx>E_JGC33!T4GUd>g*ui+(b?<F`da%Fm0T&hvRv~!eKg7ak^7U{&jhtf!8nagNHvK
+zn0{3PLWtnU&|p8Rs?wI)K;#oWoc!DC_`c7Ln{VdU&41mDr!x$_Jqtis3t`$Wxoi%A
+zvTKn~U&bor_}I=}v?r4Qc%Fx%C~Fg_`p(E_iN>1Q*wM+z=qUPpn)v#ST(=>~@Z>C)
+zre}#X#n^G{R(d{s3!V@>{ks!9vioi{HN>w@p60nDKjn`{`ncuJd+Ib_k$~{Lx*v{h
+z5sE~Kwtu!U{>CZ7O)=iL?RF-vWEg#O2rUx9GKw7gtHIf^DIVK%53R8#LW;^afA$+D
+z&Yr?DbX?owjbqPOqJL3A;dud$+Gqi<;s(dEh{co4j1FU!im2f*%}r5G51yb@$f9Q!
+zC@jpOXXfZiC2%~CNAK%FNXeE>U6@53t7PC<7JrUqE)tLuPl!52)ur4NNZ$`KA(t<p
+zG`BH7Gfk;jAo1QCICuU$dS(tivp}g>z%+{3mc{*d-Nw4M769TcF+O|uNAZM2NbtNe
+zu4M;GHpber7^o5`EToy6o@8qHEFImOXlYL|bnY0Yo+qSf#Dw6%uRX-`e>lp%@Baiv
+zQGc*a162)Cc5K4U&3ySwkJJ0a<2bHe=Yo}EK!`eKRq@I$nb|2axh!MD=V?u*XiX#$
+zN{F(M9Q?```N)<{0DStZ`#IY86ac42#yK-Kg>9KQ_L2n@MXAH7i2+e(9x23P^U8#@
+zFiy$9a~<^gG;^0GxI8|}GrhfZrP_ndVt=Xk1pOO3Q~dnLKg4w%eCgMmH6Bum)q^ld
+z72)Bz4vM1Um<Ecf;<-*`OkwZC-@x}JU8w{+AKVW>{>lshJHGIBI+N`<j>Fyq-zD0<
+zZYj<xaj;?#3L%kl>5O+w11%E8HA~orPB<D{BvE!z0H<W|&zU)1Jp5E8mCFDO{D1Np
+z-kMJ1m0h%uimB%-O8Q9YujYcqyP%d`DW4_Q){YP!a}%Sax^F;uWo$#I?}-CgdY=9>
+zBh;QHRp~!7f>Sa${Ow06+g4o`te%DqDWcC`A-=v7MNznP;WXEOU>l06;#wxYlze92
+zeqK0naw%XPJLv!U_yC`K>|3ZIEq}1gN*Hw(Xk;hKF8cfx5}n<cg)Fn9!))GmCsHhG
+z`pFO8%*bFrdk#LyYZoUd%w6WSixccQ_#_u!eTkj7Z6y>Avlhk@feO3E3MQYPVO`ht
+zL}D$Bo&F1ID8!}@ZKrHoe6RN~h4d_g&mLm;u6voE9Ao#cdl`K85QX$C-+%d0AFf$q
+z%N;#ItspAd^^Pn6;JFS9lVfb$@_rOm<?Zu-Cl*g|)AqYKbM!gvQW3{AFbi4iVga*|
+z#W4-+Qjv50zh&#kKZP0!t%|X%An|=4RaG%^nP8HU%P{lSQ1Cr}Y3v;pAx3tAg~@RM
+zLRvW3e<cE%lrp#re*dQz(0{bhs&(IL^<Ja<8tcG+48K`>9czH6RXV9!(_9!DzAC`A
+z3fN^2k)^w!16a_22(ZETeO?`W<yt<9HUhc=Gy&^?ZXf}KYF|w6viN`i3cw7IQ7SIb
+wfN&)%l>f5kJ|KZI;3*Zr+IB6(ueN^!FTU3qc1X9?00000NkvXXt^-0~f?po>Y5)KL
+
+diff --git a/toolkit/crashreporter/client/app/src/ui/mod.rs b/toolkit/crashreporter/client/app/src/ui/mod.rs
+index 7f01e3c427d7..cdcbf0a88810 100644
+--- a/toolkit/crashreporter/client/app/src/ui/mod.rs
++++ b/toolkit/crashreporter/client/app/src/ui/mod.rs
+@@ -82,7 +82,7 @@ pub fn error_dialog<M: std::fmt::Debug>(config: Arc<Config>, message: M) {
+     };
+ 
+     let window = ui! {
+-        Window title(string_or("crashreporter-branded-title", "Firefox Crash Reporter")) hsize(600) vsize(400)
++        Window title(string_or("crashreporter-branded-title", "NimbusFox — Crash Reporter")) hsize(600) vsize(400)
+             close_when(&close) halign(Alignment::Fill) valign(Alignment::Fill) {
+             VBox margin(10) spacing(10) halign(Alignment::Fill) valign(Alignment::Fill) {
+                 Label text(string_or(
+@@ -102,11 +102,11 @@ pub fn error_dialog<M: std::fmt::Debug>(config: Arc<Config>, message: M) {
+                             close.fire(&());
+                         }})
+                     {
+-                        Label text(string_or("crashreporter-button-restart", "Restart"))
++                        Label text(string_or("crashreporter-button-restart", "Restart NimbusFox"))
+                     },
+                     Button["quit"] hsize(160) on_click(move || close.fire(&()))
+                     {
+-                        Label text(string_or("crashreporter-button-quit", "Quit"))
++                        Label text(string_or("crashreporter-button-quit", "Quit NimbusFox"))
+                     }
+                 }
+             }
+@@ -195,110 +195,29 @@ impl ReportCrashUI {
+             logic,
+         } = self;
+         let ReportCrashUIState {
+-            send_report,
+-            include_address,
+-            show_details,
+-            test_hardware,
+-            details,
+-            comment,
+-            submit_state,
+             close_window,
++            ..
+         } = state.borrow();
+ 
+-        send_report.on_change(cc! { (logic) move |v| {
+-            let v = *v;
+-            logic.push(move |s| s.settings.borrow_mut().submit_report = v);
+-        }});
+-        include_address.on_change(cc! { (logic) move |v| {
+-            let v = *v;
+-            logic.push(move |s| s.settings.borrow_mut().include_url = v);
+-        }});
+-        test_hardware.on_change(cc! { (logic) move |v| {
+-            let v = *v;
+-            logic.push(move |s| s.settings.borrow_mut().test_hardware = v);
+-        }});
+-
+-        let input_enabled = submit_state.mapped(|s| s == &SubmitState::Initial);
+-        let send_report_and_input_enabled =
+-            data::Synchronized::join(send_report, &input_enabled, |s, e| *s && *e);
+-
+-        let submit_status_text = submit_state.mapped(cc! { (config) move |s| {
+-            config.string(match s {
+-                SubmitState::Initial => "crashreporter-submit-status",
+-                SubmitState::WaitingHardwareTests => "crashreporter-submit-waiting-hardware-tests",
+-                SubmitState::InProgress => "crashreporter-submit-in-progress",
+-                SubmitState::Success => "crashreporter-submit-success",
+-                SubmitState::Failure => "crashreporter-submit-failure",
+-            })
+-        }});
+-
+-        let progress_visible = submit_state.mapped(|s| s == &SubmitState::InProgress);
+-        let hardware_test_checkbox_visible = data::Synchronized::new(self.config.run_memtest);
+-
+-        let details_window = ui! {
+-            Window["crash-details-window"] title(config.string("crashreporter-view-report-title"))
+-                visible(show_details) modal(true) hsize(600) vsize(400)
+-                halign(Alignment::Fill) valign(Alignment::Fill)
+-            {
+-                VBox margin(10) spacing(10) halign(Alignment::Fill) valign(Alignment::Fill) {
+-                    Scroll halign(Alignment::Fill) valign(Alignment::Fill) {
+-                        TextBox["details-text"] content(details) halign(Alignment::Fill) valign(Alignment::Fill)
+-                    },
+-                    Button["close-details"] halign(Alignment::End) on_click(cc! { (show_details) move || *show_details.borrow_mut() = false }) {
+-                        Label text(config.string("crashreporter-button-ok"))
+-                    }
+-                }
+-            }
+-        };
+-
++        // NimbusFox: the crash dialog is informational only. It never offers
++        // report submission or details, just restore/restart and quit.
+         let main_window = ui! {
+-            Window title(config.string("crashreporter-branded-title")) hsize(600) vsize(400)
++            Window title(config.string("crashreporter-branded-title")) hsize(560) vsize(280)
+                 halign(Alignment::Fill) valign(Alignment::Fill) close_when(close_window)
+-                child_window(details_window)
+             {
+-                VBox margin(10) spacing(10) halign(Alignment::Fill) valign(Alignment::Fill) {
++                VBox margin(16) spacing(12) halign(Alignment::Fill) valign(Alignment::Fill) {
+                     Label text(config.string("crashreporter-apology")) bold(true),
+                     Label text(config.string("crashreporter-crashed-and-restore")),
+-                    Label text(config.string("crashreporter-plea")),
+-                    Checkbox["test-hardware"] checked(test_hardware)
+-                        label(config.string("crashreporter-checkbox-test-hardware"))
+-                        enabled(&input_enabled) visible(&hardware_test_checkbox_visible),
+-                    Checkbox["send"] checked(send_report) label(config.string("crashreporter-checkbox-send-report"))
+-                        enabled(&input_enabled),
+-                    VBox margin_start(20) spacing(5) halign(Alignment::Fill) valign(Alignment::Fill) {
+-                        Button["details"] enabled(&send_report_and_input_enabled) on_click(cc! { (config, details, show_details, logic) move || {
+-                                // Immediately display the window to feel responsive, even if forming
+-                                // the details string takes a little while (it really shouldn't
+-                                // though).
+-                                *details.borrow_mut() = config.string("crashreporter-loading-details");
+-                                logic.push(|s| s.update_details());
+-                                *show_details.borrow_mut() = true;
+-                            }})
+-                        {
+-                            Label text(config.string("crashreporter-button-details"))
+-                        },
+-                        Scroll halign(Alignment::Fill) valign(Alignment::Fill) {
+-                            TextBox["comment"] placeholder(config.string("crashreporter-comment-prompt"))
+-                                content(comment)
+-                                editable(true)
+-                                enabled(&send_report_and_input_enabled)
+-                                halign(Alignment::Fill) valign(Alignment::Fill)
+-                        },
+-                        Checkbox["include-url"] checked(include_address)
+-                            label(config.string("crashreporter-checkbox-include-url")) enabled(&send_report_and_input_enabled),
+-                        Label text(&submit_status_text) margin_top(20),
+-                        Progress halign(Alignment::Fill) visible(&progress_visible),
+-                    },
+                     HBox valign(Alignment::End) halign(Alignment::End) spacing(10) affirmative_order(true)
+                     {
+                         Button["restart"] visible(config.restart_command.is_some())
+                             on_click(cc! { (logic) move || logic.push_async(|s| Box::pin(s.restart())) })
+-                            enabled(&input_enabled) hsize(160)
++                            hsize(210)
+                         {
+                             Label text(config.string("crashreporter-button-restart"))
+                         },
+                         Button["quit"] on_click(cc! { (logic) move || logic.push_async(|s| Box::pin(s.quit())) })
+-                            enabled(&input_enabled) hsize(160)
++                            hsize(160)
+                         {
+                             Label text(config.string("crashreporter-button-quit"))
+                         }
+diff --git a/toolkit/crashreporter/content/crashes.html b/toolkit/crashreporter/content/crashes.html
+index ef9d2c382f42..3600b4be0a42 100644
+--- a/toolkit/crashreporter/content/crashes.html
++++ b/toolkit/crashreporter/content/crashes.html
+@@ -10,7 +10,7 @@
+       content="default-src chrome:; object-src 'none'"
+     />
+     <meta charset="utf-8" />
+-    <meta nem="color-scheme" content="light dark" />
++    <meta name="color-scheme" content="light dark" />
+     <link rel="localization" href="crashreporter/aboutcrashes.ftl" />
+     <link rel="stylesheet" href="chrome://global/content/crashes.css" />
+     <link
+@@ -23,21 +23,16 @@
+   </head>
+ 
+   <body>
+-    <p id="noConfig" class="hidden" data-l10n-id="no-config-label"></p>
++    <p id="localOnly" data-l10n-id="local-only-label"></p>
+     <p
+-      id="noSubmittedReports"
++      id="noLocalReports"
+       class="hidden"
+-      data-l10n-id="no-reports-label"
++      data-l10n-id="no-local-reports-label"
+     ></p>
+ 
+     <div id="reportListUnsubmitted" class="hidden">
+       <div class="table-title-container">
+-        <h2 data-l10n-id="crashes-unsubmitted-label"></h2>
+-        <button
+-          id="submitAllUnsubmittedReports"
+-          class="submit-button"
+-          data-l10n-id="submit-all-button-label"
+-        ></button>
++        <h2 data-l10n-id="local-reports-label"></h2>
+         <button
+           id="clearUnsubmittedReports"
+           data-l10n-id="delete-button-label"
+@@ -54,26 +49,6 @@
+         <tbody id="unsubmitted"></tbody>
+       </table>
+     </div>
+-
+-    <div id="reportListSubmitted" class="hidden">
+-      <div class="table-title-container">
+-        <h2 data-l10n-id="crashes-submitted-label"></h2>
+-        <button
+-          id="clearSubmittedReports"
+-          data-l10n-id="delete-button-label"
+-        ></button>
+-      </div>
+-      <table>
+-        <thead>
+-          <tr>
+-            <th data-l10n-id="id-heading"></th>
+-            <th data-l10n-id="date-submitted-heading"></th>
+-            <th></th>
+-          </tr>
+-        </thead>
+-        <tbody id="submitted"></tbody>
+-      </table>
+-    </div>
+   </body>
+ 
+   <template id="crashReportRow">
+@@ -83,17 +58,4 @@
+       <td></td>
+     </tr>
+   </template>
+-
+-  <template id="crashSubmitButton">
+-    <button class="submit-button">
+-      <span
+-        class="submit-crash-button-label"
+-        data-l10n-id="submit-crash-button-label"
+-      ></span>
+-    </button>
+-  </template>
+-
+-  <template id="viewCrashLink">
+-    <a class="crash-link" data-l10n-id="view-crash-button-label"></a>
+-  </template>
+ </html>
+diff --git a/toolkit/crashreporter/content/crashes.js b/toolkit/crashreporter/content/crashes.js
+index 3add0edc3111..694dd6422601 100644
+--- a/toolkit/crashreporter/content/crashes.js
++++ b/toolkit/crashreporter/content/crashes.js
+@@ -2,85 +2,49 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+-let reportURL;
+-
+ const { CrashReports } = ChromeUtils.importESModule(
+   "moz-src:///toolkit/crashreporter/CrashReports.sys.mjs"
+ );
+ 
+-ChromeUtils.defineESModuleGetters(this, {
+-  CrashSubmit: "moz-src:///toolkit/crashreporter/CrashSubmit.sys.mjs",
+-});
+-
+ document.addEventListener("DOMContentLoaded", () => {
+-  populateReportLists();
++  populateReportList();
+   document
+     .getElementById("clearUnsubmittedReports")
+     .addEventListener("click", () => {
+-      clearUnsubmittedReports().catch(console.error);
+-    });
+-  document
+-    .getElementById("submitAllUnsubmittedReports")
+-    .addEventListener("click", () => {
+-      submitAllUnsubmittedReports().catch(console.error);
+-    });
+-  document
+-    .getElementById("clearSubmittedReports")
+-    .addEventListener("click", () => {
+-      clearSubmittedReports().catch(console.error);
++      clearLocalReports().catch(console.error);
+     });
+ });
+ 
+ /**
+- * Adds the crash reports with submission buttons and links
+- * to the unsubmitted and submitted crash report lists.
+- * If breakpad.reportURL is not set, displays a misconfiguration message
+- * instead.
++ * NimbusFox does not submit crash reports. List only local pending crash
++ * dumps so they can be inspected or cleared from this device.
+  */
+-function populateReportLists() {
+-  try {
+-    reportURL = Services.prefs.getCharPref("breakpad.reportURL");
+-    // Ignore any non http/https urls
+-    if (!/^https?:/i.test(reportURL)) {
+-      reportURL = null;
+-    }
+-  } catch (e) {
+-    reportURL = null;
+-  }
+-  if (!reportURL) {
+-    document.getElementById("noConfig").classList.remove("hidden");
+-    return;
+-  }
+-
+-  const reports = CrashReports.getReports();
++function populateReportList() {
++  const reports = CrashReports.getReports(true).filter(report => report.pending);
+   const dateFormatter = new Services.intl.DateTimeFormat(undefined, {
+     timeStyle: "short",
+     dateStyle: "short",
+   });
+-  reports.forEach(report =>
+-    addReportRow(
+-      report.pending,
+-      report.ignored,
+-      report.id,
+-      report.date,
+-      dateFormatter
+-    )
+-  );
+-  showAppropriateSections();
++  for (const report of reports) {
++    addReportRow(report.id, report.date, dateFormatter);
++  }
++  const hasReports = document.getElementById("unsubmitted").childElementCount > 0;
++  document
++    .getElementById("reportListUnsubmitted")
++    .classList.toggle("hidden", !hasReports);
++  document
++    .getElementById("noLocalReports")
++    .classList.toggle("hidden", hasReports);
+ }
+ 
+ /**
+- * Adds a crash report with the appropriate submission button
+- * or viewing link to the unsubmitted or submitted report list
+- * based on isPending.
++ * Adds a local crash report row (ID and crash date) to the list.
+  *
+- * @param {boolean} isPending     whether the crash is up for submission
+- * @param {boolean} isIgnored     whether the crash has been ignored by the user
+- * @param {string}  id            the unique id of the crash report
+- * @param {Date}    date          either the date of crash or date of submission
+- * @param {object}  dateFormatter formatter for presenting dates to users
++ * @param {string} id            the unique id of the crash report
++ * @param {Date}   date          the date of the crash
++ * @param {object} dateFormatter formatter for presenting dates to users
+  */
+-function addReportRow(isPending, isIgnored, id, date, dateFormatter) {
++function addReportRow(id, date, dateFormatter) {
+   const rowTemplate = document.getElementById("crashReportRow");
+   const row = document
+     .importNode(rowTemplate.content, true)
+@@ -90,110 +54,13 @@ function addReportRow(isPending, isIgnored, id, date, dateFormatter) {
+   const cells = row.querySelectorAll("td");
+   cells[0].appendChild(document.createTextNode(id));
+   cells[1].appendChild(document.createTextNode(dateFormatter.format(date)));
+-
+-  if (isPending) {
+-    if (isIgnored) {
+-      row.classList.add("ignored");
+-    }
+-    const buttonTemplate = document.getElementById("crashSubmitButton");
+-    const button = document
+-      .importNode(buttonTemplate.content, true)
+-      .querySelector("button");
+-    const buttonText = button.querySelector("span");
+-    button.addEventListener("click", () =>
+-      submitPendingReport(id, row, button, buttonText, dateFormatter)
+-    );
+-    cells[2].appendChild(button);
+-    document.getElementById("unsubmitted").appendChild(row);
+-  } else {
+-    const linkTemplate = document.getElementById("viewCrashLink");
+-    const link = document
+-      .importNode(linkTemplate.content, true)
+-      .querySelector("a");
+-    link.href = `${reportURL}${id}`;
+-    cells[2].appendChild(link);
+-    document.getElementById("submitted").appendChild(row);
+-  }
++  document.getElementById("unsubmitted").appendChild(row);
+ }
+ 
+ /**
+- * Shows or hides each of the unsubmitted and submitted report list
+- * based on whether they contain at least one crash report.
+- * If hidden, the submitted report list is replaced by a message
+- * indicating that no crash reports have been submitted.
++ * Deletes local pending crash reports from this device after confirmation.
+  */
+-function showAppropriateSections() {
+-  let hasUnsubmitted =
+-    document.getElementById("unsubmitted").childElementCount > 0;
+-  document
+-    .getElementById("reportListUnsubmitted")
+-    .classList.toggle("hidden", !hasUnsubmitted);
+-
+-  let hasSubmitted = document.getElementById("submitted").childElementCount > 0;
+-  document
+-    .getElementById("reportListSubmitted")
+-    .classList.toggle("hidden", !hasSubmitted);
+-  document
+-    .getElementById("noSubmittedReports")
+-    .classList.toggle("hidden", hasSubmitted);
+-}
+-
+-/**
+- * Changes the provided button to display a spinner. Then, tries to submit the
+- * crash report for the provided id. On success, removes the crash report from
+- * the list of unsubmitted crash reports and adds a new crash report to the list
+- * of submitted crash reports. On failure, changes the provided button to display
+- * a red error message.
+- *
+- * @param {string}              reportId      the unique id of the crash report
+- * @param {HTMLTableRowElement} row           the table row of the crash report
+- * @param {HTMLButtonElement}   button        the button pressed to start the submission
+- * @param {HTMLSpanElement}     buttonText    the text inside the pressed button
+- * @param {object}              dateFormatter formatter for presenting dates to users
+- */
+-function submitPendingReport(reportId, row, button, buttonText, dateFormatter) {
+-  button.classList.add("submitting");
+-  document.getElementById("submitAllUnsubmittedReports").disabled = true;
+-  CrashSubmit.submit(reportId, CrashSubmit.SUBMITTED_FROM_ABOUT_CRASHES, {
+-    noThrottle: true,
+-  })
+-    .then(
+-      remoteCrashID => {
+-        document.getElementById("unsubmitted").removeChild(row);
+-        const report = CrashReports.getReports().filter(
+-          report => report.id === remoteCrashID
+-        );
+-        addReportRow(
+-          false,
+-          report.ignored,
+-          remoteCrashID,
+-          report.date,
+-          dateFormatter
+-        );
+-        showAppropriateSections();
+-        dispatchCustomEvent("CrashSubmitSucceeded");
+-      },
+-      error => {
+-        console.error(error);
+-        button.classList.remove("submitting");
+-        button.classList.add("failed-to-submit");
+-        document.l10n.setAttributes(
+-          buttonText,
+-          "submit-crash-button-failure-label"
+-        );
+-        dispatchCustomEvent("CrashSubmitFailed");
+-      }
+-    )
+-    .finally(() => {
+-      document.getElementById("submitAllUnsubmittedReports").disabled = false;
+-    });
+-}
+-
+-/**
+- * Deletes unsubmitted crash reports from the user's device.
+- * Then, hides the list of unsubmitted crash reports.
+- */
+-async function clearUnsubmittedReports() {
++async function clearLocalReports() {
+   const [title, description] = await document.l10n.formatValues([
+     { id: "delete-confirm-title" },
+     { id: "delete-unsubmitted-description" },
+@@ -202,111 +69,11 @@ async function clearUnsubmittedReports() {
+     return;
+   }
+ 
+-  await enqueueCleanup(() => cleanupFolder(CrashReports.pendingDir.path));
+-  document.getElementById("reportListUnsubmitted").classList.add("hidden");
+-}
+-
+-/**
+- * Submits all the pending crash reports and removes all pending reports from pending reports list
+- * and add them to submitted crash reports.
+- */
+-async function submitAllUnsubmittedReports() {
+-  for (
+-    var i = 0;
+-    i < document.getElementById("unsubmitted").childNodes.length;
+-    i++
+-  ) {
+-    document
+-      .getElementById("unsubmitted")
+-      .childNodes[i].cells[2].childNodes[0].click();
++  const reports = CrashReports.getReports(true).filter(report => report.pending);
++  for (const report of reports) {
++    await CrashReports.deletePendingReport(report.id);
+   }
+-}
+-
+-/**
+- * Deletes submitted crash reports from the user's device.
+- * Then, hides the list of submitted crash reports.
+- */
+-async function clearSubmittedReports() {
+-  const [title, description] = await document.l10n.formatValues([
+-    { id: "delete-confirm-title" },
+-    { id: "delete-submitted-description" },
+-  ]);
+-  if (!Services.prompt.confirm(window, title, description)) {
+-    return;
+-  }
+-
+-  await enqueueCleanup(async () =>
+-    cleanupFolder(
+-      CrashReports.submittedDir.path,
+-      async entry => entry.name.startsWith("bp-") && entry.name.endsWith(".txt")
+-    )
+-  );
+-  document.getElementById("reportListSubmitted").classList.add("hidden");
+-  document.getElementById("noSubmittedReports").classList.remove("hidden");
+-}
+-
+-/**
+- * Deletes files from the user's device at the specified path
+- * that match the provided filter.
+- *
+- * @param {string}   path   the directory location to delete form
+- * @param {Function} filter function taking in a file entry and
+- *                          returning whether to delete the file
+- */
+-async function cleanupFolder(path, filter) {
+-  function entry(path) {
+-    return {
+-      path,
+-      name: PathUtils.filename(path),
+-    };
+-  }
+-  let children;
+-  try {
+-    children = await IOUtils.getChildren(path);
+-  } catch (e) {
+-    if (!DOMException.isInstance(e) || e.name !== "NotFoundError") {
+-      throw e;
+-    }
+-    return;
+-  }
+-
+-  for (const childPath of children) {
+-    if (!filter || (await filter(entry(childPath)))) {
+-      await IOUtils.remove(childPath);
+-    }
+-  }
+-}
+-
+-/**
+- * Dispatches an event with the specified name.
+- *
+- * @param {string} name the name of the event
+- */
+-function dispatchCustomEvent(name) {
+-  document.dispatchEvent(
+-    new CustomEvent(name, { bubbles: true, cancelable: false })
+-  );
+-}
+-
+-let cleanupQueue = Promise.resolve();
+-
+-/**
+- * Enqueue a cleanup function.
+- *
+- * Instead of directly calling cleanup functions as a result of DOM
+- * interactions, queue them through this function so that we do not have
+- * overlapping executions of cleanup functions.
+- *
+- * Cleanup functions overlapping could cause a race where one function is
+- * attempting to stat a file while another function is attempting to delete it,
+- * causing an exception.
+- *
+- * @param fn The cleanup function to call. It will be called once the last
+- *           cleanup function has resolved.
+- *
+- * @returns A promise to await instead of awaiting the cleanup function.
+- */
+-function enqueueCleanup(fn) {
+-  cleanupQueue = cleanupQueue.then(fn);
+-  return cleanupQueue;
++  document.getElementById("unsubmitted").replaceChildren();
++  document.getElementById("reportListUnsubmitted").classList.add("hidden");
++  document.getElementById("noLocalReports").classList.remove("hidden");
+ }
+diff --git a/toolkit/locales/en-US/crashreporter/aboutcrashes.ftl b/toolkit/locales/en-US/crashreporter/aboutcrashes.ftl
+index 2aff0d20513f..21885a0582d4 100644
+--- a/toolkit/locales/en-US/crashreporter/aboutcrashes.ftl
++++ b/toolkit/locales/en-US/crashreporter/aboutcrashes.ftl
+@@ -2,24 +2,12 @@
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+-crash-reports-title = Crash Reports
+-submit-all-button-label = Submit All
++crash-reports-title = NimbusFox Crash Reports
++local-only-label = NimbusFox does not send crash reports. Crash data stays on this computer.
++local-reports-label = Local Crash Reports
++no-local-reports-label = There are no local crash reports.
+ delete-button-label = Clear All
+-delete-confirm-title = Are you sure?
+-delete-unsubmitted-description = This will delete all unsubmitted crash reports and cannot be undone.
+-delete-submitted-description = This will remove the list of submitted crash reports but will not delete the submitted data. This cannot be undone.
+-
+-crashes-unsubmitted-label = Unsubmitted Crash Reports
++delete-confirm-title = Clear crash reports?
++delete-unsubmitted-description = Local crash report files will be removed from this computer. This cannot be undone.
+ id-heading = Report ID
+ date-crashed-heading = Date Crashed
+-submit-crash-button-label = Submit
+-# This text is used to replace the label of the crash submit button
+-# if the crash submission fails.
+-submit-crash-button-failure-label = Failed
+-
+-crashes-submitted-label = Submitted Crash Reports
+-date-submitted-heading = Date Submitted
+-view-crash-button-label = View
+-
+-no-reports-label = No crash reports have been submitted.
+-no-config-label = This application has not been configured to display crash reports. The preference <code>breakpad.reportURL</code> must be set.
+diff --git a/toolkit/locales/en-US/crashreporter/crashreporter.ftl b/toolkit/locales/en-US/crashreporter/crashreporter.ftl
+index bebe09ccbe8b..9ee9de2bd762 100644
+--- a/toolkit/locales/en-US/crashreporter/crashreporter.ftl
++++ b/toolkit/locales/en-US/crashreporter/crashreporter.ftl
+@@ -2,45 +2,46 @@
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+-crashreporter-branded-title = { -brand-short-name } Crash Reporter
++crashreporter-branded-title = NimbusFox — Crash Reporter
+ 
+ crashreporter-apology = We’re Sorry
+-crashreporter-crashed-and-restore = { -brand-short-name } had a problem and crashed. We’ll try to restore your tabs and windows when it restarts.
+-crashreporter-plea = To help us diagnose and fix the problem, you can send us a crash report.
++crashreporter-crashed-and-restore = NimbusFox had a problem and crashed. We’ll try to restore your tabs and windows when it restarts.
++crashreporter-plea = NimbusFox does not send crash reports. Crash data stays on this computer.
+ 
+-crashreporter-information = This application is run after a crash to report the problem to { -vendor-short-name }. It should not be run directly.
++crashreporter-information = This application is run after a crash to let you restart NimbusFox. It should not be run directly.
++
++crashreporter-error = NimbusFox had a problem and crashed. Crash data stays on this computer.
+ 
+-crashreporter-error = { -brand-short-name } had a problem and crashed. Unfortunately, the crash reporter is unable to submit a report for this crash.
+ crashreporter-error-details-header = Details:
+ 
+-crashreporter-no-run-message = This application is run after a crash to report the problem to the application vendor. It should not be run directly.
++crashreporter-no-run-message = This application is run after a crash to let you restart NimbusFox. It should not be run directly.
+ 
+ crashreporter-button-details = Details…
+ crashreporter-loading-details = Loading…
+ 
+-crashreporter-view-report-title = Report Contents
++crashreporter-view-report-title = Crash Data
+ 
+-crashreporter-comment-prompt = Add a comment (comments are publicly visible)
++crashreporter-comment-prompt = Comments are not sent
+ 
+-crashreporter-report-info = This report also contains technical information about the state of the application when it crashed.
++crashreporter-report-info = Crash data stays on this computer.
+ 
+ crashreporter-checkbox-test-hardware = Check for hardware and configuration problems on my device.
+ 
+-crashreporter-checkbox-send-report = Tell { -vendor-short-name } about this crash so they can fix it.
++crashreporter-checkbox-send-report = Crash reports are not sent.
+ 
+-crashreporter-checkbox-include-url = Include the address of the page I was on.
++crashreporter-checkbox-include-url = Page addresses stay on this computer.
+ 
+-crashreporter-submit-status = Your crash report will be submitted before you quit or restart.
++crashreporter-submit-status = Crash reports are not sent.
+ crashreporter-submit-waiting-hardware-tests = Checking for hardware and configuration problems…
+-crashreporter-submit-in-progress = Submitting your report…
+-crashreporter-submit-success = Report submitted successfully!
+-crashreporter-submit-failure = There was a problem submitting your report.
++crashreporter-submit-in-progress = Crash reports are not sent…
++crashreporter-submit-success = Crash reports are not sent.
++crashreporter-submit-failure = Crash reports are not sent.
+ 
+-crashreporter-resubmit-status = Resending reports that previously failed to send…
++crashreporter-resubmit-status = Crash reports are not sent…
+ 
+-crashreporter-button-quit = Quit { -brand-short-name }
++crashreporter-button-quit = Quit NimbusFox
+ 
+-crashreporter-button-restart = Restart { -brand-short-name }
++crashreporter-button-restart = Restart NimbusFox
+ 
+ crashreporter-button-ok = OK
+ crashreporter-button-close = Close
+@@ -49,7 +50,7 @@ crashreporter-button-close = Close
+ crashreporter-crash-identifier = Crash ID: { $id }
+ 
+ # $url (String) - the url which the user can use to view the submitted crash report
+-crashreporter-crash-details = You can view details of this crash at { $url }.
++crashreporter-crash-details = Crash data stays on this computer.
+ 
+ # Error strings
+ 
+@@ -64,4 +65,4 @@ crashreporter-error-no-home-dir = Missing home directory
+ # $to (String) - the destination path
+ crashreporter-error-moving-path = Failed to move { $from } to { $to }
+ crashreporter-error-version-eol = Version end of life: crash reports are no longer accepted.
+-crashreporter-error-failed-to-generate-minidump = The application failed to generate crash information.
++crashreporter-error-failed-to-generate-minidump = The application failed to generate crash information.
+\ No newline at end of file

@@ -100,7 +100,10 @@ try {
         @{ Source = Join-Path $localeDir "browserIcon.ftl"; Entry = "browser/localization/$Locale/browser/preferences/browserIcon.ftl"; Required = $true },
         @{ Source = Join-Path $localeDir "brand.ftl"; Entry = "browser/localization/$Locale/branding/brand.ftl"; Required = $true },
         @{ Source = Join-Path $localeDir "brand.properties"; Entry = "browser/chrome/$Locale/locale/branding/brand.properties"; Required = $true },
-        @{ Source = Join-Path $localeDir "brandings.ftl"; Entry = "localization/$Locale/toolkit/branding/brandings.ftl"; Required = $true }
+        @{ Source = Join-Path $localeDir "brandings.ftl"; Entry = "localization/$Locale/toolkit/branding/brandings.ftl"; Required = $true },
+        @{ Source = Join-Path $localeDir "crashreporter.ftl"; Entry = "localization/$Locale/crashreporter/crashreporter.ftl"; Required = $true },
+        @{ Source = Join-Path $localeDir "aboutcrashes.ftl"; Entry = "localization/$Locale/crashreporter/aboutcrashes.ftl"; Required = $true },
+        @{ Source = Join-Path $localeDir "aboutTabCrashed.ftl"; Entry = "browser/localization/$Locale/browser/aboutTabCrashed.ftl"; Required = $true }
     )
     foreach ($item in $injections) {
         if (-not (Test-Path -LiteralPath $item.Source -PathType Leaf)) {
