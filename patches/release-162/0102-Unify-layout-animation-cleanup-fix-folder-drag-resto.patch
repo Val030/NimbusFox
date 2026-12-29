@@ -1,7 +1,7 @@
 From 2e4c9b73edd7730def33dce562157abd37843fd1 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Thu, 24 Dec 2026 23:17:53 +0300
-Subject: [PATCH 102/162] Unify layout animation cleanup, fix folder drag
+Subject: [PATCH 102/163] Unify layout animation cleanup, fix folder drag
  restoration, single-tab duplicate placement and new-tab sizing
 
 Finish and restore all inline layout animations before folder/tab drags and tab collection changes so failed/overlapping settle, temp-expand and collapse states cannot leave fixed widths or hidden tabs. Route single-tab duplicate (duplicateTabIn) through folder placement so duplicates stay after their source.

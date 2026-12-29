@@ -1,7 +1,7 @@
 From ebc2cc7a5ef4e4a229f07b723a165f0bae8a4d37 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Wed, 16 Dec 2026 14:25:01 +0300
-Subject: [PATCH 002/162] Stage 1: disable telemetry startup, pingsender and
+Subject: [PATCH 002/163] Stage 1: disable telemetry startup, pingsender and
  mach telemetry
 
 ---
