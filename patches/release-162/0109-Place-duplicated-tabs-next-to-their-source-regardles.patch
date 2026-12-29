@@ -1,7 +1,7 @@
 From 60ec7320869386f25c24fcca52f22808e1ea31b3 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Fri, 25 Dec 2026 18:45:28 +0300
-Subject: [PATCH 109/165] Place duplicated tabs next to their source regardless
+Subject: [PATCH 109/166] Place duplicated tabs next to their source regardless
  of insertAfterCurrent
 
 ---

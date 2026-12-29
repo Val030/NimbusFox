@@ -1,7 +1,7 @@
 From 7613eb1c8e15cc8969774cb5601cc0bc9251be25 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Wed, 16 Dec 2026 22:53:28 +0300
-Subject: [PATCH 015/165] Personal groups: fix numbering, overlay arrows,
+Subject: [PATCH 015/166] Personal groups: fix numbering, overlay arrows,
  resizable rail, top-bar font
 
 ---

@@ -1,7 +1,7 @@
 From dd0fb5ab184b0bcfe9c2005a8fdf026603edb4d2 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 20 Dec 2026 09:30:30 +0300
-Subject: [PATCH 054/165] Fix window close button after tab drag by moving drop
+Subject: [PATCH 054/166] Fix window close button after tab drag by moving drop
  marker out of tab strip
 
 The custom insertion marker was appended to #tabbrowser-tabs, whose appendChild redirects into the arrow scrollbox. The tab strip's allTabs getter then included the marker div, so gBrowser.browsers yielded undefined for it and CanCloseWindow() threw, aborting WindowIsClosing when clicking the titlebar close button after a drag. Mount the marker on the document root with position: fixed and viewport coordinates instead, and drop the now-unneeded position: relative on #tabbrowser-tabs.

@@ -1,7 +1,7 @@
 From d9f8ed5c492b880fe6a9220c1b656118ed41463b Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Fri, 18 Dec 2026 00:52:12 +0300
-Subject: [PATCH 031/165] Rework Personal Sync settings UX, Yandex popup auth
+Subject: [PATCH 031/166] Rework Personal Sync settings UX, Yandex popup auth
  and NimbusFox branding
 
 ---
