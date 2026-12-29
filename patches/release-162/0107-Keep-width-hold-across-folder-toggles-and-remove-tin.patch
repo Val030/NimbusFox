@@ -1,7 +1,7 @@
 From 4fe0e4d6152bcc62b1f323ab78484ee0b2d1c204 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Fri, 25 Dec 2026 18:05:40 +0300
-Subject: [PATCH 107/161] Keep width hold across folder toggles and remove tiny
+Subject: [PATCH 107/162] Keep width hold across folder toggles and remove tiny
  expand animation
 
 ---

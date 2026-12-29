@@ -1,7 +1,7 @@
 From 39aec6236a366479ef89b29f78f183b6413f4809 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Fri, 25 Dec 2026 21:59:40 +0300
-Subject: [PATCH 111/161] Add per-group download folder override with sync and
+Subject: [PATCH 111/162] Add per-group download folder override with sync and
  fallback
 
 ---

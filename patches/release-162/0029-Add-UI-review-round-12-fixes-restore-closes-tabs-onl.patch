@@ -1,7 +1,7 @@
 From d3c00efc74d09fde0254b76f67d75074f2e2ac69 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Thu, 17 Dec 2026 19:39:29 +0300
-Subject: [PATCH 029/161] Add UI review round 12 fixes: restore closes tabs
+Subject: [PATCH 029/162] Add UI review round 12 fixes: restore closes tabs
  only, personal group undo history, keep active group on menu close
 
 ---

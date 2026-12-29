@@ -1,7 +1,7 @@
 From 290cfa7652cfbde1ee98dd52f87395cd4de0033d Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sat, 19 Dec 2026 16:21:22 +0300
-Subject: [PATCH 036/161] Fix group dialog overflow, clear icon and active
+Subject: [PATCH 036/162] Fix group dialog overflow, clear icon and active
  highlight; unify private text and move container toggle
 
 ---
