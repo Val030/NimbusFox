@@ -1,0 +1,1510 @@
+From 27d64646d234265122b6f19fb733a2109f996888 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 29 Dec 2026 21:44:18 +0300
+Subject: [PATCH 165/165] Round 62: friendly group/folder menus with icons and
+ flyout submenus, keep source group on tab move, group delete options
+
+---
+ .../personal/content/personal-groups-ui.mjs   | 547 +++++++++++++-----
+ .../personal/content/personal-groups.css      | 123 +++-
+ .../personal/content/personal-tab-groups.mjs  | 326 ++++++++++-
+ .../tabbrowser/content/tab-context-menu.js    |  23 +-
+ browser/locales/en-US/browser/personal.ftl    |  21 +-
+ 5 files changed, 857 insertions(+), 183 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 56ac99dce3ed..c260e0a76ed2 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -142,6 +142,8 @@ export class PersonalGroupsUI {
+     this.dropdownPopup = null;
+     this.groupMenuPopup = null;
+     this.stackMenuPopup = null;
++    this.submenuPopup = null;
++    this._submenuAnchorItem = null;
+     this._menuStack = null;
+     this._menuStackGroup = null;
+     this.dialogBackdrop = null;
+@@ -383,10 +385,16 @@ export class PersonalGroupsUI {
+       hidden: true,
+       role: "menu",
+     });
++    this.submenuPopup = h("div", {
++      class: "personal-groups-popup personal-group-menu personal-submenu",
++      hidden: true,
++      role: "menu",
++    });
+     this.#mountLayer(
+       this.dropdownPopup,
+       this.groupMenuPopup,
+-      this.stackMenuPopup
++      this.stackMenuPopup,
++      this.submenuPopup
+     );
+   }
+ 
+@@ -632,7 +640,8 @@ export class PersonalGroupsUI {
+     if (
+       this.dropdownPopup?.contains(target) ||
+       this.groupMenuPopup?.contains(target) ||
+-      this.stackMenuPopup?.contains(target)
++      this.stackMenuPopup?.contains(target) ||
++      this.submenuPopup?.contains(target)
+     ) {
+       return;
+     }
+@@ -670,6 +679,9 @@ export class PersonalGroupsUI {
+     if (this.dialogBackdrop) {
+       event.preventDefault();
+       this.closeDialogs();
++    } else if (!this.submenuPopup?.hidden) {
++      event.preventDefault();
++      this.#closeSubmenu();
+     } else if (!this.stackMenuPopup?.hidden) {
+       event.preventDefault();
+       this.closePopups();
+@@ -1883,13 +1895,17 @@ export class PersonalGroupsUI {
+ 
+   #createChip(group) {
+     const name = this.manager.getGroupLabel(group);
++    const info = this.manager.getGroupMenuInfo?.(group) || null;
++    const displayName = info?.label || name;
+     const count = this.manager.getTabCount(group);
+     const active = this.manager.isGroupActive(group);
+     const isDefault = this.manager.isDefaultGroup(group);
+     const isUnnamed = !isDefault && !name;
+     const countLabel = count > 99 ? "∞" : String(count);
+-    const chipTitle = name || String(count);
+-    const chipAriaLabel = name ? `${name} (${count})` : String(count);
++    const chipTitle = displayName || String(count);
++    const chipAriaLabel = displayName
++      ? `${displayName} (${count})`
++      : String(count);
+     const chipAttrs = {
+       type: "button",
+       class: `personal-group-chip${active ? " personal-group-chip-active" : ""}${isDefault ? " personal-group-chip-default" : ""}${isUnnamed ? " personal-group-chip-unnamed" : ""}`,
+@@ -2126,7 +2142,10 @@ export class PersonalGroupsUI {
+   }
+ 
+   #createDropdownRow(group) {
+-    const name = this.manager.getGroupLabel(group);
++    const info =
++      this.manager.getGroupMenuInfo?.(group, { includeContainer: false }) ||
++      null;
++    const name = info?.label || this.manager.getGroupLabel(group);
+     const count = this.manager.getTabCount(group);
+     const active = this.manager.isGroupActive(group);
+     const row = h("div", {
+@@ -2135,12 +2154,28 @@ export class PersonalGroupsUI {
+       role: "menuitem",
+       tabindex: "0",
+     });
+-    const dot = h("span", {
+-      class: "personal-group-dot",
+-      "aria-hidden": "true",
+-    });
+-    dot.style.setProperty("--personal-group-color", groupColorValue(group.color));
+-    row.append(dot, h("span", { class: "personal-group-row-name", text: name }));
++    const color = groupColorValue(group.color);
++    let leading;
++    if (info?.icon === "home") {
++      leading = h("img", {
++        class: "personal-group-row-leading personal-group-chip-home",
++        src: "chrome://browser/skin/home.svg",
++        alt: "",
++        "aria-hidden": "true",
++      });
++    } else if (info?.icon) {
++      leading = h("span", {
++        class: `personal-group-row-leading personal-group-chip-icon userContext-icon identity-icon-${info.icon}`,
++        "aria-hidden": "true",
++      });
++    } else {
++      leading = h("span", {
++        class: "personal-group-row-leading personal-group-dot",
++        "aria-hidden": "true",
++      });
++    }
++    leading.style.setProperty("--personal-group-color", color);
++    row.append(leading, h("span", { class: "personal-group-row-name", text: name }));
+     if (this.manager.isContainerGroup(group)) {
+       const containerId = this.manager.getGroupContainerId(group);
+       const containerName = this.#containerDisplayName(containerId);
+@@ -2284,7 +2319,7 @@ export class PersonalGroupsUI {
+     this._menuRect = rect;
+     this._menuGroup = group;
+     this._menuAsSubmenu = asSubmenu;
+-    this.#populateGroupMenu(group, "main");
++    this.#populateGroupMenu(group);
+     this.#positionGroupMenu();
+   }
+ 
+@@ -2336,50 +2371,9 @@ export class PersonalGroupsUI {
+     popup.style.top = `${top}px`;
+   }
+ 
+-  #populateGroupMenu(group, mode, moveTargets = null) {
++  #populateGroupMenu(group) {
+     const popup = this.groupMenuPopup;
+     popup.replaceChildren();
+-    if (mode === "move") {
+-      popup.append(
+-        l10n(
+-          h("div", { class: "personal-popup-header" }),
+-          "personal-groups-move-title",
+-          "Move tabs to…"
+-        )
+-      );
+-      if (!moveTargets?.length) {
+-        popup.append(
+-          l10n(
+-            h("div", { class: "personal-popup-empty" }),
+-            "personal-groups-move-empty",
+-            "No other groups"
+-          )
+-        );
+-      } else {
+-        for (const target of moveTargets) {
+-          const btn = this.#createMenuItem(
+-            null,
+-            `${this.manager.getGroupLabel(target)} (${this.manager.getTabCount(target)})`,
+-            () => {
+-              this.closePopups();
+-              this.manager.moveGroupTabsTo(group, target);
+-            }
+-          );
+-          popup.append(btn);
+-        }
+-      }
+-      const back = this.#createMenuItem(
+-        "personal-groups-move-cancel",
+-        "Cancel",
+-        () => {
+-          this.#populateGroupMenu(group, "main");
+-          this.#positionGroupMenu();
+-        }
+-      );
+-      popup.append(back);
+-      return;
+-    }
+-
+     if (this.manager.isContainerGroup(group)) {
+       const containerId = this.manager.getGroupContainerId(group);
+       const containerName = this.#containerDisplayName(containerId);
+@@ -2423,14 +2417,21 @@ export class PersonalGroupsUI {
+         );
+       }
+     }
++    const hasMoveTargets = (this.manager.groups || []).some(
++      target => target?.isConnected && target !== group
++    );
+     popup.append(
+-      this.#createMenuItem("personal-groups-menu-move", "Move tabs to…", () => {
+-        const targets = this.manager.groups.filter(
+-          item => item !== group && item.isConnected
+-        );
+-        this.#populateGroupMenu(group, "move", targets);
+-        this.#positionGroupMenu();
+-      })
++      this.#createMenuItem(
++        "personal-groups-menu-move",
++        "Move tabs to group…",
++        event => {
++          this.#openGroupMoveSubmenu(event?.currentTarget, {
++            excludeGroup: group,
++            onSelect: target => this.manager.moveGroupTabsTo(group, target),
++          });
++        },
++        { disabled: !hasMoveTargets, submenu: true }
++      )
+     );
+     const suspension = window.PersonalTabSuspension || null;
+     if (suspension) {
+@@ -2532,7 +2533,14 @@ export class PersonalGroupsUI {
+     l10nId,
+     fallback,
+     onClick,
+-    { disabled = false, checked = null } = {}
++    {
++      disabled = false,
++      checked = null,
++      icon = "",
++      color = "",
++      stackIcon = "",
++      submenu = false,
++    } = {}
+   ) {
+     const isCheckbox = checked !== null;
+     const button = h(
+@@ -2544,12 +2552,45 @@ export class PersonalGroupsUI {
+         disabled,
+         "aria-disabled": disabled ? "true" : undefined,
+         "aria-checked": isCheckbox ? String(Boolean(checked)) : undefined,
++        "aria-haspopup": submenu ? "menu" : undefined,
++        "aria-expanded": submenu ? "false" : undefined,
+       },
+       []
+     );
+     if (l10nId) {
+       button.dataset.contextId = l10nId;
+     }
++    if (color) {
++      button.style.setProperty("--personal-menu-color", groupColorValue(color));
++    }
++    if (icon || stackIcon || color) {
++      let iconEl;
++      if (icon === "home") {
++        iconEl = h("img", {
++          class: "personal-popup-menu-icon personal-popup-menu-home",
++          src: "chrome://browser/skin/home.svg",
++          alt: "",
++          "aria-hidden": "true",
++        });
++      } else if (icon) {
++        iconEl = h("span", {
++          class: `personal-popup-menu-icon userContext-icon identity-icon-${icon}`,
++          "aria-hidden": "true",
++        });
++      } else if (stackIcon) {
++        iconEl = h("span", {
++          class: "personal-popup-menu-icon personal-stack-icon-preview",
++          "data-icon": stackIcon,
++          "aria-hidden": "true",
++        });
++      } else {
++        iconEl = h("span", {
++          class: "personal-popup-menu-icon personal-popup-menu-dot",
++          "aria-hidden": "true",
++        });
++      }
++      button.append(iconEl);
++    }
+     const label = h("span", { class: "personal-popup-menu-label" });
+     if (l10nId) {
+       l10n(label, l10nId, fallback);
+@@ -2565,6 +2606,25 @@ export class PersonalGroupsUI {
+         })
+       );
+     }
++    if (submenu) {
++      button.append(
++        h("span", {
++          class: "personal-popup-menu-arrow",
++          "aria-hidden": "true",
++        })
++      );
++      button.addEventListener("pointerenter", () => {
++        if (!disabled) {
++          this.#openMenuItemSubmenu(button, onClick);
++        }
++      });
++    } else {
++      button.addEventListener("pointerenter", () => {
++        if (!button.closest(".personal-submenu")) {
++          this.#closeSubmenu();
++        }
++      });
++    }
+     button.addEventListener("click", event => {
+       event.preventDefault();
+       event.stopPropagation();
+@@ -2576,6 +2636,94 @@ export class PersonalGroupsUI {
+     return button;
+   }
+ 
++  #closeSubmenu() {
++    if (!this.submenuPopup) {
++      return;
++    }
++    if (this._submenuAnchorItem) {
++      this._submenuAnchorItem.setAttribute("aria-expanded", "false");
++    }
++    this.submenuPopup.hidden = true;
++    this.submenuPopup.replaceChildren();
++    this._submenuAnchorItem = null;
++  }
++
++  #openMenuItemSubmenu(anchorItem, callback) {
++    if (this._submenuAnchorItem === anchorItem && !this.submenuPopup?.hidden) {
++      return;
++    }
++    this.#closeSubmenu();
++    callback({ currentTarget: anchorItem, type: "submenu" });
++  }
++
++  #openSubmenu(anchorItem, populate) {
++    if (!this.submenuPopup || !anchorItem) {
++      return;
++    }
++    this.#closeSubmenu();
++    anchorItem.setAttribute("aria-expanded", "true");
++    this._submenuAnchorItem = anchorItem;
++    const popup = this.submenuPopup;
++    popup.replaceChildren();
++    populate(popup);
++    popup.hidden = false;
++    popup.style.left = "0px";
++    popup.style.top = "0px";
++    this.#positionSubmenu(anchorItem);
++  }
++
++  #positionSubmenu(anchorItem) {
++    const popup = this.submenuPopup;
++    const anchorRect = anchorItem.getBoundingClientRect();
++    const popupRect = popup.getBoundingClientRect();
++    const margin = 6;
++    let left = anchorRect.right + 4;
++    if (left + popupRect.width > window.innerWidth - margin) {
++      left = anchorRect.left - popupRect.width - 4;
++    }
++    left = Math.max(
++      margin,
++      Math.min(left, window.innerWidth - popupRect.width - margin)
++    );
++    let top = anchorRect.top - 6;
++    if (top + popupRect.height > window.innerHeight - margin) {
++      top = window.innerHeight - popupRect.height - margin;
++    }
++    top = Math.max(margin, top);
++    popup.style.left = `${left}px`;
++    popup.style.top = `${top}px`;
++  }
++
++  #openGroupMoveSubmenu(anchorItem, { excludeGroup, onSelect }) {
++    const targets = (this.manager.groups || []).filter(
++      group => group?.isConnected && group !== excludeGroup
++    );
++    if (!targets.length) {
++      return;
++    }
++    const infos = this.manager.getGroupMenuInfoMap?.() || new Map();
++    this.#openSubmenu(anchorItem, popup => {
++      for (const target of targets) {
++        const info =
++          infos.get(target.id) || this.manager.getGroupMenuInfo?.(target);
++        if (!info) {
++          continue;
++        }
++        const button = this.#createMenuItem(
++          null,
++          `${info.label} (${info.tabCount})`,
++          async () => {
++            this.closePopups();
++            await onSelect(target);
++          },
++          { icon: info.icon, color: info.color }
++        );
++        button.dataset.targetGroupId = target.id;
++        popup.append(button);
++      }
++    });
++  }
++
+   #positionPopup(popup, rect) {
+     popup.hidden = false;
+     popup.style.left = "0px";
+@@ -2603,6 +2751,7 @@ export class PersonalGroupsUI {
+   }
+ 
+   closePopups() {
++    this.#closeSubmenu();
+     if (this.dropdownPopup) {
+       this.dropdownPopup.hidden = true;
+     }
+@@ -4488,8 +4637,13 @@ export class PersonalGroupsUI {
+           remainingAnimation?.direction === "collapse" ||
+           animateDirection === "collapse" ||
+           this._tempStackAnimating?.has(key);
++        const stackInfo =
++          this.manager.getStackMenuInfo?.(group, stack) || null;
+         const label =
+-          stack.label || this.manager.defaultStackLabel || "Folder";
++          stackInfo?.label ||
++          stack.label ||
++          this.manager.defaultStackLabel ||
++          "Folder";
+         const color = stack.color || "blue";
+         const unnamed = !stack.label;
+         const dragging =
+@@ -5965,13 +6119,18 @@ export class PersonalGroupsUI {
+       if (addTabItem) {
+         addTabItem.hidden = !canAddTab;
+         if (canAddTab) {
+-          const name =
+-            triggerStack.label || this.manager.defaultStackLabel || "Folder";
+-          document.l10n.setAttributes(
+-            addTabItem,
+-            "personal-stack-tab-context-add-tab",
+-            { name }
+-          );
++          if (triggerStack.label) {
++            document.l10n.setAttributes(
++              addTabItem,
++              "personal-stack-tab-context-add-tab",
++              { name: triggerStack.label }
++            );
++          } else {
++            document.l10n.setAttributes(
++              addTabItem,
++              "personal-stack-tab-context-add-tab-unnamed"
++            );
++          }
+         }
+       }
+       if (moveMenu) {
+@@ -5979,12 +6138,38 @@ export class PersonalGroupsUI {
+       }
+       if (movePopup) {
+         movePopup.replaceChildren();
++        const stackInfos =
++          this.manager.getStackMenuInfoMap?.(group) || new Map();
+         for (const stack of stacks) {
++          const info =
++            stackInfos.get(stack.id) ||
++            this.manager.getStackMenuInfo?.(group, stack);
+           const item = document.createXULElement("menuitem");
+           item.setAttribute(
+             "label",
+-            stack.label || this.manager.defaultStackLabel || "Folder"
++            info?.label ||
++              stack.label ||
++              this.manager.defaultStackLabel ||
++              "Folder"
+           );
++          item.classList.add("menuitem-iconic", "personal-stack-menu-item");
++          item.dataset.personalStackId = stack.id;
++          const color = info?.color || stack.color || "blue";
++          item.style.setProperty(
++            "--tab-group-color",
++            `var(--tab-group-${color})`
++          );
++          item.style.setProperty(
++            "--tab-group-color-invert",
++            `var(--tab-group-${color}-invert)`
++          );
++          item.style.setProperty(
++            "--tab-group-color-pale",
++            `var(--tab-group-${color}-pale)`
++          );
++          if (info?.icon) {
++            item.setAttribute("data-icon", info.icon);
++          }
+           item.addEventListener("command", () => {
+             this.manager.addTabsToStack?.(eligible, group, stack.id);
+           });
+@@ -6052,7 +6237,7 @@ export class PersonalGroupsUI {
+     this._menuStackGroup = group;
+     this._menuAnchor = anchor;
+     this._menuRect = anchor ? this.#rectOf(anchor) : null;
+-    const targets = (this.manager.groups || []).filter(
++    const hasMoveTargets = (this.manager.groups || []).some(
+       target => target?.isConnected && target !== group
+     );
+     const tabs = this.manager.getStackTabs?.(group, stack.id) || [];
+@@ -6083,11 +6268,15 @@ export class PersonalGroupsUI {
+       ),
+       this.#createMenuItem(
+         "personal-stacks-menu-move",
+-        "Move folder to…",
+-        () => {
+-          this.#populateStackMoveMenu(group, stack, anchor);
++        "Move folder to group…",
++        event => {
++          this.#openGroupMoveSubmenu(event?.currentTarget, {
++            excludeGroup: group,
++            onSelect: target =>
++              this.manager.moveStackToGroup?.(group, stack.id, target),
++          });
+         },
+-        { disabled: !targets.length }
++        { disabled: !hasMoveTargets, submenu: true }
+       )
+     );
+     if (hasTabs) {
+@@ -6126,59 +6315,6 @@ export class PersonalGroupsUI {
+     this.#positionPopup(popup, rect);
+   }
+ 
+-  #populateStackMoveMenu(group, stack, anchor) {
+-    const popup = this.stackMenuPopup;
+-    if (!popup) {
+-      return;
+-    }
+-    popup.replaceChildren();
+-    popup.append(
+-      l10n(
+-        h("div", { class: "personal-popup-header" }),
+-        "personal-stacks-move-title",
+-        "Move folder to…"
+-      )
+-    );
+-    const targets = (this.manager.groups || []).filter(
+-      target => target?.isConnected && target !== group
+-    );
+-    if (!targets.length) {
+-      popup.append(
+-        l10n(
+-          h("div", { class: "personal-popup-empty" }),
+-          "personal-groups-move-empty",
+-          "No other groups"
+-        )
+-      );
+-    } else {
+-      for (const target of targets) {
+-        const button = this.#createMenuItem(
+-          null,
+-          this.manager.getGroupLabel(target) || "Group",
+-          async () => {
+-            this.closePopups();
+-            await this.manager.moveStackToGroup?.(group, stack.id, target);
+-          }
+-        );
+-        button.dataset.targetGroupId = target.id;
+-        popup.append(button);
+-      }
+-    }
+-    popup.append(
+-      this.#createMenuItem(
+-        "personal-groups-move-cancel",
+-        "Cancel",
+-        () => {
+-          this.openStackMenu(group, stack, anchor);
+-        }
+-      )
+-    );
+-    const rect =
+-      this._menuRect ||
+-      DOMRect.fromRect({ x: 8, y: 48, width: 1, height: 1 });
+-    this.#positionPopup(popup, rect);
+-  }
+-
+   openStackSettingsDialog(group, stackId, { onCancel = null } = {}) {
+     const stack = this.manager.findStackById?.(group, stackId);
+     if (!stack) {
+@@ -6271,7 +6407,7 @@ export class PersonalGroupsUI {
+     if (!tabCount) {
+       return;
+     }
+-    const name = stack.label || this.manager.defaultStackLabel || "Folder";
++    const name = this.manager.getStackDisplayLabel(group, stack);
+     this.openConfirmDialog({
+       titleId: "personal-stacks-dialog-remove-all-title",
+       titleFallback: "Remove all tabs from folder?",
+@@ -6292,7 +6428,7 @@ export class PersonalGroupsUI {
+     }
+     const tabs = this.manager.getStackTabs?.(group, stackId) || [];
+     const tabCount = tabs.length;
+-    const name = stack.label || this.manager.defaultStackLabel || "Folder";
++    const name = this.manager.getStackDisplayLabel(group, stack);
+     if (!tabCount) {
+       return;
+     }
+@@ -6314,7 +6450,7 @@ export class PersonalGroupsUI {
+       return;
+     }
+     const tabs = this.manager.getStackTabs?.(group, stackId) || [];
+-    const name = stack.label || this.manager.defaultStackLabel || "Folder";
++    const name = this.manager.getStackDisplayLabel(group, stack);
+     if (!tabs.length) {
+       this.openConfirmDialog({
+         titleId: "personal-stacks-dialog-delete-empty-title",
+@@ -6578,7 +6714,9 @@ export class PersonalGroupsUI {
+       return;
+     }
+     const isMain = this.manager.isDefaultGroup(group);
+-    const name = this.manager.getGroupLabel(group) || "Group";
++    const name = this.manager.getGroupDisplayLabel(group, {
++      includeContainer: false,
++    });
+     this.openConfirmDialog({
+       titleId: isMain
+         ? "personal-groups-dialog-cloud-main-remove-title"
+@@ -6608,7 +6746,9 @@ export class PersonalGroupsUI {
+       return;
+     }
+     const isMain = this.manager.isDefaultGroup(group);
+-    const name = this.manager.getGroupLabel(group) || "Group";
++    const name = this.manager.getGroupDisplayLabel(group, {
++      includeContainer: false,
++    });
+     this.openConfirmDialog({
+       titleId: isMain
+         ? "personal-groups-dialog-cloud-main-save-title"
+@@ -6714,17 +6854,128 @@ export class PersonalGroupsUI {
+     if (!group?.isConnected || this.manager.isDefaultGroup(group)) {
+       return;
+     }
+-    const name = this.manager.getGroupLabel(group) || "Group";
+-    this.openConfirmDialog({
+-      titleId: "personal-groups-dialog-delete-title",
+-      titleFallback: "Delete group?",
+-      messageId: "personal-groups-dialog-delete-message",
+-      messageFallback: `Delete group “${name}”? All tabs in this group will be closed.`,
+-      messageArgs: { name },
+-      confirmId: "personal-groups-dialog-delete-confirm",
+-      confirmFallback: "Delete group",
+-      onConfirm: () => this.manager.deleteGroup(group),
++    const name = this.manager.getGroupDisplayLabel(group, {
++      includeContainer: false,
+     });
++    const tabs = [...group.tabs];
++    if (!tabs.length) {
++      this.openConfirmDialog({
++        titleId: "personal-groups-dialog-delete-empty-title",
++        titleFallback: "Delete empty group?",
++        messageId: "personal-groups-dialog-delete-empty-message",
++        messageFallback: `Delete empty group “${name}”?`,
++        messageArgs: { name },
++        confirmId: "personal-groups-dialog-delete-confirm",
++        confirmFallback: "Delete group",
++        onConfirm: () => this.manager.deleteGroup(group, { closeTabs: true }),
++      });
++      return;
++    }
++    const tabCount = tabs.length;
++    const dialog = this.#createDialog(
++      "personal-groups-dialog-delete-title",
++      "Delete group?",
++      { name }
++    );
++    dialog.classList.add("personal-dialog-confirm");
++    const message = l10n(
++      h("p", { class: "personal-dialog-message" }),
++      "personal-groups-dialog-delete-message",
++      `Group “${name}” has ${tabCount} open tabs. What should happen to them?`,
++      { name, tabCount }
++    );
++    const targets = (this.manager.groups || []).filter(
++      target => target?.isConnected && target !== group
++    );
++    const infos = this.manager.getGroupMenuInfoMap?.() || new Map();
++    let destination = null;
++    if (targets.length) {
++      const selectLabel = l10n(
++        h("label", { class: "personal-dialog-field-label" }),
++        "personal-groups-dialog-delete-move-label",
++        "Move tabs to"
++      );
++      const select = h("select", {
++        class: "personal-dialog-input personal-dialog-select",
++      });
++      for (const target of targets) {
++        const info =
++          infos.get(target.id) || this.manager.getGroupMenuInfo?.(target);
++        const option = h("option", {
++          value: target.id,
++          text: `${info?.label || target.label || "Group"} (${
++            info?.tabCount ?? target.tabs.length
++          })`,
++        });
++        select.append(option);
++      }
++      const main = targets.find(target =>
++        this.manager.isDefaultGroup?.(target)
++      );
++      if (main) {
++        select.value = main.id;
++      }
++      const moveBlock = h(
++        "div",
++        { class: "personal-dialog-delete-destination" },
++        [selectLabel, select]
++      );
++      destination = moveBlock;
++    }
++    const footer = h("div", { class: "personal-dialog-footer" });
++    const cancel = l10n(
++      h("button", { type: "button", class: "personal-dialog-button" }),
++      "personal-groups-dialog-cancel",
++      "Cancel"
++    );
++    cancel.addEventListener("click", () => this.closeDialogs());
++    const leave = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-dialog-button personal-dialog-button-primary",
++      }),
++      "personal-groups-dialog-delete-leave",
++      "Leave tabs and delete group"
++    );
++    leave.disabled = !targets.length;
++    leave.addEventListener("click", async event => {
++      event.preventDefault();
++      const select = destination?.querySelector("select");
++      const targetId = select?.value || "";
++      const target =
++        targets.find(item => item.id === targetId) ||
++        targets.find(item => this.manager.isDefaultGroup?.(item)) ||
++        targets[0] ||
++        null;
++      if (!target) {
++        return;
++      }
++      this.closeDialogs();
++      await this.manager.deleteGroup(group, {
++        closeTabs: false,
++        targetGroup: target,
++      });
++    });
++    const close = l10n(
++      h("button", {
++        type: "button",
++        class: "personal-dialog-button personal-dialog-button-danger",
++      }),
++      "personal-groups-dialog-delete-close",
++      "Close tabs and delete group"
++    );
++    close.addEventListener("click", async event => {
++      event.preventDefault();
++      this.closeDialogs();
++      await this.manager.deleteGroup(group, { closeTabs: true });
++    });
++    footer.append(cancel, leave, close);
++    dialog.append(message);
++    if (destination) {
++      dialog.append(destination);
++    }
++    dialog.append(footer);
++    cancel.focus();
+   }
+ 
+   #confirmCloseGroupTabs(group) {
+@@ -6736,7 +6987,9 @@ export class PersonalGroupsUI {
+       this.manager.closeGroupTabs(group);
+       return;
+     }
+-    const name = this.manager.getGroupLabel(group) || "Group";
++    const name = this.manager.getGroupDisplayLabel(group, {
++      includeContainer: false,
++    });
+     this.openConfirmDialog({
+       titleId: "personal-groups-dialog-close-tabs-title",
+       titleFallback: "Close group tabs?",
+@@ -6761,7 +7014,9 @@ export class PersonalGroupsUI {
+       suspension.restoreGroup(group);
+       return;
+     }
+-    const name = this.manager.getGroupLabel(group) || "Group";
++    const name = this.manager.getGroupDisplayLabel(group, {
++      includeContainer: false,
++    });
+     this.openConfirmDialog({
+       titleId: "personal-groups-dialog-restore-title",
+       titleFallback: "Restore group tabs?",
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 48d9f38c145d..93aa721ea0eb 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1124,6 +1124,10 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   min-width: 228px;
+ }
+ 
++.personal-submenu {
++  min-width: 236px;
++}
++
+ .personal-popup-header {
+   padding: var(--personal-popup-header-padding);
+   color: var(--personal-text-muted);
+@@ -1302,6 +1306,55 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   min-inline-size: 0;
+ }
+ 
++.personal-popup-menu-icon {
++  flex: 0 0 auto;
++  width: 14px;
++  height: 14px;
++  background-size: contain;
++  background-repeat: no-repeat;
++  background-position: center;
++}
++
++.personal-popup-menu-icon.userContext-icon {
++  --identity-icon-color: var(--personal-menu-color, currentColor);
++  fill: var(--personal-menu-color, currentColor);
++}
++
++.personal-popup-menu-home {
++  -moz-context-properties: fill;
++  fill: var(--personal-menu-color, currentColor);
++}
++
++.personal-popup-menu-dot {
++  width: 10px;
++  height: 10px;
++  margin-inline: 2px;
++  border-radius: 50%;
++  background: var(--personal-menu-color, currentColor);
++}
++
++.personal-popup-menu-icon.personal-stack-icon-preview {
++  color: var(--personal-menu-color, currentColor);
++  background-color: currentColor;
++}
++
++.personal-popup-menu-arrow {
++  flex: 0 0 auto;
++  width: 12px;
++  height: 12px;
++  margin-inline-start: 4px;
++  background-image: url("chrome://global/skin/icons/arrow-right.svg");
++  background-size: 12px 12px;
++  background-repeat: no-repeat;
++  -moz-context-properties: fill;
++  fill: currentColor;
++  opacity: 0.75;
++}
++
++.personal-popup-menu-item[aria-haspopup="menu"][aria-expanded="true"] {
++  background: var(--personal-hover);
++}
++
+ .personal-popup-menu-item:hover,
+ .personal-popup-menu-item:focus-visible {
+   background: var(--personal-hover);
+@@ -1422,6 +1475,17 @@ sidebar-main > #personal-pinned-rail[data-vertical] {
+   font-size: 0.92em;
+ }
+ 
++.personal-dialog-delete-destination {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  text-align: start;
++}
++
++.personal-dialog-delete-destination .personal-dialog-field-label {
++  margin-bottom: 0;
++}
++
+ .personal-dialog-input {
+   box-sizing: border-box;
+   width: 100%;
+@@ -2040,34 +2104,77 @@ tab-group > .tabbrowser-tab[personal-stack-hidden] {
+ }
+ 
+ .personal-stack-icon-swatch[data-icon="folder"],
+-.personal-stack-header[data-icon="folder"] {
++.personal-stack-header[data-icon="folder"],
++.personal-stack-menu-item[data-icon="folder"] {
+   --personal-stack-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M1.5 3.5h4.1l1.4 1.8h7.5v7.2h-13z'/%3E%3C/svg%3E");
+ }
+ .personal-stack-icon-swatch[data-icon="folder-open"],
+-.personal-stack-header[data-icon="folder-open"] {
++.personal-stack-header[data-icon="folder-open"],
++.personal-stack-menu-item[data-icon="folder-open"] {
+   --personal-stack-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M1.5 3.5h4.1l1.4 1.8h7.5v2h-10l-2 5.2H1.5zM4.2 8h11l-1.6 4.5H2.6z'/%3E%3C/svg%3E");
+ }
+ .personal-stack-icon-swatch[data-icon="document"],
+-.personal-stack-header[data-icon="document"] {
++.personal-stack-header[data-icon="document"],
++.personal-stack-menu-item[data-icon="document"] {
+   --personal-stack-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M3 1.5h6l4 4v9H3zm5.5 1v3.5H12zM5 8h6v1.2H5zm0 2.4h6v1.2H5z'/%3E%3C/svg%3E");
+ }
+ .personal-stack-icon-swatch[data-icon="briefcase"],
+-.personal-stack-header[data-icon="briefcase"] {
++.personal-stack-header[data-icon="briefcase"],
++.personal-stack-menu-item[data-icon="briefcase"] {
+   --personal-stack-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M5.5 3V2h5v1H14v10.5H2V3zm1 0h3v-.5h-3zM3 4v3.2h4v-1h2v1h4V4zm0 4.4v4.1h10V8.4H9v1H7v-1z'/%3E%3C/svg%3E");
+ }
+ .personal-stack-icon-swatch[data-icon="archive"],
+-.personal-stack-header[data-icon="archive"] {
++.personal-stack-header[data-icon="archive"],
++.personal-stack-menu-item[data-icon="archive"] {
+   --personal-stack-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M1.5 2.5h13v3h-13zm1 4h11v7h-11zm3 1.5v1.2h5V8z'/%3E%3C/svg%3E");
+ }
+ .personal-stack-icon-swatch[data-icon="bookmark"],
+-.personal-stack-header[data-icon="bookmark"] {
++.personal-stack-header[data-icon="bookmark"],
++.personal-stack-menu-item[data-icon="bookmark"] {
+   --personal-stack-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M4 1.5h8v13l-4-2.7-4 2.7z'/%3E%3C/svg%3E");
+ }
+ .personal-stack-icon-swatch[data-icon="star"],
+-.personal-stack-header[data-icon="star"] {
++.personal-stack-header[data-icon="star"],
++.personal-stack-menu-item[data-icon="star"] {
+   --personal-stack-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M8 1.2l2.1 4.3 4.7.7-3.4 3.3.8 4.7L8 11.9l-4.2 2.3.8-4.7L1.2 6.2l4.7-.7z'/%3E%3C/svg%3E");
+ }
+ .personal-stack-icon-swatch[data-icon="trash"],
+-.personal-stack-header[data-icon="trash"] {
++.personal-stack-header[data-icon="trash"],
++.personal-stack-menu-item[data-icon="trash"] {
+   --personal-stack-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M6 1.5h4l.7 1.5H14v1.5H2V3h3.3zM3.5 5.5h9L12 14.5H4zM6 7v5.5h1V7zm3 0v5.5h1V7z'/%3E%3C/svg%3E");
+ }
++
++menuitem.menuitem-iconic.tab-group-icon.personal-group-menu-item {
++  --menuitem-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='4.2' fill='black'/%3E%3C/svg%3E");
++  --menuitem-icon-fill: light-dark(
++    var(--tab-group-color, currentColor),
++    var(--tab-group-color-invert, var(--tab-group-color, currentColor))
++  );
++  list-style-image: var(--menuitem-icon);
++  -moz-context-properties: fill;
++  stroke: transparent;
++}
++
++menuitem.menuitem-iconic.tab-group-icon.personal-group-menu-item[data-personal-icon="home"] {
++  --menuitem-icon: url("chrome://browser/skin/home.svg");
++}
++
++menuitem.menuitem-iconic.tab-group-icon.personal-group-menu-item[data-personal-icon]:not([data-personal-icon="home"]) {
++  --menuitem-icon: var(--identity-icon);
++}
++
++menuitem.menuitem-iconic.personal-stack-menu-item {
++  --menuitem-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='4.2' fill='black'/%3E%3C/svg%3E");
++  --menuitem-icon-fill: light-dark(
++    var(--tab-group-color, currentColor),
++    var(--tab-group-color-invert, var(--tab-group-color, currentColor))
++  );
++  list-style-image: var(--menuitem-icon);
++  -moz-context-properties: fill;
++  stroke: transparent;
++}
++
++menuitem.menuitem-iconic.personal-stack-menu-item[data-icon] {
++  --menuitem-icon: var(--personal-stack-icon);
++}
++
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index 6fc48e773d84..9723ec28a3d9 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -105,6 +105,9 @@ class PersonalTabGroupsManager {
+     this.lastTabByGroup = new Map();
+     this.defaultGroupLabel = DEFAULT_GROUP_LABEL;
+     this.defaultStackLabel = DEFAULT_STACK_LABEL;
++    this.unnamedGroupLabel = "Unnamed group";
++    this._groupMenuLabelCache = new Map();
++    this._menuLabelsRefreshToken = 0;
+     this._handlers = null;
+     this._localeObserver = null;
+     this._localeRefreshTimer = 0;
+@@ -1905,6 +1908,8 @@ class PersonalTabGroupsManager {
+       group.removeAttribute(ATTR_GROUP_CONTAINER);
+     }
+     await this.#reopenTabsInGroupContext(group, targetId);
++    this._groupMenuLabelCache.delete(group.id);
++    this.#scheduleGroupMenuLabelCacheRefresh();
+     this.sync?.notifyLocalChange();
+     this.ui?.scheduleUpdate();
+     return true;
+@@ -2585,6 +2590,7 @@ class PersonalTabGroupsManager {
+       ) {
+         queueMicrotask(() => {
+           this.#refreshContainerAutoLabels();
++          this.#scheduleGroupMenuLabelCacheRefresh();
+           this.sync?.notifyLocalChange();
+         });
+         return;
+@@ -2607,6 +2613,7 @@ class PersonalTabGroupsManager {
+       }
+       forgetContainerLocalId(containerId);
+       this.#handleContainerRemoved(containerId);
++      this.#scheduleGroupMenuLabelCacheRefresh();
+     };
+     for (const topic of [
+       "contextual-identity-created",
+@@ -2789,6 +2796,214 @@ class PersonalTabGroupsManager {
+     return group?.label?.trim() || "";
+   }
+ 
++  getUnnamedGroupLabel() {
++    return this.unnamedGroupLabel || "Unnamed group";
++  }
++
++  #groupContainerMenuFallback(label, containerName) {
++    return `${label} (container \u201c${containerName}\u201d)`;
++  }
++
++  #buildGroupMenuEntries(groups, includeContainer) {
++    const unnamedLabel = this.getUnnamedGroupLabel();
++    const raw = groups.map(group => {
++      const base = this.getGroupLabel(group) || "";
++      const icon = this.getGroupIcon(group) || "";
++      const color = group.color || "gray";
++      const isContainer = this.isContainerGroup(group);
++      const containerId = isContainer ? this.getGroupContainerId(group) : 0;
++      const containerName = isContainer
++        ? this.getContainerName(containerId)
++        : "";
++      return {
++        group,
++        base,
++        unnamed: !base,
++        icon,
++        color,
++        isContainer,
++        containerName,
++        tabCount: this.getTabCount(group),
++      };
++    });
++
++    // Number unnamed entries only when they cannot be told apart visually
++    // (same icon/colour and container marker); distinct colours or icons need
++    // no numbers.
++    const unnamedByVisual = new Map();
++    for (const item of raw) {
++      if (!item.unnamed) {
++        continue;
++      }
++      const key = `${item.icon || "dot"}|${item.color}|${
++        includeContainer ? item.containerName : ""
++      }`;
++      if (!unnamedByVisual.has(key)) {
++        unnamedByVisual.set(key, []);
++      }
++      unnamedByVisual.get(key).push(item);
++    }
++    const numbers = new Map();
++    for (const items of unnamedByVisual.values()) {
++      if (items.length < 2) {
++        continue;
++      }
++      items.forEach((item, index) => numbers.set(item.group.id, index + 1));
++    }
++
++    return raw.map(item => {
++      const number = numbers.get(item.group.id) || 0;
++      let baseLabel = item.base;
++      if (item.unnamed) {
++        baseLabel = number ? `${unnamedLabel} ${number}` : unnamedLabel;
++      }
++      return {
++        ...item,
++        baseLabel,
++        numbered: Boolean(number),
++      };
++    });
++  }
++
++  async #refreshGroupMenuLabelCache() {
++    const token = ++this._menuLabelsRefreshToken;
++    const groups = [...this.groups].filter(group => group?.isConnected);
++    const entries = this.#buildGroupMenuEntries(groups, true);
++    const map = new Map();
++    for (const item of entries) {
++      let label = item.baseLabel;
++      if (item.containerName) {
++        label = await this.#formatL10nValue(
++          "personal-groups-menu-container",
++          this.#groupContainerMenuFallback(label, item.containerName),
++          { name: label, container: item.containerName }
++        );
++      }
++      map.set(item.group.id, label);
++    }
++    if (token === this._menuLabelsRefreshToken) {
++      this._groupMenuLabelCache = map;
++      this.ui?.scheduleUpdate();
++    }
++  }
++
++  #scheduleGroupMenuLabelCacheRefresh() {
++    Promise.resolve().then(() => {
++      if (this.initialized) {
++        this.#refreshGroupMenuLabelCache();
++      }
++    });
++  }
++
++  getGroupMenuInfoMap({ includeContainer = true } = {}) {
++    const groups = [...this.groups].filter(group => group?.isConnected);
++    const entries = this.#buildGroupMenuEntries(groups, includeContainer);
++    const infos = new Map();
++    for (const item of entries) {
++      let label = item.baseLabel;
++      if (includeContainer && item.containerName) {
++        label =
++          this._groupMenuLabelCache.get(item.group.id) ||
++          this.#groupContainerMenuFallback(item.baseLabel, item.containerName);
++      }
++      infos.set(item.group.id, {
++        group: item.group,
++        base: item.base,
++        unnamed: item.unnamed,
++        icon: item.icon,
++        color: item.color,
++        isContainer: item.isContainer,
++        containerName: item.containerName,
++        tabCount: item.tabCount,
++        label,
++        numbered: item.numbered,
++      });
++    }
++    return infos;
++  }
++
++  getGroupMenuInfo(group, options = {}) {
++    if (!group?.isConnected) {
++      return null;
++    }
++    return this.getGroupMenuInfoMap(options).get(group.id) || null;
++  }
++
++  getGroupDisplayLabel(group, options = {}) {
++    return (
++      this.getGroupMenuInfo(group, options)?.label ||
++      this.getGroupLabel(group) ||
++      this.getUnnamedGroupLabel() ||
++      "Group"
++    );
++  }
++
++  getStackMenuInfoMap(group) {
++    if (!group?.isConnected) {
++      return new Map();
++    }
++    const stacks = readGroupStacks(group);
++    const fallbackLabel = this.defaultStackLabel || DEFAULT_STACK_LABEL;
++    const raw = stacks.map(stack => ({
++      stack,
++      base: stack.label || "",
++      unnamed: !stack.label,
++      icon: stack.icon || "",
++      color: stack.color || "blue",
++      tabCount: getTabsForStack(group, stack.id).length,
++    }));
++
++    const unnamedByVisual = new Map();
++    for (const item of raw) {
++      if (!item.unnamed) {
++        continue;
++      }
++      const key = `${item.icon || "dot"}|${item.color}`;
++      if (!unnamedByVisual.has(key)) {
++        unnamedByVisual.set(key, []);
++      }
++      unnamedByVisual.get(key).push(item);
++    }
++    const numbers = new Map();
++    for (const items of unnamedByVisual.values()) {
++      if (items.length < 2) {
++        continue;
++      }
++      items.forEach((item, index) => numbers.set(item.stack.id, index + 1));
++    }
++
++    const infos = new Map();
++    for (const item of raw) {
++      let label = item.base;
++      if (item.unnamed) {
++        const number = numbers.get(item.stack.id) || 0;
++        label = number ? `${fallbackLabel} ${number}` : fallbackLabel;
++      }
++      infos.set(item.stack.id, {
++        ...item,
++        label,
++        numbered: numbers.has(item.stack.id),
++      });
++    }
++    return infos;
++  }
++
++  getStackMenuInfo(group, stack) {
++    if (!stack?.id) {
++      return null;
++    }
++    return this.getStackMenuInfoMap(group).get(stack.id) || null;
++  }
++
++  getStackDisplayLabel(group, stack) {
++    return (
++      this.getStackMenuInfo(group, stack)?.label ||
++      stack?.label ||
++      this.defaultStackLabel ||
++      DEFAULT_STACK_LABEL
++    );
++  }
++
+   async #formatL10nValue(id, fallback, args = undefined) {
+     try {
+       const value = args
+@@ -2900,6 +3115,11 @@ class PersonalTabGroupsManager {
+         "personal-stacks-default-name",
+         DEFAULT_STACK_LABEL
+       );
++      this.unnamedGroupLabel = await this.#formatL10nValue(
++        "personal-groups-unnamed",
++        "Unnamed group"
++      );
++      await this.#refreshGroupMenuLabelCache();
+       this.ui?.scheduleUpdate();
+     }, 150);
+   }
+@@ -2917,9 +3137,14 @@ class PersonalTabGroupsManager {
+       "personal-stacks-default-name",
+       DEFAULT_STACK_LABEL
+     );
++    this.unnamedGroupLabel = await this.#formatL10nValue(
++      "personal-groups-unnamed",
++      "Unnamed group"
++    );
+     this.privateTabs = new PersonalPrivateTabs(this);
+     this.privateTabs.prepareRestore();
+     this.#normalizeGroups();
++    await this.#refreshGroupMenuLabelCache();
+     this.#purgeNativeGroupHistory();
+     this.#attachNativeGroupsObserver();
+     this.ui = new PersonalGroupsUI(this);
+@@ -3601,6 +3826,7 @@ class PersonalTabGroupsManager {
+       } else {
+         this.ui?.scheduleUpdate();
+       }
++      this.#scheduleGroupMenuLabelCacheRefresh();
+     });
+   }
+ 
+@@ -3621,6 +3847,7 @@ class PersonalTabGroupsManager {
+         this.#createDefaultGroup();
+       }
+     }
++    this.#scheduleGroupMenuLabelCacheRefresh();
+     this.ui?.scheduleUpdate();
+   }
+ 
+@@ -4644,6 +4871,8 @@ class PersonalTabGroupsManager {
+     ) {
+       group.removeAttribute(PERSONAL_CONTAINER_AUTO_LABEL);
+     }
++    this._groupMenuLabelCache.delete(group.id);
++    this.#scheduleGroupMenuLabelCacheRefresh();
+     this.sync?.notifyLocalChange();
+     this.ui?.scheduleUpdate();
+   }
+@@ -4866,28 +5095,13 @@ class PersonalTabGroupsManager {
+     if (tabs.length) {
+       await this.addTabsToGroup(tabs, target);
+     }
+-    this.suppressEvents++;
+-    this.switching = true;
+-    try {
+-      if (group.isConnected) {
+-        this.#removeGroupNode(group);
+-      }
+-      if (this.activeGroup === group) {
+-        this.activeGroup = null;
+-        this.lastTabByGroup.delete(group.id);
+-      }
+-    } catch (error) {
+-      console.error("PersonalTabGroups: cannot move tabs", error);
+-    } finally {
+-      this.suppressEvents--;
+-      this.switching = false;
+-    }
+-    this.sync?.notifyLocalChange();
+-    if (wasActive) {
++    // Keep the source group (including the main/home group): moving its tabs
++    // must leave it in place, empty if every tab was moved.
++    if (wasActive && this.activeGroup === group && target?.isConnected) {
+       this.activateGroup(target);
+-    } else {
+-      this.ui?.scheduleUpdate();
+     }
++    this.sync?.notifyLocalChange();
++    this.ui?.scheduleUpdate();
+   }
+ 
+   isGroupAllowedTarget(group) {
+@@ -4925,7 +5139,10 @@ class PersonalTabGroupsManager {
+     this.ui?.scheduleUpdate();
+   }
+ 
+-  async deleteGroup(group) {
++  async deleteGroup(
++    group,
++    { closeTabs = true, targetGroup = null } = {}
++  ) {
+     if (!group?.isConnected || this.isDefaultGroup(group)) {
+       return false;
+     }
+@@ -4938,6 +5155,70 @@ class PersonalTabGroupsManager {
+       ) || null;
+     const fallbackGroup =
+       mainGroup || this.groups.find(item => item !== group) || null;
++    const wasActive = group === this.activeGroup;
++
++    if (!closeTabs) {
++      const target =
++        targetGroup?.isConnected && targetGroup !== group
++          ? targetGroup
++          : fallbackGroup;
++      if (!target?.isConnected) {
++        return false;
++      }
++      let canceled = false;
++      const tabs = [...group.tabs];
++      this.suppressEvents++;
++      this.switching = true;
++      try {
++        if (tabs.length) {
++          await this.addTabsToGroup(tabs, target);
++        }
++        // Move any remaining connected tabs (for example tabs skipped by the
++        // container-aware mover) so removing the group node never drops them.
++        const remaining = [...group.tabs].filter(
++          tab => tab?.isConnected && !tab.closing
++        );
++        if (remaining.length) {
++          try {
++            target.addTabs(remaining);
++          } catch (error) {
++            console.error("PersonalTabGroups: cannot move remaining tabs", error);
++          }
++        }
++        if (group.isConnected && group.tabs.length) {
++          canceled = true;
++        } else {
++          if (group.isConnected) {
++            this.#removeGroupNode(group);
++          }
++          if (this.activeGroup === group) {
++            this.activeGroup = null;
++          }
++          this.lastTabByGroup.delete(group.id);
++        }
++      } catch (error) {
++        console.error("PersonalTabGroups: cannot delete group", error);
++      } finally {
++        this.suppressEvents--;
++        this.switching = false;
++      }
++      if (canceled) {
++        this.ui?.scheduleUpdate();
++        return false;
++      }
++      const orphans = this.#getOrphanTabs();
++      if (orphans.length) {
++        this.#adoptTabsInto(target, orphans);
++      }
++      if ((wasActive || !this.activeGroup?.isConnected) && target?.isConnected) {
++        this.activateGroup(target);
++      } else {
++        this.ui?.scheduleUpdate();
++      }
++      this.sync?.notifyLocalChange();
++      return true;
++    }
++
+     let canceled = false;
+     this.suppressEvents++;
+     this.switching = true;
+@@ -4969,7 +5250,7 @@ class PersonalTabGroupsManager {
+     }
+     if (canceled) {
+       this.ui?.scheduleUpdate();
+-      return;
++      return false;
+     }
+ 
+     const orphans = this.#getOrphanTabs();
+@@ -4999,6 +5280,7 @@ class PersonalTabGroupsManager {
+     }
+     this.sync?.notifyLocalChange();
+     this.ui?.scheduleUpdate();
++    return true;
+   }
+ 
+   removeGroupNodeForSync(group) {
+diff --git a/browser/components/tabbrowser/content/tab-context-menu.js b/browser/components/tabbrowser/content/tab-context-menu.js
+index 7b3df7310071..d7ff3fbfe6c0 100644
+--- a/browser/components/tabbrowser/content/tab-context-menu.js
++++ b/browser/components/tabbrowser/content/tab-context-menu.js
+@@ -1301,8 +1301,15 @@ var TabContextMenu = {
+     let item = document.createXULElement("menuitem");
+     item.setAttribute("tab-group-id", group.id);
+ 
++    const personal =
++      !isSaved
++        ? gBrowser.ownerDocument?.defaultView?.PersonalTabGroups ||
++          globalThis.PersonalTabGroups
++        : null;
++    const personalInfo = personal?.getGroupMenuInfo?.(group) || null;
++
+     // Open groups have labels, and saved groups have names
+-    let label = group.label ?? group.name;
++    let label = personalInfo?.label ?? group.label ?? group.name;
+     if (label) {
+       item.setAttribute("label", label);
+     } else {
+@@ -1310,6 +1317,20 @@ var TabContextMenu = {
+     }
+ 
+     item.classList.add("menuitem-iconic", "tab-group-icon");
++    if (personalInfo) {
++      item.classList.add("personal-group-menu-item");
++      item.dataset.personalGroupId = group.id;
++      if (personalInfo.icon === "home") {
++        item.dataset.personalIcon = "home";
++      } else if (personalInfo.icon) {
++        item.dataset.personalIcon = personalInfo.icon;
++        item.classList.add(`identity-icon-${personalInfo.icon}`);
++      }
++      if (personalInfo.isContainer) {
++        item.dataset.personalContainer = personalInfo.containerName || "true";
++      }
++      item.dataset.personalColor = personalInfo.color;
++    }
+     if (isSaved) {
+       item.classList.add("tab-group-icon-closed");
+     }
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index e2e54c8e98f2..bed69726ab33 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -1,15 +1,17 @@
+ ## Personal browser: Yandex-style tab groups
+ 
+ personal-groups-default-name = Main
++personal-groups-unnamed = Unnamed group
++personal-groups-menu-container = { $name } (container “{ $container }”)
+ personal-groups-list-header = Tab groups
+ personal-groups-new-group = + New tab group
+ personal-groups-new-name = Group { $number }
+-personal-groups-move-title = Move tabs to…
++personal-groups-move-title = Move tabs to group…
+ personal-groups-move-empty = No other groups
+ personal-groups-move-cancel = Cancel
+ personal-groups-menu-move-left = Move group left
+ personal-groups-menu-move-right = Move group right
+-personal-groups-menu-move = Move tabs to…
++personal-groups-menu-move = Move tabs to group…
+ personal-groups-menu-freeze = Suspend group
+ personal-groups-menu-restore = Restore group
+ personal-groups-menu-no-suspend = Do not suspend group
+@@ -42,8 +44,13 @@ personal-groups-bookmarks-default = Bookmarks toolbar (default)
+ personal-groups-bookmarks-unavailable-option = Unavailable folder
+ personal-groups-bookmarks-unavailable = Selected folder is unavailable on this device — using the default bookmarks toolbar
+ personal-groups-dialog-close = Close
+-personal-groups-dialog-delete-title = Delete group?
+-personal-groups-dialog-delete-message = Delete group “{ $name }”? All tabs in this group will be closed.
++personal-groups-dialog-delete-title = Delete group “{ $name }”?
++personal-groups-dialog-delete-message = Group “{ $name }” has { $tabCount } open tabs. What should happen to them?
++personal-groups-dialog-delete-empty-title = Delete empty group?
++personal-groups-dialog-delete-empty-message = Delete empty group “{ $name }”?
++personal-groups-dialog-delete-move-label = Move tabs to
++personal-groups-dialog-delete-leave = Leave tabs and delete group
++personal-groups-dialog-delete-close = Close tabs and delete group
+ personal-groups-dialog-delete-confirm = Delete group
+ personal-groups-dialog-close-tabs-title = Close group tabs?
+ personal-groups-dialog-close-tabs-message = Close all tabs in “{ $name }” ({ $tabCount })? The group itself will remain.
+@@ -707,6 +714,8 @@ personal-stack-tab-context-create =
+     .label = Put in folder…
+ personal-stack-tab-context-add-tab =
+     .label = New tab in folder “{ $name }”
++personal-stack-tab-context-add-tab-unnamed =
++    .label = New tab in current folder
+ personal-stack-tab-context-move =
+     .label = Move to folder
+ personal-stack-tab-context-remove =
+@@ -735,8 +744,8 @@ personal-stacks-icon-star =
+ personal-stacks-icon-trash =
+     .title = Trash
+     .aria-label = Trash
+-personal-stacks-menu-move = Move folder to…
+-personal-stacks-move-title = Move folder to…
++personal-stacks-menu-move = Move folder to group…
++personal-stacks-move-title = Move folder to group…
+ personal-stacks-menu-create = Create folder
+ personal-stacks-menu-delete = Delete folder
+ personal-stacks-dialog-delete-title = Delete folder “{ $name }”?

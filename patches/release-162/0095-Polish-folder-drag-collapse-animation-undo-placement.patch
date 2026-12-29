@@ -1,7 +1,7 @@
 From f140c0be48244e3e9c35d77fcbce99e15970832d Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Wed, 23 Dec 2026 23:28:07 +0300
-Subject: [PATCH 095/164] Polish folder drag, collapse animation, undo
+Subject: [PATCH 095/165] Polish folder drag, collapse animation, undo
  placement and folder dialogs
 
 ---

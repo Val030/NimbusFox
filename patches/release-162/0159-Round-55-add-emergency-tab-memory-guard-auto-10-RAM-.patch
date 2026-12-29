@@ -1,7 +1,7 @@
 From 9cc72d5310b5283b0c7d3cae355f8fc8d0297ca3 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Tue, 29 Dec 2026 00:48:43 +0300
-Subject: [PATCH 159/164] Round 55: add emergency tab memory guard (auto 10%
+Subject: [PATCH 159/165] Round 55: add emergency tab memory guard (auto 10%
  RAM, custom up to 90%, settings widget, en-US/ru strings)
 
 ---

@@ -1,7 +1,7 @@
 From d6eedcf5fdead4eed553710740413a87ba83e09e Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Wed, 23 Dec 2026 18:40:58 +0300
-Subject: [PATCH 092/164] Fix tab drag boundaries, folder block drag and native
+Subject: [PATCH 092/165] Fix tab drag boundaries, folder block drag and native
  toolbar menu
 
 ---

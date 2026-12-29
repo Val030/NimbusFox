@@ -1,7 +1,7 @@
 From 54768a7e709794f96cccc7b05b175ecaaa9b2994 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Mon, 28 Dec 2026 01:06:22 +0300
-Subject: [PATCH 144/164] Enlarge custom browser icons to fill icon canvas like
+Subject: [PATCH 144/165] Enlarge custom browser icons to fill icon canvas like
  default
 
 ---

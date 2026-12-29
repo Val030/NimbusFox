@@ -1,7 +1,7 @@
 From fa0bcee4f04b4a54fa045fcbd88e6ef2a5ea0a32 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 27 Dec 2026 23:00:20 +0300
-Subject: [PATCH 142/164] Remove browser icon bonus gating, rename Pride to
+Subject: [PATCH 142/165] Remove browser icon bonus gating, rename Pride to
  Neon
 
 ---

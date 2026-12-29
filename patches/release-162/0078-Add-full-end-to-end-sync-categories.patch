@@ -1,7 +1,7 @@
 From e10d5b982e383f6c6d7db420b0407fa7cc1dcb27 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Tue, 22 Dec 2026 00:20:43 +0300
-Subject: [PATCH 078/164] Add full end-to-end sync categories
+Subject: [PATCH 078/165] Add full end-to-end sync categories
 
 Sync bookmarks, passwords, history, addresses, payment cards, prefs and add-ons/themes (extensions install from AMO) through the existing Yandex.Disk E2E vault. Shard category records by id with per-category HKDF keys, LWW clocks and tombstones, keep encrypted category shadows in the profile, extend group/tab sync with panel pinning and suspended tab state (scroll/video), and add per-category toggles/status in Sync settings.
 ---
