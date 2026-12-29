@@ -1,7 +1,7 @@
 From 73a0220e017b73972a8ced77acc0efbcc4ccccee Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 20 Dec 2026 23:48:01 +0300
-Subject: [PATCH 068/158] Harden group presentation, pinned order and sync
+Subject: [PATCH 068/161] Harden group presentation, pinned order and sync
  non-tab URLs
 
 ---

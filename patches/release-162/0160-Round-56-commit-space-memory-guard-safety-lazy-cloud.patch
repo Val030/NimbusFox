@@ -1,0 +1,352 @@
+From d2849e4ddb16d3a429379fc85035ce4b0144d063 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 29 Dec 2026 13:21:17 +0300
+Subject: [PATCH 160/161] Round 56: commit-space memory guard safety, lazy
+ cloud tab restore, slider visibility fix
+
+---
+ .../personal/content/personal-sync-groups.mjs |  25 +++-
+ .../content/personal-tab-suspension-data.mjs  |  17 +++
+ .../content/personal-tab-suspension.mjs       | 128 ++++++++++++++++--
+ .../nimbus-fox-memory-guard.css               |   4 +
+ .../nimbus-fox-memory-guard.mjs               |   2 +-
+ browser/locales/en-US/browser/personal.ftl    |   2 +-
+ 6 files changed, 167 insertions(+), 11 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 58fcd723d7cd..7000d5761275 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -596,6 +596,17 @@ function removeTabQuietly(tab) {
+   }
+ }
+ 
++function yieldToMainThread() {
++  return new Promise(resolve => {
++    const win = gBrowser?.ownerGlobal;
++    if (win?.setTimeout) {
++      win.setTimeout(resolve, 0);
++    } else {
++      resolve();
++    }
++  });
++}
++
+ function removeCloudGroup(manager, group) {
+   if (!group?.isConnected) {
+     return;
+@@ -662,6 +673,7 @@ async function reconcileGroupTabs(manager, group, record) {
+     }
+   }
+   const orderedEntries = [];
++  let processedSinceYield = 0;
+   for (const entry of desired) {
+     const { syncId, url, pinned } = entry;
+     const containerSyncId = String(
+@@ -696,13 +708,19 @@ async function reconcileGroupTabs(manager, group, record) {
+     if (!tab) {
+       let created = null;
+       const wantSuspended = Boolean(entry.suspended) && Boolean(url);
++      // Cloud restore of large groups must not eagerly load thousands of
++      // pages: unsuspended tabs are restored as normal lazy/pending tabs
++      // (they load when selected), suspended ones keep the personal
++      // placeholder. The cloud `suspended` flag itself stays intact.
++      const lazyRestore =
++        Boolean(url) && url !== "about:blank" && url !== "about:opentabs";
+       try {
+         const options = {
+           inBackground: true,
+           tabGroup: group,
+           userContextId: desiredContainerId || 0,
+         };
+-        if (wantSuspended) {
++        if (lazyRestore) {
+           options.createLazyBrowser = true;
+           options.lazyTabTitle = entry.suspendedTitle || url;
+         }
+@@ -847,6 +865,10 @@ async function reconcileGroupTabs(manager, group, record) {
+       }
+     }
+     orderedEntries.push({ entry, tab });
++    if (++processedSinceYield >= 25) {
++      processedSinceYield = 0;
++      await yieldToMainThread();
++    }
+   }
+ 
+   for (const [syncId, tab] of [...localById.entries()]) {
+@@ -1143,6 +1165,7 @@ export async function applyMergedWorld({ manager, mergedGroups }) {
+         continue;
+       }
+       await reconcileGroupTabs(manager, group, record);
++      await yieldToMainThread();
+     }
+     const orderedGroups = entries
+       .filter(
+diff --git a/browser/components/personal/content/personal-tab-suspension-data.mjs b/browser/components/personal/content/personal-tab-suspension-data.mjs
+index 0209528c7d92..317614002d74 100644
+--- a/browser/components/personal/content/personal-tab-suspension-data.mjs
++++ b/browser/components/personal/content/personal-tab-suspension-data.mjs
+@@ -104,6 +104,11 @@ export const TAB_SUSPEND_MEMORY_GUARD_AUTO_RATIO = 0.1;
+ export const TAB_SUSPEND_MEMORY_GUARD_AUTO_MIN_MB = 1024;
+ export const TAB_SUSPEND_MEMORY_GUARD_CUSTOM_MAX_RATIO = 0.9;
+ export const TAB_SUSPEND_MEMORY_GUARD_MIN_INACTIVE_MS = 15000;
++// Internal safety net: trigger the guard when available commit space (RAM +
++// pagefile) gets low, even if physical memory still looks fine. Not exposed
++// in the UI: it applies to both Auto and Custom modes.
++export const TAB_SUSPEND_MEMORY_GUARD_COMMIT_MIN_MB = 1536;
++export const TAB_SUSPEND_MEMORY_GUARD_COMMIT_RATIO = 0.05;
+ 
+ const BYTES_PER_MIB = 1024 * 1024;
+ 
+@@ -163,3 +168,15 @@ export function getMemoryGuardThresholdMb(totalBytes, mode, customMb) {
+   }
+   return getMemoryGuardAutoThresholdMb(totalBytes);
+ }
++
++export function getMemoryGuardCommitThresholdBytes(commitLimitBytes) {
++  const minBytes = TAB_SUSPEND_MEMORY_GUARD_COMMIT_MIN_MB * BYTES_PER_MIB;
++  const limit = Number(commitLimitBytes);
++  if (!Number.isFinite(limit) || limit <= 0) {
++    return minBytes;
++  }
++  return Math.max(
++    minBytes,
++    Math.round(limit * TAB_SUSPEND_MEMORY_GUARD_COMMIT_RATIO)
++  );
++}
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index cfb0b5b7535c..00760626aaf7 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -12,6 +12,7 @@ import {
+   clearSuspendedTabData,
+   DEFAULT_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_MB,
+   DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS,
++  getMemoryGuardCommitThresholdBytes,
+   getMemoryGuardThresholdMb,
+   getSuspendedTabTitle,
+   getSuspendedTabURL,
+@@ -53,6 +54,55 @@ ChromeUtils.defineESModuleGetters(lazy, {
+   webrtcUI: "resource:///modules/webrtcUI.sys.mjs",
+ });
+ 
++ChromeUtils.defineLazyGetter(lazy, "winMemoryStatus", () => {
++  if (Services.appinfo.OS !== "WINNT") {
++    return null;
++  }
++  try {
++    const { ctypes } = ChromeUtils.importESModule(
++      "resource://gre/modules/ctypes.sys.mjs"
++    );
++    const MEMORYSTATUSEX = new ctypes.StructType("MEMORYSTATUSEX", [
++      { dwLength: ctypes.uint32_t },
++      { dwMemoryLoad: ctypes.uint32_t },
++      { ullTotalPhys: ctypes.uint64_t },
++      { ullAvailPhys: ctypes.uint64_t },
++      { ullTotalPageFile: ctypes.uint64_t },
++      { ullAvailPageFile: ctypes.uint64_t },
++      { ullTotalVirtual: ctypes.uint64_t },
++      { ullAvailVirtual: ctypes.uint64_t },
++      { ullAvailExtendedVirtual: ctypes.uint64_t },
++    ]);
++    const kernel32 = ctypes.open("kernel32.dll");
++    const GlobalMemoryStatusEx = kernel32.declare(
++      "GlobalMemoryStatusEx",
++      ctypes.winapi_abi,
++      ctypes.int32_t,
++      MEMORYSTATUSEX.ptr
++    );
++    const status = new MEMORYSTATUSEX();
++    status.dwLength = MEMORYSTATUSEX.size;
++    const readU64 = value => Number(String(value));
++    return () => {
++      try {
++        if (!GlobalMemoryStatusEx(status.address())) {
++          return null;
++        }
++        return {
++          totalBytes: readU64(status.ullTotalPhys),
++          availableBytes: readU64(status.ullAvailPhys),
++          commitLimitBytes: readU64(status.ullTotalPageFile),
++          availableCommitBytes: readU64(status.ullAvailPageFile),
++        };
++      } catch (error) {
++        return null;
++      }
++    };
++  } catch (error) {
++    return null;
++  }
++});
++
+ export {
+   ATTR_TAB_SUSPENDED,
+   normalizeTabSuspendTimeout,
+@@ -1911,14 +1961,35 @@ export class PersonalTabSuspensionManager {
+   _readSystemMemory() {
+     try {
+       const utils = Cc["@mozilla.org/ml-utils;1"].getService(Ci.nsIMLUtils);
+-      const totalBytes = Number(utils.totalPhysicalMemory);
+-      const availableBytes = Number(utils.availablePhysicalMemory);
++      let totalBytes = Number(utils.totalPhysicalMemory);
++      let availableBytes = Number(utils.availablePhysicalMemory);
++      let commitLimitBytes = null;
++      let availableCommitBytes = null;
++      if (Services.appinfo.OS === "WINNT") {
++        try {
++          const status = lazy.winMemoryStatus?.();
++          if (status) {
++            if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
++              totalBytes = status.totalBytes;
++            }
++            if (!Number.isFinite(availableBytes)) {
++              availableBytes = status.availableBytes;
++            }
++            commitLimitBytes = status.commitLimitBytes;
++            availableCommitBytes = status.availableCommitBytes;
++          }
++        } catch (error) {
++          // Commit-space safety is best-effort; physical memory still works.
++        }
++      }
+       if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+         return null;
+       }
+       return {
+         totalBytes,
+         availableBytes: Number.isFinite(availableBytes) ? availableBytes : 0,
++        commitLimitBytes,
++        availableCommitBytes,
+       };
+     } catch (error) {
+       return null;
+@@ -1990,6 +2061,20 @@ export class PersonalTabSuspensionManager {
+     }
+     const totalBytes = Number(memory.totalBytes);
+     const availableBytes = Math.max(0, Number(memory.availableBytes) || 0);
++    const commitKnown =
++      memory.availableCommitBytes !== null &&
++      memory.availableCommitBytes !== undefined &&
++      Number.isFinite(Number(memory.availableCommitBytes));
++    const availableCommitBytes = commitKnown
++      ? Math.max(0, Number(memory.availableCommitBytes))
++      : null;
++    const commitLimitBytes = Number(memory.commitLimitBytes);
++    const commitThresholdBytes = commitKnown
++      ? getMemoryGuardCommitThresholdBytes(commitLimitBytes)
++      : 0;
++    const commitStopBytes = commitKnown
++      ? Math.round(commitThresholdBytes * MEMORY_GUARD_STOP_RATIO)
++      : 0;
+     const mode = this.memoryGuardMode;
+     const customMb = this.memoryGuardCustomThresholdMb;
+     const thresholdMb = getMemoryGuardThresholdMb(totalBytes, mode, customMb);
+@@ -1998,15 +2083,25 @@ export class PersonalTabSuspensionManager {
+     const pressureActive = now < this._memoryGuardPressureUntil;
+     const belowTrigger = availableBytes < thresholdBytes;
+     const belowStop = availableBytes < stopBytes;
++    const commitLow = commitKnown && availableCommitBytes < commitThresholdBytes;
++    const commitBelowStop =
++      commitKnown && availableCommitBytes < commitStopBytes;
+     const continueActive =
+-      this._memoryGuardActive && (belowStop || pressureActive);
++      this._memoryGuardActive &&
++      (belowStop || commitBelowStop || pressureActive);
+     const info = {
+       thresholdMb,
+       availableMb: Math.floor(availableBytes / BYTES_PER_MIB),
+       totalMb: Math.floor(totalBytes / BYTES_PER_MIB),
++      commitAvailableMb: commitKnown
++        ? Math.floor(availableCommitBytes / BYTES_PER_MIB)
++        : null,
++      commitThresholdMb: commitKnown
++        ? Math.ceil(commitThresholdBytes / BYTES_PER_MIB)
++        : null,
+       mode,
+     };
+-    if (!belowTrigger && !pressureActive && !continueActive) {
++    if (!belowTrigger && !commitLow && !pressureActive && !continueActive) {
+       this._memoryGuardActive = false;
+       return {
+         triggered: false,
+@@ -2058,17 +2153,34 @@ export class PersonalTabSuspensionManager {
+           );
+           if (!memoryOverride && !pressureActive) {
+             const current = this._readSystemMemory();
+-            if (current && Number(current.availableBytes) >= stopBytes) {
+-              break;
++            if (current) {
++              const physicalOk = Number(current.availableBytes) >= stopBytes;
++              const currentCommit = current.availableCommitBytes;
++              const currentCommitKnown =
++                currentCommit !== null &&
++                currentCommit !== undefined &&
++                Number.isFinite(Number(currentCommit));
++              const commitOk =
++                !commitKnown || !currentCommitKnown
++                  ? true
++                  : Number(currentCommit) >= commitStopBytes;
++              if (physicalOk && commitOk) {
++                break;
++              }
+             }
+           }
+         }
+       }
++      let reason = "below-threshold";
++      if (!belowTrigger && pressureActive) {
++        reason = "pressure";
++      } else if (!belowTrigger && (commitLow || commitBelowStop)) {
++        reason = "low-commit";
++      }
+       return {
+         triggered: true,
+         frozen,
+-        reason:
+-          pressureActive && !belowTrigger ? "pressure" : "below-threshold",
++        reason,
+         ...info,
+       };
+     } finally {
+diff --git a/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.css b/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.css
+index d49036a6f995..9089ccc96d0a 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.css
++++ b/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.css
+@@ -9,6 +9,10 @@
+   margin-block-end: var(--space-medium);
+ }
+ 
++.memory-guard [hidden] {
++  display: none !important;
++}
++
+ .memory-guard.is-disabled {
+   opacity: var(--button-opacity-disabled, 0.5);
+ }
+diff --git a/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs b/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs
+index c4259db3f774..a1feb43b3c76 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs
+@@ -236,7 +236,7 @@ export class NimbusFoxMemoryGuard extends MozBaseInputElement {
+             max=${maxMb}
+             step=${TAB_SUSPEND_MEMORY_GUARD_STEP_MB}
+             .value=${String(this._customMb)}
+-            ?disabled=${disabled}
++            ?disabled=${disabled || !customMode}
+             aria-labelledby="memory-guard-threshold-label"
+             @input=${this.handleSliderInput}
+           />
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 43b3b9c21740..6112f77d14d2 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -245,7 +245,7 @@ personal-nimbusfox-tab-suspend-excluded-domains =
+ personal-nimbusfox-tab-suspend-memory-guard-heading = Emergency suspension
+ personal-nimbusfox-tab-suspend-memory-guard-enabled =
+     .label = Emergency tab suspension
+-    .description = Freezes inactive tabs when free RAM runs low to prevent the browser from crashing. Off by default; the timer and shared rules below work as usual.
++    .description = Freezes inactive tabs when free RAM or virtual memory runs low to prevent the browser from crashing. Off by default; the timer and shared rules below work as usual.
+ personal-tab-suspend-memory-guard-mode-auto = Auto — freeze inactive tabs when free RAM is below { $threshold } (10% of { $total })
+ personal-tab-suspend-memory-guard-mode-custom = Custom — freeze when free RAM is below the selected threshold ({ $min }–{ $max })
+ personal-tab-suspend-memory-guard-threshold = Free RAM threshold

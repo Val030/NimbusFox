@@ -1,7 +1,7 @@
 From b7489a43874168418e8f5028a46f87202ecd3ba9 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Fri, 18 Dec 2026 21:23:05 +0300
-Subject: [PATCH 034/158] Add container-bound groups, private tabs and synced
+Subject: [PATCH 034/161] Add container-bound groups, private tabs and synced
  group order
 
 ---

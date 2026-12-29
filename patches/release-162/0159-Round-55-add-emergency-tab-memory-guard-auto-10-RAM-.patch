@@ -1,0 +1,1029 @@
+From 9cc72d5310b5283b0c7d3cae355f8fc8d0297ca3 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 29 Dec 2026 00:48:43 +0300
+Subject: [PATCH 159/161] Round 55: add emergency tab memory guard (auto 10%
+ RAM, custom up to 90%, settings widget, en-US/ru strings)
+
+---
+ browser/app/profile/firefox.js                |   4 +
+ .../content/personal-tab-suspension-data.mjs  |  78 +++++
+ .../content/personal-tab-suspension.mjs       | 286 +++++++++++++++++-
+ .../preferences/config/nimbus-fox.mjs         |  38 +++
+ browser/components/preferences/jar.mn         |   2 +
+ .../nimbus-fox-memory-guard.css               | 139 +++++++++
+ .../nimbus-fox-memory-guard.mjs               | 257 ++++++++++++++++
+ browser/locales/en-US/browser/personal.ftl    |   8 +
+ 8 files changed, 808 insertions(+), 4 deletions(-)
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.css
+ create mode 100644 browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs
+
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index b91b35d183c5..24ac178440e4 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1241,6 +1241,10 @@ pref("browser.personal.tabs.suspend.keepYouTubeTime", true);
+ pref("browser.personal.tabs.suspend.protectForms", true);
+ pref("browser.personal.tabs.suspend.protectDownloads", true);
+ pref("browser.personal.tabs.suspend.excludedDomains", "");
++// Emergency memory guard: off by default; Auto mode targets 10% free RAM.
++pref("browser.personal.tabs.suspend.memoryGuard.enabled", false);
++pref("browser.personal.tabs.suspend.memoryGuard.mode", "auto");
++pref("browser.personal.tabs.suspend.memoryGuard.customThresholdMb", 1024);
+ 
+ // Personal browser: native mouse gestures.
+ pref("browser.personal.gestures.enabled", true);
+diff --git a/browser/components/personal/content/personal-tab-suspension-data.mjs b/browser/components/personal/content/personal-tab-suspension-data.mjs
+index 07adae0f6c97..0209528c7d92 100644
+--- a/browser/components/personal/content/personal-tab-suspension-data.mjs
++++ b/browser/components/personal/content/personal-tab-suspension-data.mjs
+@@ -27,6 +27,12 @@ export const PREF_TAB_SUSPEND_PROTECT_DOWNLOADS =
+   "browser.personal.tabs.suspend.protectDownloads";
+ export const PREF_TAB_SUSPEND_EXCLUDED_DOMAINS =
+   "browser.personal.tabs.suspend.excludedDomains";
++export const PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED =
++  "browser.personal.tabs.suspend.memoryGuard.enabled";
++export const PREF_TAB_SUSPEND_MEMORY_GUARD_MODE =
++  "browser.personal.tabs.suspend.memoryGuard.mode";
++export const PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB =
++  "browser.personal.tabs.suspend.memoryGuard.customThresholdMb";
+ 
+ export const ATTR_TAB_SUSPENDED = "personal-suspended";
+ export const ATTR_TAB_SUSPENDED_URL = "personal-suspended-url";
+@@ -85,3 +91,75 @@ export function normalizeTabSuspendTimeout(value) {
+     ? seconds
+     : DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS;
+ }
++
++// Emergency memory guard: freezes inactive tabs when available physical
++// memory drops below a threshold. Auto mode derives the threshold from the
++// installed RAM; Custom mode uses a user-selected value (up to 90% of RAM).
++export const TAB_SUSPEND_MEMORY_GUARD_MODES = ["auto", "custom"];
++export const DEFAULT_TAB_SUSPEND_MEMORY_GUARD_MODE = "auto";
++export const DEFAULT_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_MB = 1024;
++export const TAB_SUSPEND_MEMORY_GUARD_MIN_MB = 512;
++export const TAB_SUSPEND_MEMORY_GUARD_STEP_MB = 512;
++export const TAB_SUSPEND_MEMORY_GUARD_AUTO_RATIO = 0.1;
++export const TAB_SUSPEND_MEMORY_GUARD_AUTO_MIN_MB = 1024;
++export const TAB_SUSPEND_MEMORY_GUARD_CUSTOM_MAX_RATIO = 0.9;
++export const TAB_SUSPEND_MEMORY_GUARD_MIN_INACTIVE_MS = 15000;
++
++const BYTES_PER_MIB = 1024 * 1024;
++
++export function normalizeMemoryGuardMode(value) {
++  return value === "custom" ? "custom" : "auto";
++}
++
++export function memoryGuardTotalMb(totalBytes) {
++  const bytes = Number(totalBytes);
++  if (!Number.isFinite(bytes) || bytes <= 0) {
++    return 0;
++  }
++  return Math.floor(bytes / BYTES_PER_MIB);
++}
++
++export function getMemoryGuardAutoThresholdMb(totalBytes) {
++  const totalMb = memoryGuardTotalMb(totalBytes);
++  if (!totalMb) {
++    return TAB_SUSPEND_MEMORY_GUARD_AUTO_MIN_MB;
++  }
++  return Math.max(
++    TAB_SUSPEND_MEMORY_GUARD_AUTO_MIN_MB,
++    Math.round(totalMb * TAB_SUSPEND_MEMORY_GUARD_AUTO_RATIO)
++  );
++}
++
++export function getMemoryGuardSliderMaxMb(totalBytes) {
++  const totalMb = memoryGuardTotalMb(totalBytes);
++  if (!totalMb) {
++    return 4096;
++  }
++  const step = TAB_SUSPEND_MEMORY_GUARD_STEP_MB;
++  const raw = Math.floor(totalMb * TAB_SUSPEND_MEMORY_GUARD_CUSTOM_MAX_RATIO);
++  const snapped = Math.floor(raw / step) * step;
++  return Math.max(TAB_SUSPEND_MEMORY_GUARD_MIN_MB, snapped);
++}
++
++export function normalizeMemoryGuardCustomMb(value, totalBytes) {
++  const maxMb = getMemoryGuardSliderMaxMb(totalBytes);
++  const parsed = Number.parseInt(value, 10);
++  const fallback = Math.min(DEFAULT_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_MB, maxMb);
++  const mb = Number.isFinite(parsed) ? parsed : fallback;
++  const clamped = Math.min(
++    maxMb,
++    Math.max(TAB_SUSPEND_MEMORY_GUARD_MIN_MB, mb)
++  );
++  const step = TAB_SUSPEND_MEMORY_GUARD_STEP_MB;
++  return Math.max(
++    TAB_SUSPEND_MEMORY_GUARD_MIN_MB,
++    Math.min(maxMb, Math.round(clamped / step) * step)
++  );
++}
++
++export function getMemoryGuardThresholdMb(totalBytes, mode, customMb) {
++  if (normalizeMemoryGuardMode(mode) === "custom") {
++    return normalizeMemoryGuardCustomMb(customMb, totalBytes);
++  }
++  return getMemoryGuardAutoThresholdMb(totalBytes);
++}
+diff --git a/browser/components/personal/content/personal-tab-suspension.mjs b/browser/components/personal/content/personal-tab-suspension.mjs
+index eb8e41e1aa44..cfb0b5b7535c 100644
+--- a/browser/components/personal/content/personal-tab-suspension.mjs
++++ b/browser/components/personal/content/personal-tab-suspension.mjs
+@@ -10,9 +10,12 @@ import {
+   ATTR_TAB_SUSPENDED_TITLE,
+   ATTR_TAB_SUSPENDED_URL,
+   clearSuspendedTabData,
++  DEFAULT_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_MB,
+   DEFAULT_TAB_SUSPEND_TIMEOUT_SECONDS,
++  getMemoryGuardThresholdMb,
+   getSuspendedTabTitle,
+   getSuspendedTabURL,
++  normalizeMemoryGuardMode,
+   normalizeTabSuspendTimeout,
+   PREF_TAB_SUSPEND_ALLOW_ACTIVE,
+   PREF_TAB_SUSPEND_ALLOW_AUDIO,
+@@ -21,6 +24,9 @@ import {
+   PREF_TAB_SUSPEND_EXCLUDED_DOMAINS,
+   PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
+   PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
++  PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
++  PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
++  PREF_TAB_SUSPEND_MEMORY_GUARD_MODE,
+   PREF_TAB_SUSPEND_PROTECT_DOWNLOADS,
+   PREF_TAB_SUSPEND_PROTECT_FORMS,
+   PREF_TAB_SUSPEND_PROTECT_PINNED_LEGACY,
+@@ -28,6 +34,7 @@ import {
+   PREF_TAB_SUSPEND_TIMEOUT_MINUTES_LEGACY,
+   PREF_TAB_SUSPEND_TIMEOUT_SECONDS,
+   setSuspendedTabData,
++  TAB_SUSPEND_MEMORY_GUARD_MIN_INACTIVE_MS,
+ } from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
+ import { TabDownloadGuard } from "chrome://browser/content/personal/personal-tab-suspension-downloads.mjs";
+ import { PersonalSuspendExclusionsPopup } from "chrome://browser/content/personal/personal-tab-suspension-popup.mjs";
+@@ -63,6 +70,14 @@ export {
+ };
+ 
+ const SCAN_INTERVAL_MS = 5_000;
++const MEMORY_GUARD_BATCH_LIMIT = 100;
++const MEMORY_GUARD_MINI_BATCH = 20;
++const MEMORY_GUARD_MINI_PAUSE_MS = 150;
++const MEMORY_GUARD_STOP_RATIO = 1.25;
++const MEMORY_GUARD_PRESSURE_WINDOW_MS = 15_000;
++const MEMORY_GUARD_STATE_TIMEOUT_MS = 80;
++const MEMORY_GUARD_FLUSH_TIMEOUT_MS = 80;
++const BYTES_PER_MIB = 1024 * 1024;
+ const TAB_MENU_ID = "tabContextMenu";
+ const SUSPEND_MENU_ID = "context_personalSuspendTab";
+ const NATIVE_UNLOAD_MENU_ID = "context_unloadTab";
+@@ -111,6 +126,11 @@ export class PersonalTabSuspensionManager {
+     this._onSplitViewChanged = null;
+     this._onPrefChanged = null;
+     this._onUnload = null;
++    this._memoryGuardObserver = null;
++    this._memoryGuardBusy = false;
++    this._memoryGuardActive = false;
++    this._memoryGuardPressureUntil = 0;
++    this._memoryGuardDestroyed = false;
+     this._placeholder = null;
+     this._placeholderTitle = null;
+     this._placeholderUrl = null;
+@@ -208,6 +228,38 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
++  get memoryGuardEnabled() {
++    try {
++      return Services.prefs.getBoolPref(
++        PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
++        false
++      );
++    } catch (error) {
++      return false;
++    }
++  }
++
++  get memoryGuardMode() {
++    try {
++      return normalizeMemoryGuardMode(
++        Services.prefs.getStringPref(PREF_TAB_SUSPEND_MEMORY_GUARD_MODE, "auto")
++      );
++    } catch (error) {
++      return "auto";
++    }
++  }
++
++  get memoryGuardCustomThresholdMb() {
++    try {
++      return Services.prefs.getIntPref(
++        PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
++        DEFAULT_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_MB
++      );
++    } catch (error) {
++      return DEFAULT_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_MB;
++    }
++  }
++
+   get keepSuspendedOnSelect() {
+     try {
+       return Services.prefs.getBoolPref(
+@@ -502,8 +554,28 @@ export class PersonalTabSuspensionManager {
+       },
+     };
+     this.gBrowser.addTabsProgressListener(this._tabsProgressListener);
++    this._memoryGuardDestroyed = false;
++    this._memoryGuardBusy = false;
++    this._memoryGuardActive = false;
++    this._memoryGuardPressureUntil = 0;
++    this._memoryGuardObserver = (subject, topic, data) => {
++      if (
++        topic !== "memory-pressure" ||
++        data !== "low-memory" ||
++        !this.memoryGuardEnabled ||
++        this.win.closed ||
++        this._memoryGuardDestroyed
++      ) {
++        return;
++      }
++      this._memoryGuardPressureUntil =
++        Date.now() + MEMORY_GUARD_PRESSURE_WINDOW_MS;
++      this.runMemoryGuard().catch(() => {});
++    };
++    Services.obs.addObserver(this._memoryGuardObserver, "memory-pressure");
+     this._timer = this.win.setInterval(() => {
+-      this.suspendInactiveTabs();
++      Promise.resolve(this.suspendInactiveTabs()).catch(() => {});
++      this.runMemoryGuard().catch(() => {});
+     }, SCAN_INTERVAL_MS);
+     this._onUnload = () => this.destroy();
+     this.win.addEventListener("unload", this._onUnload, { once: true });
+@@ -694,6 +766,20 @@ export class PersonalTabSuspensionManager {
+       }
+       this._onPrefChanged = null;
+     }
++    this._memoryGuardDestroyed = true;
++    this._memoryGuardActive = false;
++    this._memoryGuardPressureUntil = 0;
++    if (this._memoryGuardObserver) {
++      try {
++        Services.obs.removeObserver(
++          this._memoryGuardObserver,
++          "memory-pressure"
++        );
++      } catch (error) {
++        // Observer may already be gone.
++      }
++      this._memoryGuardObserver = null;
++    }
+     this.win.removeEventListener("unload", this._onUnload);
+     for (const tab of [...this._panePlaceholders.keys()]) {
+       this.#removePanePlaceholder(tab);
+@@ -1369,6 +1455,22 @@ export class PersonalTabSuspensionManager {
+     }
+   }
+ 
++  #awaitWithTimeout(promise, timeoutMs) {
++    return new Promise(resolve => {
++      let settled = false;
++      const finish = () => {
++        if (settled) {
++          return;
++        }
++        settled = true;
++        this.win.clearTimeout(timer);
++        resolve();
++      };
++      const timer = this.win.setTimeout(finish, timeoutMs);
++      Promise.resolve(promise).then(finish, finish);
++    });
++  }
++
+   #getContextTriggerTab(popup) {
+     const trigger = popup?.triggerNode;
+     const triggerTab =
+@@ -1608,7 +1710,7 @@ export class PersonalTabSuspensionManager {
+     return true;
+   }
+ 
+-  async suspendTab(tab, { manual = false, exclude = [] } = {}) {
++  async suspendTab(tab, { manual = false, exclude = [], emergency = false } = {}) {
+     if (!this.canSuspendTab(tab, { manual, exclude })) {
+       return false;
+     }
+@@ -1618,7 +1720,10 @@ export class PersonalTabSuspensionManager {
+ 
+     let contentState = null;
+     if (this.keepYouTubeTime || this.restoreScroll) {
+-      contentState = await this.#collectTabState(tab);
++      contentState = await this.#collectTabState(
++        tab,
++        emergency ? MEMORY_GUARD_STATE_TIMEOUT_MS : ACTOR_QUERY_TIMEOUT_MS
++      );
+     }
+     if (
+       !tab.isConnected ||
+@@ -1643,7 +1748,12 @@ export class PersonalTabSuspensionManager {
+     }
+ 
+     try {
+-      await this.gBrowser.prepareDiscardBrowser(tab);
++      const prepare = this.gBrowser.prepareDiscardBrowser(tab);
++      if (emergency) {
++        await this.#awaitWithTimeout(prepare, MEMORY_GUARD_FLUSH_TIMEOUT_MS);
++      } else {
++        await prepare;
++      }
+     } catch (error) {
+       // Flushing tab state is best-effort; discardBrowser re-checks eligibility.
+     }
+@@ -1798,6 +1908,174 @@ export class PersonalTabSuspensionManager {
+     return this.suspendTab(tab, { manual: true });
+   }
+ 
++  _readSystemMemory() {
++    try {
++      const utils = Cc["@mozilla.org/ml-utils;1"].getService(Ci.nsIMLUtils);
++      const totalBytes = Number(utils.totalPhysicalMemory);
++      const availableBytes = Number(utils.availablePhysicalMemory);
++      if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
++        return null;
++      }
++      return {
++        totalBytes,
++        availableBytes: Number.isFinite(availableBytes) ? availableBytes : 0,
++      };
++    } catch (error) {
++      return null;
++    }
++  }
++
++  getMemoryGuardCandidates(now = Date.now()) {
++    const selectedTab = this.gBrowser?.selectedTab;
++    const activeGroup = selectedTab?.group || null;
++    const candidates = [];
++    for (const tab of this.gBrowser?.tabs || []) {
++      if (
++        !tab ||
++        tab.selected ||
++        tab.closing ||
++        !tab.isConnected ||
++        tab.hasAttribute(ATTR_TAB_SUSPENDED) ||
++        tab.hasAttribute("pending") ||
++        tab.hasAttribute("discarded")
++      ) {
++        continue;
++      }
++      if (
++        now - (tab.lastAccessed || 0) <
++        TAB_SUSPEND_MEMORY_GUARD_MIN_INACTIVE_MS
++      ) {
++        continue;
++      }
++      if (!this.canSuspendTab(tab, { manual: false })) {
++        continue;
++      }
++      const inInactiveGroup = Boolean(
++        activeGroup && tab.group && tab.group !== activeGroup
++      );
++      candidates.push({
++        tab,
++        priority: inInactiveGroup ? 0 : 1,
++        lastAccessed: tab.lastAccessed || 0,
++        index: tab._tPos ?? 0,
++      });
++    }
++    candidates.sort(
++      (a, b) =>
++        a.priority - b.priority ||
++        a.lastAccessed - b.lastAccessed ||
++        a.index - b.index
++    );
++    return candidates.map(item => item.tab);
++  }
++
++  async runMemoryGuard(now = Date.now(), memoryOverride = null) {
++    if (
++      !this.memoryGuardEnabled ||
++      this.win.closed ||
++      this._memoryGuardDestroyed
++    ) {
++      return { triggered: false, frozen: 0, reason: "disabled" };
++    }
++    if (this._memoryGuardBusy) {
++      return { triggered: false, frozen: 0, reason: "busy" };
++    }
++    const memory = memoryOverride || this._readSystemMemory();
++    if (
++      !memory ||
++      !Number.isFinite(Number(memory.totalBytes)) ||
++      Number(memory.totalBytes) <= 0
++    ) {
++      return { triggered: false, frozen: 0, reason: "no-memory" };
++    }
++    const totalBytes = Number(memory.totalBytes);
++    const availableBytes = Math.max(0, Number(memory.availableBytes) || 0);
++    const mode = this.memoryGuardMode;
++    const customMb = this.memoryGuardCustomThresholdMb;
++    const thresholdMb = getMemoryGuardThresholdMb(totalBytes, mode, customMb);
++    const thresholdBytes = thresholdMb * BYTES_PER_MIB;
++    const stopBytes = Math.round(thresholdBytes * MEMORY_GUARD_STOP_RATIO);
++    const pressureActive = now < this._memoryGuardPressureUntil;
++    const belowTrigger = availableBytes < thresholdBytes;
++    const belowStop = availableBytes < stopBytes;
++    const continueActive =
++      this._memoryGuardActive && (belowStop || pressureActive);
++    const info = {
++      thresholdMb,
++      availableMb: Math.floor(availableBytes / BYTES_PER_MIB),
++      totalMb: Math.floor(totalBytes / BYTES_PER_MIB),
++      mode,
++    };
++    if (!belowTrigger && !pressureActive && !continueActive) {
++      this._memoryGuardActive = false;
++      return {
++        triggered: false,
++        frozen: 0,
++        reason: "above-threshold",
++        ...info,
++      };
++    }
++    this._memoryGuardActive = true;
++    this._memoryGuardBusy = true;
++    let frozen = 0;
++    try {
++      const candidates = this.getMemoryGuardCandidates(now);
++      for (
++        let index = 0;
++        index < candidates.length && frozen < MEMORY_GUARD_BATCH_LIMIT;
++        index++
++      ) {
++        if (this.win.closed || this._memoryGuardDestroyed) {
++          break;
++        }
++        const tab = candidates[index];
++        if (
++          !tab?.isConnected ||
++          tab.closing ||
++          tab.selected ||
++          !this.canSuspendTab(tab, { manual: false })
++        ) {
++          continue;
++        }
++        let suspended = false;
++        try {
++          suspended = await this.suspendTab(tab, {
++            manual: false,
++            emergency: true,
++          });
++        } catch (error) {
++          suspended = false;
++        }
++        if (suspended) {
++          frozen++;
++        }
++        if ((index + 1) % MEMORY_GUARD_MINI_BATCH === 0) {
++          if (this.win.closed || this._memoryGuardDestroyed) {
++            break;
++          }
++          await new Promise(resolve =>
++            this.win.setTimeout(resolve, MEMORY_GUARD_MINI_PAUSE_MS)
++          );
++          if (!memoryOverride && !pressureActive) {
++            const current = this._readSystemMemory();
++            if (current && Number(current.availableBytes) >= stopBytes) {
++              break;
++            }
++          }
++        }
++      }
++      return {
++        triggered: true,
++        frozen,
++        reason:
++          pressureActive && !belowTrigger ? "pressure" : "below-threshold",
++        ...info,
++      };
++    } finally {
++      this._memoryGuardBusy = false;
++    }
++  }
++
+   async suspendInactiveTabs(now = Date.now()) {
+     if (!this.enabled || this.win.closed) {
+       return [];
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 312ebe1938db..cf6bc5d26f50 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -34,6 +34,9 @@ import {
+   PREF_TAB_SUSPEND_EXCLUDED_DOMAINS,
+   PREF_TAB_SUSPEND_KEEP_SUSPENDED_ON_SELECT,
+   PREF_TAB_SUSPEND_KEEP_YOUTUBE_TIME,
++  PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
++  PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
++  PREF_TAB_SUSPEND_MEMORY_GUARD_MODE,
+   PREF_TAB_SUSPEND_PROTECT_DOWNLOADS,
+   PREF_TAB_SUSPEND_PROTECT_FORMS,
+   PREF_TAB_SUSPEND_RESTORE_SCROLL,
+@@ -53,6 +56,8 @@ import "chrome://browser/content/preferences/widgets/nimbus-fox-color-picker.mjs
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-suspend-exclusions.mjs";
+ // eslint-disable-next-line import-x/no-unassigned-import
++import "chrome://browser/content/preferences/widgets/nimbus-fox-memory-guard.mjs";
++// eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-local-extensions.mjs";
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-context-menus.mjs";
+@@ -97,6 +102,9 @@ Preferences.addAll([
+   { id: PREF_TAB_SUSPEND_PROTECT_FORMS, type: "bool" },
+   { id: PREF_TAB_SUSPEND_PROTECT_DOWNLOADS, type: "bool" },
+   { id: PREF_TAB_SUSPEND_EXCLUDED_DOMAINS, type: "string" },
++  { id: PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED, type: "bool" },
++  { id: PREF_TAB_SUSPEND_MEMORY_GUARD_MODE, type: "string" },
++  { id: PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB, type: "int" },
+   { id: TAB_MIN_WIDTH_PREF, type: "int" },
+   { id: "browser.tabs.insertAfterCurrent", type: "bool" },
+   { id: "browser.tabs.loadUILinkInTab", type: "bool" },
+@@ -226,6 +234,19 @@ Preferences.addSetting({
+   disabled: tabSuspendAutoDependentsDisabled,
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendMemoryGuardHeading",
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendMemoryGuardEnabled",
++  pref: PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
++});
++
++Preferences.addSetting({
++  id: "nimbusFoxTabSuspendMemoryGuard",
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabSuspendAllowPinned",
+   pref: PREF_TAB_SUSPEND_ALLOW_PINNED,
+@@ -622,6 +643,23 @@ SettingGroupManager.registerGroups({
+         l10nId: "personal-nimbusfox-tab-suspend-allow-active",
+         control: "moz-checkbox",
+       },
++      {
++        id: "nimbusFoxTabSuspendMemoryGuardHeading",
++        l10nId: "personal-nimbusfox-tab-suspend-memory-guard-heading",
++        control: "h3",
++        controlAttrs: {
++          class: "personal-settings-subheading",
++        },
++      },
++      {
++        id: "nimbusFoxTabSuspendMemoryGuardEnabled",
++        l10nId: "personal-nimbusfox-tab-suspend-memory-guard-enabled",
++        control: "moz-checkbox",
++      },
++      {
++        id: "nimbusFoxTabSuspendMemoryGuard",
++        control: "nimbus-fox-memory-guard",
++      },
+       {
+         id: "nimbusFoxTabSuspendCommonHeading",
+         l10nId: "personal-nimbusfox-tab-suspend-common-heading",
+diff --git a/browser/components/preferences/jar.mn b/browser/components/preferences/jar.mn
+index 81f8d7a8e6df..ed988459f44a 100644
+--- a/browser/components/preferences/jar.mn
++++ b/browser/components/preferences/jar.mn
+@@ -66,6 +66,8 @@ browser.jar:
+    content/browser/preferences/widgets/nimbus-fox-color-picker.css      (widgets/nimbus-fox-color-picker/nimbus-fox-color-picker.css)
+    content/browser/preferences/widgets/nimbus-fox-suspend-exclusions.mjs (widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.mjs)
+    content/browser/preferences/widgets/nimbus-fox-suspend-exclusions.css (widgets/nimbus-fox-suspend-exclusions/nimbus-fox-suspend-exclusions.css)
++   content/browser/preferences/widgets/nimbus-fox-memory-guard.mjs (widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs)
++   content/browser/preferences/widgets/nimbus-fox-memory-guard.css (widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.css)
+    content/browser/preferences/widgets/nimbus-fox-local-extensions.mjs (widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs)
+    content/browser/preferences/widgets/nimbus-fox-local-extensions.css (widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css)
+    content/browser/preferences/widgets/nimbus-fox-context-menus.mjs (widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs)
+diff --git a/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.css b/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.css
+new file mode 100644
+index 000000000000..d49036a6f995
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.css
+@@ -0,0 +1,139 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++.memory-guard {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-small);
++  margin-block-end: var(--space-medium);
++}
++
++.memory-guard.is-disabled {
++  opacity: var(--button-opacity-disabled, 0.5);
++}
++
++.memory-guard-modes {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-small);
++}
++
++.memory-guard-mode-option {
++  display: flex;
++  align-items: flex-start;
++  gap: var(--space-small);
++  cursor: pointer;
++}
++
++.memory-guard.is-disabled .memory-guard-mode-option {
++  cursor: default;
++}
++
++.memory-guard-mode-option input[type="radio"] {
++  margin-block-start: 0.2em;
++  flex: 0 0 auto;
++}
++
++.memory-guard-mode-label {
++  line-height: 1.4;
++}
++
++.memory-guard-slider-row {
++  display: flex;
++  align-items: center;
++  gap: var(--space-medium);
++  margin-inline-start: calc(var(--space-large) + 4px);
++  min-block-size: var(--input-height);
++}
++
++.memory-guard-slider-label {
++  flex: 0 0 auto;
++  color: var(--text-color-deemphasized, inherit);
++}
++
++.memory-guard-slider {
++  flex: 1 1 auto;
++  width: auto;
++  min-width: 0;
++  min-height: 0;
++  block-size: 24px;
++  margin: 0;
++  cursor: pointer;
++  appearance: none;
++  background: transparent;
++}
++
++.memory-guard-slider::-moz-range-track {
++  block-size: 4px;
++  border-radius: 999px;
++  background-color: color-mix(in srgb, currentColor 22%, transparent);
++}
++
++.memory-guard-slider::-moz-range-progress {
++  block-size: 4px;
++  border-radius: 999px;
++  background-color: var(--color-accent-primary);
++}
++
++.memory-guard-slider::-moz-range-thumb {
++  inline-size: 18px;
++  block-size: 18px;
++  border: 2px solid var(--color-accent-primary);
++  border-radius: 50%;
++  background-color: var(--background-color-box);
++  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
++}
++
++.memory-guard-slider:hover::-moz-range-thumb {
++  background-color: color-mix(
++    in srgb,
++    var(--color-accent-primary) 18%,
++    var(--background-color-box)
++  );
++}
++
++.memory-guard-slider:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: 4px;
++  border-radius: 999px;
++}
++
++.memory-guard-slider:disabled {
++  cursor: default;
++  opacity: var(--button-opacity-disabled);
++}
++
++.memory-guard-output {
++  flex: 0 0 auto;
++  min-inline-size: 4.5em;
++  text-align: end;
++  font-variant-numeric: tabular-nums;
++  color: var(--text-color-deemphasized, inherit);
++}
++
++.memory-guard-warning {
++  margin-inline-start: calc(var(--space-large) + 4px);
++  color: var(--text-color-warning, #b45309);
++  font-size: 0.9em;
++}
++
++@media (forced-colors) {
++  .memory-guard-slider::-moz-range-track {
++    background-color: CanvasText;
++  }
++
++  .memory-guard-slider::-moz-range-progress {
++    background-color: Highlight;
++  }
++
++  .memory-guard-slider::-moz-range-thumb {
++    border-color: Highlight;
++    background-color: Canvas;
++  }
++
++  .memory-guard-warning,
++  .memory-guard-output {
++    color: inherit;
++  }
++}
+diff --git a/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs b/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs
+new file mode 100644
+index 000000000000..c4259db3f774
+--- /dev/null
++++ b/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs
+@@ -0,0 +1,257 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { html } from "chrome://global/content/vendor/lit.all.mjs";
++import { MozBaseInputElement } from "chrome://global/content/lit-utils.mjs";
++import {
++  getMemoryGuardAutoThresholdMb,
++  getMemoryGuardSliderMaxMb,
++  memoryGuardTotalMb,
++  normalizeMemoryGuardCustomMb,
++  normalizeMemoryGuardMode,
++  PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
++  PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
++  PREF_TAB_SUSPEND_MEMORY_GUARD_MODE,
++  TAB_SUSPEND_MEMORY_GUARD_MIN_MB,
++  TAB_SUSPEND_MEMORY_GUARD_STEP_MB,
++} from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
++
++/**
++ * Emergency memory guard settings: master switch is a separate checkbox
++ * control, while this widget renders the Auto/Custom mode picker and the
++ * dynamic free-RAM threshold slider. All three prefs are managed directly so
++ * the slider range can follow the installed RAM.
++ *
++ * @tagname nimbus-fox-memory-guard
++ */
++export class NimbusFoxMemoryGuard extends MozBaseInputElement {
++  static inputLayout = "block";
++
++  static properties = {
++    _enabled: { state: true },
++    _mode: { state: true },
++    _customMb: { state: true },
++    _totalBytes: { state: true },
++  };
++
++  constructor() {
++    super();
++    this._enabled = false;
++    this._mode = "auto";
++    this._customMb = 1024;
++    this._totalBytes = 0;
++    this._prefObserver = () => this.#refreshFromPrefs();
++  }
++
++  inputStylesTemplate() {
++    return html`<link
++      rel="stylesheet"
++      href="chrome://browser/content/preferences/widgets/nimbus-fox-memory-guard.css"
++    />`;
++  }
++
++  connectedCallback() {
++    super.connectedCallback?.();
++    this._totalBytes = this.#readTotalBytes();
++    for (const pref of [
++      PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
++      PREF_TAB_SUSPEND_MEMORY_GUARD_MODE,
++      PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
++    ]) {
++      Services.prefs.addObserver(pref, this._prefObserver);
++    }
++    this.#refreshFromPrefs();
++  }
++
++  disconnectedCallback() {
++    super.disconnectedCallback?.();
++    for (const pref of [
++      PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
++      PREF_TAB_SUSPEND_MEMORY_GUARD_MODE,
++      PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
++    ]) {
++      try {
++        Services.prefs.removeObserver(pref, this._prefObserver);
++      } catch (error) {
++        // Observer may already be gone.
++      }
++    }
++  }
++
++  #readTotalBytes() {
++    try {
++      const utils = Cc["@mozilla.org/ml-utils;1"].getService(Ci.nsIMLUtils);
++      const total = Number(utils.totalPhysicalMemory);
++      return Number.isFinite(total) && total > 0 ? total : 0;
++    } catch (error) {
++      return 0;
++    }
++  }
++
++  #refreshFromPrefs() {
++    try {
++      this._enabled = Services.prefs.getBoolPref(
++        PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
++        false
++      );
++      this._mode = normalizeMemoryGuardMode(
++        Services.prefs.getStringPref(PREF_TAB_SUSPEND_MEMORY_GUARD_MODE, "auto")
++      );
++      this._customMb = normalizeMemoryGuardCustomMb(
++        Services.prefs.getIntPref(
++          PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
++          1024
++        ),
++        this._totalBytes
++      );
++    } catch (error) {
++      // Keep the last known values if the pref service fails.
++    }
++  }
++
++  #formatMb(mb) {
++    const value = Number(mb) || 0;
++    const useGb = value >= 1024;
++    const amount = useGb ? value / 1024 : value;
++    const maximumFractionDigits = useGb && value % 1024 !== 0 ? 1 : 0;
++    try {
++      return new Intl.NumberFormat(undefined, {
++        style: "unit",
++        unit: useGb ? "gigabyte" : "megabyte",
++        unitDisplay: "short",
++        maximumFractionDigits,
++      }).format(amount);
++    } catch (error) {
++      return useGb ? `${amount} GB` : `${value} MB`;
++    }
++  }
++
++  #autoLabelArgs() {
++    const totalMb = memoryGuardTotalMb(this._totalBytes) || 8192;
++    return {
++      threshold: this.#formatMb(
++        getMemoryGuardAutoThresholdMb(this._totalBytes)
++      ),
++      total: this.#formatMb(totalMb),
++    };
++  }
++
++  #customLabelArgs() {
++    return {
++      min: this.#formatMb(TAB_SUSPEND_MEMORY_GUARD_MIN_MB),
++      max: this.#formatMb(getMemoryGuardSliderMaxMb(this._totalBytes)),
++    };
++  }
++
++  #isAggressive() {
++    const totalMb = memoryGuardTotalMb(this._totalBytes);
++    return Boolean(
++      totalMb && this._mode === "custom" && this._customMb > totalMb / 2
++    );
++  }
++
++  handleModeChange(event) {
++    const mode = normalizeMemoryGuardMode(event.target?.value);
++    if (
++      mode === "custom" &&
++      !Services.prefs.prefHasUserValue(
++        PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB
++      )
++    ) {
++      const autoMb = getMemoryGuardAutoThresholdMb(this._totalBytes);
++      Services.prefs.setIntPref(
++        PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
++        normalizeMemoryGuardCustomMb(autoMb, this._totalBytes)
++      );
++    }
++    Services.prefs.setStringPref(PREF_TAB_SUSPEND_MEMORY_GUARD_MODE, mode);
++    this._mode = mode;
++    this.#refreshFromPrefs();
++  }
++
++  handleSliderInput(event) {
++    const value = normalizeMemoryGuardCustomMb(
++      event.target?.value,
++      this._totalBytes
++    );
++    this._customMb = value;
++    Services.prefs.setIntPref(
++      PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
++      value
++    );
++  }
++
++  inputTemplate() {
++    const disabled = !this._enabled;
++    const maxMb = getMemoryGuardSliderMaxMb(this._totalBytes);
++    const customMode = this._mode === "custom";
++    const aggressive = this.#isAggressive();
++    return html`
++      <div class="memory-guard ${disabled ? "is-disabled" : ""}">
++        <div class="memory-guard-modes" role="radiogroup">
++          <label class="memory-guard-mode-option">
++            <input
++              type="radio"
++              class="memory-guard-mode-auto"
++              name="memory-guard-mode"
++              value="auto"
++              .checked=${!customMode}
++              ?disabled=${disabled}
++              @change=${this.handleModeChange}
++            />
++            <span
++              class="memory-guard-mode-label"
++              data-l10n-id="personal-tab-suspend-memory-guard-mode-auto"
++              data-l10n-args=${JSON.stringify(this.#autoLabelArgs())}
++            ></span>
++          </label>
++          <label class="memory-guard-mode-option">
++            <input
++              type="radio"
++              class="memory-guard-mode-custom"
++              name="memory-guard-mode"
++              value="custom"
++              .checked=${customMode}
++              ?disabled=${disabled}
++              @change=${this.handleModeChange}
++            />
++            <span
++              class="memory-guard-mode-label"
++              data-l10n-id="personal-tab-suspend-memory-guard-mode-custom"
++              data-l10n-args=${JSON.stringify(this.#customLabelArgs())}
++            ></span>
++          </label>
++        </div>
++        <div class="memory-guard-slider-row" ?hidden=${!customMode}>
++          <span
++            class="memory-guard-slider-label"
++            id="memory-guard-threshold-label"
++            data-l10n-id="personal-tab-suspend-memory-guard-threshold"
++          ></span>
++          <input
++            type="range"
++            class="memory-guard-slider"
++            min=${TAB_SUSPEND_MEMORY_GUARD_MIN_MB}
++            max=${maxMb}
++            step=${TAB_SUSPEND_MEMORY_GUARD_STEP_MB}
++            .value=${String(this._customMb)}
++            ?disabled=${disabled}
++            aria-labelledby="memory-guard-threshold-label"
++            @input=${this.handleSliderInput}
++          />
++          <output class="memory-guard-output"
++            >${this.#formatMb(this._customMb)}</output
++          >
++        </div>
++        <div
++          class="memory-guard-warning"
++          data-l10n-id="personal-tab-suspend-memory-guard-warning"
++          ?hidden=${!aggressive}
++        ></div>
++      </div>
++    `;
++  }
++}
++
++customElements.define("nimbus-fox-memory-guard", NimbusFoxMemoryGuard);
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index a7f4df1507ca..43b3b9c21740 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -242,6 +242,14 @@ personal-nimbusfox-tab-suspend-protect-downloads =
+ personal-nimbusfox-tab-suspend-excluded-domains =
+     .label = Excluded sites
+     .description = Tabs on these sites are not suspended automatically by the timer or memory-pressure unloading. Manual suspension still works.
++personal-nimbusfox-tab-suspend-memory-guard-heading = Emergency suspension
++personal-nimbusfox-tab-suspend-memory-guard-enabled =
++    .label = Emergency tab suspension
++    .description = Freezes inactive tabs when free RAM runs low to prevent the browser from crashing. Off by default; the timer and shared rules below work as usual.
++personal-tab-suspend-memory-guard-mode-auto = Auto — freeze inactive tabs when free RAM is below { $threshold } (10% of { $total })
++personal-tab-suspend-memory-guard-mode-custom = Custom — freeze when free RAM is below the selected threshold ({ $min }–{ $max })
++personal-tab-suspend-memory-guard-threshold = Free RAM threshold
++personal-tab-suspend-memory-guard-warning = Aggressive: inactive tabs will be frozen almost all the time.
+ personal-nimbusfox-topbar-group =
+     .label = Top bar
+     .description = Font size of tab titles and tab group chips, and address bar display.

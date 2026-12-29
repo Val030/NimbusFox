@@ -1,7 +1,7 @@
 From 2a1b0e9f490bf40d358d1c20943da0486ee2d20d Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 20 Dec 2026 12:58:16 +0300
-Subject: [PATCH 058/158] Add continuous tab drag autoscroll and drag-time
+Subject: [PATCH 058/161] Add continuous tab drag autoscroll and drag-time
  wheel scrolling
 
 ---

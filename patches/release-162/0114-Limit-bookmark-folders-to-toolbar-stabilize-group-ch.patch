@@ -1,7 +1,7 @@
 From d7308fa36f0ef45514cd8f5a8bc20816a0b5bf9f Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Fri, 25 Dec 2026 23:05:30 +0300
-Subject: [PATCH 114/158] Limit bookmark folders to toolbar, stabilize group
+Subject: [PATCH 114/161] Limit bookmark folders to toolbar, stabilize group
  chips, remove toolbar animation
 
 ---

@@ -1,7 +1,7 @@
 From 80f29b391eb46c4d60fe89d9e10435d8c70b8349 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Wed, 16 Dec 2026 21:22:30 +0300
-Subject: [PATCH 014/158] Personal groups: fix main marker, chip overflow,
+Subject: [PATCH 014/161] Personal groups: fix main marker, chip overflow,
  pinned rail, and name limits
 
 ---

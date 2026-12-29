@@ -5,7 +5,7 @@ NimbusFox is a personal browser fork based on **Mozilla Firefox Release 162.0.1*
 ## Features
 
 - **Personal tab groups**: horizontal group rail, tab folders and stacks, drag-and-drop reordering, pinned-tab rail and group pins.
-- **Tab tools**: tab suspension with placeholder pages, split view, container-bound groups, private tabs, vertical tab mode.
+- **Tab tools**: tab suspension with placeholder pages, emergency memory guard (auto 10% RAM or custom threshold, commit-space safety, off by default), lazy cloud tab restore, split view, container-bound groups, private tabs, vertical tab mode.
 - **UI and productivity**: NimbusFox settings pane, custom context menus, mouse gestures, visual pinch-like Alt+wheel zoom, local QR scanner, custom browser icon picker.
 - **Local unpacked extensions**: load WebExtensions from folders on your computer without signing, with optional per-group scoping — see [EXTENSIONS.md](EXTENSIONS.md).
 - **Personal Sync (optional, end-to-end encrypted)**:
@@ -21,7 +21,7 @@ NimbusFox is a personal browser fork based on **Mozilla Firefox Release 162.0.1*
 
 | Path | Contents |
 |---|---|
-| `patches/release-162/` | 158 cumulative patches against Firefox `FIREFOX_162_0_1_RELEASE` and `series` (apply in order) |
+| `patches/release-162/` | 161 cumulative patches against Firefox `FIREFOX_162_0_1_RELEASE` and `series` (apply in order) |
 | `scripts/` | patch/build/langpack/add-on/browser helper scripts (PowerShell, relative paths) |
 | `configs/mozconfig` | artifact build configuration (official branding, `obj-artifact-build`) |
 | `locales/ru/` | Russian langpack override files |

@@ -1,0 +1,283 @@
+From 93de7352099e7f8ad61627d76e9c3da4b47e18d2 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Tue, 29 Dec 2026 15:25:26 +0300
+Subject: [PATCH 161/161] Round 58: add local extensions developer guide block
+ with manifest sample and copy button
+
+---
+ .../nimbus-fox-local-extensions.css           |  76 ++++++++++++
+ .../nimbus-fox-local-extensions.mjs           | 117 ++++++++++++++++++
+ browser/locales/en-US/browser/personal.ftl    |  13 ++
+ 3 files changed, 206 insertions(+)
+
+diff --git a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css
+index dc55597eb877..82805996df66 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css
++++ b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.css
+@@ -224,3 +224,79 @@
+   color: var(--text-color-deemphasized, inherit);
+   font-size: 0.92em;
+ }
++
++.local-ext-guide {
++  border: 1px solid
++    var(--border-color-deemphasized, color-mix(in srgb, currentColor 14%, transparent));
++  border-radius: var(--border-radius-medium, 6px);
++  padding: var(--space-small, 8px) var(--space-medium, 12px);
++  background-color: color-mix(in srgb, currentColor 3%, transparent);
++}
++
++.local-ext-guide-summary {
++  cursor: pointer;
++  font-weight: 600;
++  line-height: 1.35;
++  user-select: none;
++}
++
++.local-ext-guide-summary:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: var(--focus-outline-offset, 2px);
++}
++
++.local-ext-guide-body {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-small, 8px);
++  margin-block-start: var(--space-small, 8px);
++}
++
++.local-ext-guide-text {
++  margin: 0;
++  font-size: 0.92em;
++  line-height: 1.4;
++}
++
++.local-ext-guide-steps {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  margin: 0;
++  padding-inline-start: 1.35em;
++  font-size: 0.92em;
++  line-height: 1.4;
++}
++
++.local-ext-guide-steps li {
++  padding-inline-start: 2px;
++}
++
++.local-ext-guide-code {
++  margin: 6px 0;
++  padding: 8px 10px;
++  border: 1px solid
++    var(--border-color-deemphasized, color-mix(in srgb, currentColor 14%, transparent));
++  border-radius: var(--border-radius-small, 4px);
++  background-color: color-mix(in srgb, currentColor 6%, transparent);
++  font-family: var(--monospace-font-family, ui-monospace, monospace);
++  font-size: 0.88em;
++  line-height: 1.4;
++  white-space: pre;
++  overflow-x: auto;
++  tab-size: 2;
++}
++
++.local-ext-guide-copy {
++  margin-block-end: 4px;
++}
++
++.local-ext-guide-link {
++  color: inherit;
++  text-decoration: underline;
++}
++
++.local-ext-guide-link:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: var(--focus-outline-offset, 2px);
++}
+diff --git a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
+index 08d9ae3d35de..26a4815aa827 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
+@@ -27,6 +27,23 @@ function errorL10nId(code) {
+   return ERROR_L10N[code] || "personal-local-extensions-error-general";
+ }
+ 
++const EXTENSIONS_GUIDE_URL =
++  "https://github.com/Val030/NimbusFox/blob/main/EXTENSIONS.md";
++
++const MANIFEST_SAMPLE = `{
++  "manifest_version": 3,
++  "name": "My NimbusFox Extension",
++  "version": "1.0.0",
++  "browser_specific_settings": {
++    "gecko": {
++      "id": "my-extension@example.com"
++    }
++  },
++  "action": {
++    "default_title": "My extension"
++  }
++}`;
++
+ /**
+  * Manager for local unpacked extensions in NimbusFox settings.
+  *
+@@ -41,6 +58,7 @@ export class NimbusFoxLocalExtensions extends MozBaseInputElement {
+     _busy: { state: true },
+     _errorCode: { state: true },
+     _errorDetail: { state: true },
++    _copied: { state: true },
+   };
+ 
+   constructor() {
+@@ -50,6 +68,8 @@ export class NimbusFoxLocalExtensions extends MozBaseInputElement {
+     this._busy = "";
+     this._errorCode = "";
+     this._errorDetail = "";
++    this._copied = false;
++    this._copyTimer = null;
+     this._observer = null;
+     this._refreshQueued = false;
+   }
+@@ -63,6 +83,10 @@ export class NimbusFoxLocalExtensions extends MozBaseInputElement {
+ 
+   disconnectedCallback() {
+     super.disconnectedCallback();
++    if (this._copyTimer) {
++      clearTimeout(this._copyTimer);
++      this._copyTimer = null;
++    }
+     if (this._observer) {
+       Services.obs.removeObserver(
+         this._observer,
+@@ -206,6 +230,98 @@ export class NimbusFoxLocalExtensions extends MozBaseInputElement {
+     );
+   }
+ 
++  async #copySample() {
++    try {
++      await navigator.clipboard.writeText(MANIFEST_SAMPLE);
++    } catch (error) {
++      try {
++        Cc["@mozilla.org/widget/clipboardhelper;1"]
++          .getService(Ci.nsIClipboardHelper)
++          .copyString(MANIFEST_SAMPLE);
++      } catch (fallbackError) {
++        console.error("NimbusFox local extensions: copy failed", fallbackError);
++        return;
++      }
++    }
++    this._copied = true;
++    if (this._copyTimer) {
++      clearTimeout(this._copyTimer);
++    }
++    this._copyTimer = setTimeout(() => {
++      this._copyTimer = null;
++      this._copied = false;
++    }, 1800);
++  }
++
++  #onOpenFullGuide(event) {
++    event.preventDefault();
++    try {
++      window.browsingContext.topChromeWindow.openTrustedLinkIn(
++        EXTENSIONS_GUIDE_URL,
++        "tab",
++        { inBackground: false, relatedToCurrent: true }
++      );
++    } catch (error) {
++      window.open(EXTENSIONS_GUIDE_URL, "_blank", "noopener");
++    }
++  }
++
++  #renderGuide() {
++    return html`
++      <details class="local-ext-guide">
++        <summary class="local-ext-guide-summary">
++          <span data-l10n-id="personal-local-extensions-guide-title"></span>
++        </summary>
++        <div class="local-ext-guide-body">
++          <p
++            class="local-ext-guide-text"
++            data-l10n-id="personal-local-extensions-guide-intro"
++          ></p>
++          <ol class="local-ext-guide-steps">
++            <li data-l10n-id="personal-local-extensions-guide-step-folder"></li>
++            <li>
++              <span
++                data-l10n-id="personal-local-extensions-guide-step-manifest"
++              ></span>
++              <pre class="local-ext-guide-code"><code>${MANIFEST_SAMPLE}</code></pre>
++              <button
++                type="button"
++                class="local-ext-button local-ext-guide-copy"
++                @click=${() => this.#copySample()}
++              >
++                <span
++                  data-l10n-id=${this._copied
++                    ? "personal-local-extensions-guide-copied"
++                    : "personal-local-extensions-guide-copy"}
++                ></span>
++              </button>
++            </li>
++            <li
++              data-l10n-id="personal-local-extensions-guide-step-required"
++            ></li>
++            <li data-l10n-id="personal-local-extensions-guide-step-add"></li>
++            <li data-l10n-id="personal-local-extensions-guide-step-update"></li>
++            <li data-l10n-id="personal-local-extensions-guide-step-storage"></li>
++            <li
++              data-l10n-id="personal-local-extensions-guide-step-background"
++            ></li>
++            <li data-l10n-id="personal-local-extensions-guide-step-groups"></li>
++          </ol>
++          <p class="local-ext-guide-text">
++            <a
++              class="local-ext-guide-link"
++              href=${EXTENSIONS_GUIDE_URL}
++              target="_blank"
++              rel="noopener"
++              data-l10n-id="personal-local-extensions-guide-full-guide"
++              @click=${event => this.#onOpenFullGuide(event)}
++            ></a>
++          </p>
++        </div>
++      </details>
++    `;
++  }
++
+   #renderError() {
+     if (!this._errorCode) {
+       return nothing;
+@@ -389,6 +505,7 @@ export class NimbusFoxLocalExtensions extends MozBaseInputElement {
+           data-l10n-id="personal-local-extensions-hint"
+         ></div>
+         ${this.#renderError()}
++        ${this.#renderGuide()}
+         ${this._entries.length
+           ? html`<div class="local-ext-list">
+               ${this._entries.map(entry => this.#renderEntry(entry))}
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 6112f77d14d2..75ad5f404148 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -396,6 +396,19 @@ personal-local-extensions-remove = Remove
+ personal-local-extensions-repick = Choose folder…
+ personal-local-extensions-pick-title = Choose extension folder
+ personal-local-extensions-hint = The folder must contain a { -brand-short-name } extension (manifest.json with browser_specific_settings.gecko.id). Folders load on every start; replace files in the folder and press Reload (or restart the browser) to update.
++personal-local-extensions-guide-title = How to make an extension for NimbusFox
++personal-local-extensions-guide-intro = A local extension is a regular Firefox WebExtension loaded from an unpacked folder. No signing is required: NimbusFox loads the folder as a temporary add-on on every start.
++personal-local-extensions-guide-step-folder = Create a folder with manifest.json and your extension files: scripts, styles, icons, popup — whatever the extension needs.
++personal-local-extensions-guide-step-manifest = Add a manifest.json. Minimal example:
++personal-local-extensions-guide-copy = Copy example
++personal-local-extensions-guide-copied = Copied
++personal-local-extensions-guide-step-required = Required fields: manifest_version, name, version and a unique browser_specific_settings.gecko.id. The legacy applications.gecko.id is also accepted.
++personal-local-extensions-guide-step-add = Open Settings → NimbusFox → Local extensions, press “Add folder…” and choose the folder with manifest.json.
++personal-local-extensions-guide-step-update = After changing files, press “Reload” in the extension card (or restart the browser). Folders are loaded on every start without signing.
++personal-local-extensions-guide-step-storage = Extension entries and paths are stored locally in the profile and are not synced. The extension’s storage.local is kept across reloads and restarts and is cleared when you press “Remove”.
++personal-local-extensions-guide-step-background = Background pages of local extensions are persistent: they are not unloaded by the idle timeout. Keep state in storage.local so it survives reloads.
++personal-local-extensions-guide-step-groups = “Only in selected groups” limits content scripts, network requests, tab access and menus to the checked groups. The toolbar button, badge and popup stay available everywhere. This is a convenience scope, not a security sandbox: background code and browser-wide APIs remain unrestricted.
++personal-local-extensions-guide-full-guide = Full developer guide with a background script example: EXTENSIONS.md in the NimbusFox repository
+ personal-local-extensions-empty = No local extensions yet.
+ personal-local-extensions-status-ok = Loaded
+ personal-local-extensions-status-loading = Loading…
