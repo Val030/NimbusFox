@@ -7,6 +7,7 @@ NimbusFox is a personal browser fork based on **Mozilla Firefox Release 162.0.1*
 - **Personal tab groups**: horizontal group rail, tab folders and stacks, drag-and-drop reordering, pinned-tab rail and group pins.
 - **Tab tools**: tab suspension with placeholder pages, split view, container-bound groups, private tabs, vertical tab mode.
 - **UI and productivity**: NimbusFox settings pane, custom context menus, mouse gestures, visual pinch-like Alt+wheel zoom, local QR scanner, custom browser icon picker.
+- **Local unpacked extensions**: load WebExtensions from folders on your computer without signing, with optional per-group scoping — see [EXTENSIONS.md](EXTENSIONS.md).
 - **Personal Sync (optional, end-to-end encrypted)**:
   - one master key/vault (AES-256-GCM, PBKDF2-SHA-256) and optional recovery code;
   - syncs bookmarks, history, passwords, addresses, payment cards, settings, extensions/themes, tab groups, tabs and containers;
@@ -25,6 +26,7 @@ NimbusFox is a personal browser fork based on **Mozilla Firefox Release 162.0.1*
 | `configs/mozconfig` | artifact build configuration (official branding, `obj-artifact-build`) |
 | `locales/ru/` | Russian langpack override files |
 | `vendor/addons/` | bundled third-party add-ons (uBlock Origin, Voice Over Translation, Russian spellcheck dictionary) and their license texts |
+| `EXTENSIONS.md` | developer guide for local unpacked extensions and group scoping |
 | `PRIVACY.md`, `LICENSE` | privacy policy and MPL 2.0 license |
 
 Third-party add-ons in `vendor/addons/` are distributed under their own licenses — see `vendor/addons/LICENSE-*.txt`.
@@ -84,6 +86,10 @@ Prerequisites: Windows, Git, Python 3, [MozillaBuild](https://wiki.mozilla.org/M
 - **Dropbox** — OAuth PKCE (`App folder` access, folder `Apps/NimbusFox`); the public App key is built in, no App secret is required.
 
 All synced content is encrypted on the device before upload; cloud providers only see ciphertext and file metadata.
+
+## Local extensions
+
+NimbusFox can load unpacked WebExtensions from folders on your computer without signing them, and optionally scope them to selected tab groups. See [EXTENSIONS.md](EXTENSIONS.md) for the developer guide, minimal `manifest.json` and group-scoping details.
 
 ## License
 
