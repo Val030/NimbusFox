@@ -1,7 +1,7 @@
 From 68dcab29f395cc9a9184133aad1964ece40a3c04 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 20 Dec 2026 23:16:27 +0300
-Subject: [PATCH 067/166] Fix tab group creation/order and use checkboxes in
+Subject: [PATCH 067/167] Fix tab group creation/order and use checkboxes in
  NimbusFox settings
 
 ---

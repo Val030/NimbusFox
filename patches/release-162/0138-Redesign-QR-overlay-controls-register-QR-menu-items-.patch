@@ -1,7 +1,7 @@
 From 38bd8ec1589ba091612bb64a960e0426f1430df2 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 27 Dec 2026 21:29:54 +0300
-Subject: [PATCH 138/166] Redesign QR overlay controls, register QR menu items,
+Subject: [PATCH 138/167] Redesign QR overlay controls, register QR menu items,
  fix Alt+middle autoscroll
 
 ---

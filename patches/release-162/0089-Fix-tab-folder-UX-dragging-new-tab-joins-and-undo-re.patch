@@ -1,7 +1,7 @@
 From 6f26e66fb1e07e195d351bb6c08a0aa56151116a Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Wed, 23 Dec 2026 13:57:12 +0300
-Subject: [PATCH 089/166] Fix tab folder UX, dragging, new-tab joins and undo
+Subject: [PATCH 089/167] Fix tab folder UX, dragging, new-tab joins and undo
  restore
 
 ---
