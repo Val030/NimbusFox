@@ -171,3 +171,4 @@
 0171-Round-68-reset-a-mismatched-sync-provider-cloud-and-.patch
 0172-Round-69-guard-synced-URLs-and-paths-encrypt-local-s.patch
 0173-Round-70-restrict-synced-personal-prefs-and-fail-clo.patch
+0174-Round-71-extract-shared-Personal-Sync-HTTP-helpers-a.patch

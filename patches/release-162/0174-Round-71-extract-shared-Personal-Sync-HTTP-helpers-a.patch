@@ -1,0 +1,740 @@
+From 5ba2380dc102c2b8a334d0a1e180274b797251b7 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 17:19:43 +0300
+Subject: [PATCH 174/174] Round 71: extract shared Personal Sync HTTP helpers
+ and pure utilities
+
+Move duplicated PKCE, timeout, transient-status, retry-after and token helpers into personal-sync-http.mjs, and move error, md5, UTF-8, concurrency and vault validation helpers into personal-sync-utils.mjs. No behavior change intended.
+---
+ .../content/personal-sync-dropbox.mjs         | 128 +++--------------
+ .../personal/content/personal-sync-http.mjs   | 129 +++++++++++++++++
+ .../personal/content/personal-sync-utils.mjs  |  96 +++++++++++++
+ .../personal/content/personal-sync-yandex.mjs | 133 +++---------------
+ .../personal/content/personal-sync.mjs        |  96 ++-----------
+ browser/components/personal/jar.mn            |   2 +
+ 6 files changed, 280 insertions(+), 304 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-sync-http.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-utils.mjs
+
+diff --git a/browser/components/personal/content/personal-sync-dropbox.mjs b/browser/components/personal/content/personal-sync-dropbox.mjs
+index c2c33cd70d5b..f2fc780d5c17 100644
+--- a/browser/components/personal/content/personal-sync-dropbox.mjs
++++ b/browser/components/personal/content/personal-sync-dropbox.mjs
+@@ -7,15 +7,21 @@
+ // Yandex.Disk provider (list/getText/putText/delete/reset).
+ 
+ import {
+-  bytesToBase64Url,
+-  generateRandomBytes,
+-  sha256Base64Url,
+-} from "chrome://browser/content/personal/personal-sync-crypto.mjs";
+-
+-const {
+-  clearTimeout: timerClearTimeout,
+-  setTimeout: timerSetTimeout,
+-} = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
++  attachRetryAfter,
++  createTimeoutController,
++  DEFAULT_REQUEST_TIMEOUT_MS,
++  DEFAULT_TOKEN_REQUEST_TIMEOUT_MS,
++  generatePkcePair,
++  isTransientStatus,
++  postFormWithTimeout,
++  tokenFromPayload,
++} from "chrome://browser/content/personal/personal-sync-http.mjs";
++
++const { setTimeout: timerSetTimeout } = ChromeUtils.importESModule(
++  "resource://gre/modules/Timer.sys.mjs"
++);
++
++export { generatePkcePair };
+ 
+ // Public App key of the NimbusFox Dropbox app. PKCE protects the token
+ // exchange, so no App secret is shipped or required.
+@@ -31,8 +37,6 @@ export const DROPBOX_LOOPBACK_REDIRECT_URI =
+ export const DROPBOX_SCOPES =
+   "files.metadata.read files.content.read files.content.write";
+ 
+-const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
+-const DEFAULT_TOKEN_REQUEST_TIMEOUT_MS = 30000;
+ const DROPBOX_HASH_BLOCK_BYTES = 4 * 1024 * 1024;
+ 
+ function dropboxError(code, status = 0, cause = null) {
+@@ -47,44 +51,6 @@ function dropboxError(code, status = 0, cause = null) {
+   return error;
+ }
+ 
+-function createTimeoutController(timeoutMs) {
+-  const timeout = Number(timeoutMs);
+-  if (!(timeout > 0) || typeof AbortController === "undefined") {
+-    return { signal: undefined, cancel: () => {} };
+-  }
+-  const controller = new AbortController();
+-  const timer = timerSetTimeout(() => {
+-    try {
+-      controller.abort();
+-    } catch (error) {
+-      // Ignore abort failures.
+-    }
+-  }, timeout);
+-  return {
+-    signal: controller.signal,
+-    cancel: () => {
+-      try {
+-        timerClearTimeout(timer);
+-      } catch (error) {
+-        // Ignore timer cleanup failures.
+-      }
+-    },
+-  };
+-}
+-
+-function isTransientStatus(status) {
+-  return (
+-    status === 0 ||
+-    status === 408 ||
+-    status === 425 ||
+-    status === 429 ||
+-    status === 500 ||
+-    status === 502 ||
+-    status === 503 ||
+-    status === 504
+-  );
+-}
+-
+ function isRetryableDropboxError(error) {
+   if (!error) {
+     return false;
+@@ -99,26 +65,6 @@ function isRetryableDropboxError(error) {
+   return false;
+ }
+ 
+-function attachRetryAfter(error, response) {
+-  try {
+-    const header = response?.headers?.get?.("Retry-After");
+-    const seconds = Number(header);
+-    if (Number.isFinite(seconds) && seconds > 0) {
+-      error.retryAfterMs = Math.min(60000, Math.round(seconds * 1000));
+-    }
+-  } catch (headerError) {
+-    // Ignore malformed Retry-After headers.
+-  }
+-  return error;
+-}
+-
+-export async function generatePkcePair() {
+-  const verifier = bytesToBase64Url(generateRandomBytes(64));
+-  const challenge = await sha256Base64Url(verifier);
+-  const state = bytesToBase64Url(generateRandomBytes(16));
+-  return { verifier, challenge, state };
+-}
+-
+ export function buildDropboxAuthorizeUrl({
+   appKey = DEFAULT_DROPBOX_APP_KEY,
+   redirectUri = DROPBOX_LOOPBACK_REDIRECT_URI,
+@@ -154,31 +100,12 @@ async function postTokenRequest(
+   params,
+   timeoutMs = DEFAULT_TOKEN_REQUEST_TIMEOUT_MS
+ ) {
+-  let response;
+-  const timeout = createTimeoutController(timeoutMs);
+-  try {
+-    response = await fetch(tokenUrl, {
+-      method: "POST",
+-      headers: {
+-        "Content-Type": "application/x-www-form-urlencoded",
+-      },
+-      body: new URLSearchParams(params).toString(),
+-      credentials: "omit",
+-      cache: "no-store",
+-      signal: timeout.signal,
+-    });
+-  } catch (error) {
+-    throw dropboxError("dropbox-network", 0, error);
+-  } finally {
+-    timeout.cancel();
+-  }
+-  const text = await response.text();
+-  let payload = null;
+-  try {
+-    payload = JSON.parse(text);
+-  } catch (error) {
+-    payload = null;
+-  }
++  const { response, payload } = await postFormWithTimeout(
++    tokenUrl,
++    params,
++    timeoutMs,
++    error => dropboxError("dropbox-network", 0, error)
++  );
+   if (!response.ok || !payload?.access_token) {
+     const details =
+       payload?.error_description || payload?.error || payload?.message || "";
+@@ -192,18 +119,7 @@ async function postTokenRequest(
+     error.details = details;
+     throw error;
+   }
+-  const expiresIn = Number(payload.expires_in);
+-  return {
+-    accessToken: String(payload.access_token),
+-    refreshToken: payload.refresh_token
+-      ? String(payload.refresh_token)
+-      : null,
+-    expiresAt:
+-      Number.isFinite(expiresIn) && expiresIn > 0
+-        ? Date.now() + expiresIn * 1000
+-        : 0,
+-    tokenType: String(payload.token_type || "bearer"),
+-  };
++  return tokenFromPayload(payload);
+ }
+ 
+ /**
+diff --git a/browser/components/personal/content/personal-sync-http.mjs b/browser/components/personal/content/personal-sync-http.mjs
+new file mode 100644
+index 000000000000..503022663f76
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-http.mjs
+@@ -0,0 +1,129 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import {
++  bytesToBase64Url,
++  generateRandomBytes,
++  sha256Base64Url,
++} from "chrome://browser/content/personal/personal-sync-crypto.mjs";
++
++const {
++  clearTimeout: timerClearTimeout,
++  setTimeout: timerSetTimeout,
++} = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
++
++export const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
++export const DEFAULT_TOKEN_REQUEST_TIMEOUT_MS = 30000;
++
++export function createTimeoutController(timeoutMs) {
++  const timeout = Number(timeoutMs);
++  if (!(timeout > 0) || typeof AbortController === "undefined") {
++    return { signal: undefined, cancel: () => {} };
++  }
++  const controller = new AbortController();
++  const timer = timerSetTimeout(() => {
++    try {
++      controller.abort();
++    } catch (error) {
++      // Ignore abort failures.
++    }
++  }, timeout);
++  return {
++    signal: controller.signal,
++    cancel: () => {
++      try {
++        timerClearTimeout(timer);
++      } catch (error) {
++        // Ignore timer cleanup failures.
++      }
++    },
++  };
++}
++
++export async function generatePkcePair() {
++  const verifier = bytesToBase64Url(generateRandomBytes(64));
++  const challenge = await sha256Base64Url(verifier);
++  const state = bytesToBase64Url(generateRandomBytes(16));
++  return { verifier, challenge, state };
++}
++
++export function isTransientStatus(status, extraStatuses = null) {
++  if (
++    status === 0 ||
++    status === 408 ||
++    status === 425 ||
++    status === 429 ||
++    status === 500 ||
++    status === 502 ||
++    status === 503 ||
++    status === 504
++  ) {
++    return true;
++  }
++  return Boolean(
++    Array.isArray(extraStatuses) && extraStatuses.includes(status)
++  );
++}
++
++export function attachRetryAfter(error, response) {
++  try {
++    const header = response?.headers?.get?.("Retry-After");
++    const seconds = Number(header);
++    if (Number.isFinite(seconds) && seconds > 0) {
++      error.retryAfterMs = Math.min(60000, Math.round(seconds * 1000));
++    }
++  } catch (headerError) {
++    // Ignore malformed Retry-After headers.
++  }
++  return error;
++}
++
++export async function postFormWithTimeout(
++  tokenUrl,
++  params,
++  timeoutMs,
++  networkErrorFactory
++) {
++  let response;
++  const timeout = createTimeoutController(timeoutMs);
++  try {
++    response = await fetch(tokenUrl, {
++      method: "POST",
++      headers: {
++        "Content-Type": "application/x-www-form-urlencoded",
++      },
++      body: new URLSearchParams(params).toString(),
++      credentials: "omit",
++      cache: "no-store",
++      signal: timeout.signal,
++    });
++  } catch (error) {
++    throw networkErrorFactory(error);
++  } finally {
++    timeout.cancel();
++  }
++  const text = await response.text();
++  let payload = null;
++  try {
++    payload = JSON.parse(text);
++  } catch (error) {
++    payload = null;
++  }
++  return { response, payload };
++}
++
++export function tokenFromPayload(payload) {
++  const expiresIn = Number(payload.expires_in);
++  return {
++    accessToken: String(payload.access_token),
++    refreshToken: payload.refresh_token
++      ? String(payload.refresh_token)
++      : null,
++    expiresAt:
++      Number.isFinite(expiresIn) && expiresIn > 0
++        ? Date.now() + expiresIn * 1000
++        : 0,
++    tokenType: String(payload.token_type || "bearer"),
++  };
++}
+diff --git a/browser/components/personal/content/personal-sync-utils.mjs b/browser/components/personal/content/personal-sync-utils.mjs
+new file mode 100644
+index 000000000000..98df4cfed2b4
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-utils.mjs
+@@ -0,0 +1,96 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++const { PlacesUtils } = ChromeUtils.importESModule(
++  "resource://gre/modules/PlacesUtils.sys.mjs"
++);
++
++const UTF8_ENCODER = new TextEncoder();
++
++export function makeError(code, cause = null) {
++  const error = new Error(code);
++  error.code = code;
++  if (cause) {
++    error.cause = cause;
++  }
++  return error;
++}
++
++export function normalizeError(error, fallback = "sync-error") {
++  if (!error) {
++    return makeError(fallback);
++  }
++  const code = error.code || error.message || fallback;
++  if (error.code) {
++    return error;
++  }
++  const normalized = makeError(code, error);
++  normalized.details = error.details || error.description || "";
++  normalized.status = error.status || 0;
++  return normalized;
++}
++
++export function md5Hex(text) {
++  try {
++    return PlacesUtils.md5(String(text), { format: "hex" });
++  } catch (error) {
++    return null;
++  }
++}
++
++export function utf8ByteLength(text) {
++  return UTF8_ENCODER.encode(String(text)).length;
++}
++
++export async function runWithConcurrency(items, limit, worker) {
++  const list = Array.isArray(items) ? items : [];
++  if (!list.length) {
++    return [];
++  }
++  const results = new Array(list.length);
++  let nextIndex = 0;
++  let firstError = null;
++  const workerCount = Math.min(
++    Math.max(1, Math.floor(limit) || 1),
++    list.length
++  );
++  const runners = [];
++  for (let slot = 0; slot < workerCount; slot++) {
++    runners.push(
++      (async () => {
++        while (!firstError) {
++          const index = nextIndex++;
++          if (index >= list.length) {
++            return;
++          }
++          try {
++            results[index] = await worker(list[index], index);
++          } catch (error) {
++            if (!firstError) {
++              firstError = error;
++            }
++            return;
++          }
++        }
++      })()
++    );
++  }
++  await Promise.all(runners);
++  if (firstError) {
++    throw firstError;
++  }
++  return results;
++}
++
++export function isValidRemoteVault(value) {
++  return Boolean(
++    value &&
++      value.version === 1 &&
++      typeof value.vaultId === "string" &&
++      value.vaultId &&
++      value.kdf?.name === "PBKDF2-SHA-256" &&
++      value.wrappedKey?.iv &&
++      value.wrappedKey?.data
++  );
++}
+diff --git a/browser/components/personal/content/personal-sync-yandex.mjs b/browser/components/personal/content/personal-sync-yandex.mjs
+index a6c6c21f26c5..f0c804bd9311 100644
+--- a/browser/components/personal/content/personal-sync-yandex.mjs
++++ b/browser/components/personal/content/personal-sync-yandex.mjs
+@@ -7,15 +7,21 @@
+ // Yandex OAuth app; no Client Secret is used (PKCE protects the exchange).
+ 
+ import {
+-  bytesToBase64Url,
+-  generateRandomBytes,
+-  sha256Base64Url,
+-} from "chrome://browser/content/personal/personal-sync-crypto.mjs";
+-
+-const {
+-  clearTimeout: timerClearTimeout,
+-  setTimeout: timerSetTimeout,
+-} = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
++  attachRetryAfter,
++  createTimeoutController,
++  DEFAULT_REQUEST_TIMEOUT_MS,
++  DEFAULT_TOKEN_REQUEST_TIMEOUT_MS,
++  generatePkcePair,
++  isTransientStatus,
++  postFormWithTimeout,
++  tokenFromPayload,
++} from "chrome://browser/content/personal/personal-sync-http.mjs";
++
++const { setTimeout: timerSetTimeout } = ChromeUtils.importESModule(
++  "resource://gre/modules/Timer.sys.mjs"
++);
++
++export { generatePkcePair };
+ 
+ export const DEFAULT_YANDEX_CLIENT_ID = "8934195046f447caa2cbeb6a781e18d4";
+ export const DEFAULT_YANDEX_AUTHORIZE_URL = "https://oauth.yandex.ru/authorize";
+@@ -27,41 +33,6 @@ export const YANDEX_VERIFICATION_REDIRECT_URI =
+   "https://oauth.yandex.ru/verification_code";
+ export const YANDEX_SYNC_ROOT = "personal-browser/sync/v1";
+ 
+-const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
+-const DEFAULT_TOKEN_REQUEST_TIMEOUT_MS = 30000;
+-
+-function createTimeoutController(timeoutMs) {
+-  const timeout = Number(timeoutMs);
+-  if (!(timeout > 0) || typeof AbortController === "undefined") {
+-    return { signal: undefined, cancel: () => {} };
+-  }
+-  const controller = new AbortController();
+-  const timer = timerSetTimeout(() => {
+-    try {
+-      controller.abort();
+-    } catch (error) {
+-      // Ignore abort failures.
+-    }
+-  }, timeout);
+-  return {
+-    signal: controller.signal,
+-    cancel: () => {
+-      try {
+-        timerClearTimeout(timer);
+-      } catch (error) {
+-        // Ignore timer cleanup failures.
+-      }
+-    },
+-  };
+-}
+-
+-export async function generatePkcePair() {
+-  const verifier = bytesToBase64Url(generateRandomBytes(64));
+-  const challenge = await sha256Base64Url(verifier);
+-  const state = bytesToBase64Url(generateRandomBytes(16));
+-  return { verifier, challenge, state };
+-}
+-
+ export function buildYandexAuthorizeUrl({
+   clientId = DEFAULT_YANDEX_CLIENT_ID,
+   redirectUri = YANDEX_LOOPBACK_REDIRECT_URI,
+@@ -104,21 +75,6 @@ function yandexError(code, status = 0, cause = null) {
+   return error;
+ }
+ 
+-function isTransientStatus(status) {
+-  return (
+-    status === 0 ||
+-    status === 408 ||
+-    status === 423 ||
+-    status === 425 ||
+-    status === 429 ||
+-    status === 500 ||
+-    status === 502 ||
+-    status === 503 ||
+-    status === 504 ||
+-    status === 509
+-  );
+-}
+-
+ function isRetryableYandexError(error) {
+   if (!error) {
+     return false;
+@@ -138,54 +94,22 @@ function isRetryableYandexError(error) {
+     code === "yandex-upload-failed" ||
+     code === "yandex-invalid-response"
+   ) {
+-    return isTransientStatus(Number(error.status) || 0);
++    return isTransientStatus(Number(error.status) || 0, [423, 509]);
+   }
+   return false;
+ }
+ 
+-function attachRetryAfter(error, response) {
+-  try {
+-    const header = response?.headers?.get?.("Retry-After");
+-    const seconds = Number(header);
+-    if (Number.isFinite(seconds) && seconds > 0) {
+-      error.retryAfterMs = Math.min(60000, Math.round(seconds * 1000));
+-    }
+-  } catch (headerError) {
+-    // Ignore malformed Retry-After headers.
+-  }
+-  return error;
+-}
+-
+ async function postTokenRequest(
+   tokenUrl,
+   params,
+   timeoutMs = DEFAULT_TOKEN_REQUEST_TIMEOUT_MS
+ ) {
+-  let response;
+-  const timeout = createTimeoutController(timeoutMs);
+-  try {
+-    response = await fetch(tokenUrl, {
+-      method: "POST",
+-      headers: {
+-        "Content-Type": "application/x-www-form-urlencoded",
+-      },
+-      body: new URLSearchParams(params).toString(),
+-      credentials: "omit",
+-      cache: "no-store",
+-      signal: timeout.signal,
+-    });
+-  } catch (error) {
+-    throw yandexError("yandex-network", 0, error);
+-  } finally {
+-    timeout.cancel();
+-  }
+-  let payload = null;
+-  const text = await response.text();
+-  try {
+-    payload = JSON.parse(text);
+-  } catch (error) {
+-    payload = null;
+-  }
++  const { response, payload } = await postFormWithTimeout(
++    tokenUrl,
++    params,
++    timeoutMs,
++    error => yandexError("yandex-network", 0, error)
++  );
+   if (!response.ok || !payload?.access_token) {
+     const details =
+       payload?.error_description || payload?.error || payload?.message || "";
+@@ -194,18 +118,7 @@ async function postTokenRequest(
+     error.details = details;
+     throw error;
+   }
+-  const expiresIn = Number(payload.expires_in);
+-  return {
+-    accessToken: String(payload.access_token),
+-    refreshToken: payload.refresh_token
+-      ? String(payload.refresh_token)
+-      : null,
+-    expiresAt:
+-      Number.isFinite(expiresIn) && expiresIn > 0
+-        ? Date.now() + expiresIn * 1000
+-        : 0,
+-    tokenType: String(payload.token_type || "bearer"),
+-  };
++  return tokenFromPayload(payload);
+ }
+ 
+ /**
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index af88b64405ad..d596ce7b3bd7 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -102,6 +102,14 @@ const {
+ } = ChromeUtils.importESModule(
+   "chrome://browser/content/personal/personal-sync-owner.mjs"
+ );
++import {
++  isValidRemoteVault,
++  makeError,
++  md5Hex,
++  normalizeError,
++  runWithConcurrency,
++  utf8ByteLength,
++} from "chrome://browser/content/personal/personal-sync-utils.mjs";
+ 
+ const VAULT_FILE = "vault.json";
+ const GROUPS_DIR = "groups";
+@@ -117,97 +125,9 @@ const SHADOW_VERSION = 3;
+ const SYNC_NETWORK_CONCURRENCY = 4;
+ const FOCUS_SYNC_MIN_INTERVAL_MS = 15000;
+ const FULL_LOCAL_SCAN_INTERVAL_MS = 5 * 60 * 1000;
+-const UTF8_ENCODER = new TextEncoder();
+ const VALID_CLOUD_IDS = /^[A-Za-z0-9_-]+$/;
+ const INTERNAL_LOGIN_ORIGIN = "https://personal-sync.invalid";
+ 
+-function makeError(code, cause = null) {
+-  const error = new Error(code);
+-  error.code = code;
+-  if (cause) {
+-    error.cause = cause;
+-  }
+-  return error;
+-}
+-
+-function normalizeError(error, fallback = "sync-error") {
+-  if (!error) {
+-    return makeError(fallback);
+-  }
+-  const code = error.code || error.message || fallback;
+-  if (error.code) {
+-    return error;
+-  }
+-  const normalized = makeError(code, error);
+-  normalized.details = error.details || error.description || "";
+-  normalized.status = error.status || 0;
+-  return normalized;
+-}
+-
+-function md5Hex(text) {
+-  try {
+-    return PlacesUtils.md5(String(text), { format: "hex" });
+-  } catch (error) {
+-    return null;
+-  }
+-}
+-
+-function utf8ByteLength(text) {
+-  return UTF8_ENCODER.encode(String(text)).length;
+-}
+-
+-async function runWithConcurrency(items, limit, worker) {
+-  const list = Array.isArray(items) ? items : [];
+-  if (!list.length) {
+-    return [];
+-  }
+-  const results = new Array(list.length);
+-  let nextIndex = 0;
+-  let firstError = null;
+-  const workerCount = Math.min(
+-    Math.max(1, Math.floor(limit) || 1),
+-    list.length
+-  );
+-  const runners = [];
+-  for (let slot = 0; slot < workerCount; slot++) {
+-    runners.push(
+-      (async () => {
+-        while (!firstError) {
+-          const index = nextIndex++;
+-          if (index >= list.length) {
+-            return;
+-          }
+-          try {
+-            results[index] = await worker(list[index], index);
+-          } catch (error) {
+-            if (!firstError) {
+-              firstError = error;
+-            }
+-            return;
+-          }
+-        }
+-      })()
+-    );
+-  }
+-  await Promise.all(runners);
+-  if (firstError) {
+-    throw firstError;
+-  }
+-  return results;
+-}
+-
+-function isValidRemoteVault(value) {
+-  return Boolean(
+-    value &&
+-      value.version === 1 &&
+-      typeof value.vaultId === "string" &&
+-      value.vaultId &&
+-      value.kdf?.name === "PBKDF2-SHA-256" &&
+-      value.wrappedKey?.iv &&
+-      value.wrappedKey?.data
+-  );
+-}
+-
+ export class PersonalSync {
+   constructor(manager) {
+     this.manager = manager;
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index a661528d9517..f306fa5845ae 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -39,6 +39,8 @@ browser.jar:
+   content/browser/personal/personal-cloud.svg            (content/personal-cloud.svg)
+   content/browser/personal/personal-cloud-off.svg        (content/personal-cloud-off.svg)
+   content/browser/personal/personal-sync-crypto.mjs      (content/personal-sync-crypto.mjs)
++  content/browser/personal/personal-sync-http.mjs        (content/personal-sync-http.mjs)
++  content/browser/personal/personal-sync-utils.mjs       (content/personal-sync-utils.mjs)
+   content/browser/personal/personal-sync-validation.mjs  (content/personal-sync-validation.mjs)
+   content/browser/personal/personal-sync-store.mjs       (content/personal-sync-store.mjs)
+   content/browser/personal/personal-sync-yandex.mjs      (content/personal-sync-yandex.mjs)
