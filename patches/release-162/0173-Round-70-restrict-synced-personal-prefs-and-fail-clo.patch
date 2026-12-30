@@ -1,0 +1,118 @@
+From b4aec60931cb47f8b9fd609dad9e2b687a8e943f Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 17:10:37 +0300
+Subject: [PATCH 173/173] Round 70: restrict synced personal prefs and fail
+ closed on broken extension scope
+
+Use an explicit allowlist for browser.personal.* syncable prefs and reject malformed extension scope data in content processes.
+---
+ .../personal/content/personal-sync-prefs.mjs  | 50 +++++++++++++++----
+ .../extensions/ExtensionContent.sys.mjs       | 12 ++++-
+ 2 files changed, 49 insertions(+), 13 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-sync-prefs.mjs b/browser/components/personal/content/personal-sync-prefs.mjs
+index 9af09eac1e75..6ac024c0a543 100644
+--- a/browser/components/personal/content/personal-sync-prefs.mjs
++++ b/browser/components/personal/content/personal-sync-prefs.mjs
+@@ -83,6 +83,43 @@ const EXTRA_PREFS = new Set([
+   "sidebar.position_start",
+ ]);
+ 
++const PERSONAL_SYNCABLE_PREFS = new Set([
++  "browser.personal.contextMenus.config",
++  "browser.personal.gestures.blacklist",
++  "browser.personal.gestures.enabled",
++  "browser.personal.gestures.map",
++  "browser.personal.gestures.nativeHook",
++  "browser.personal.gestures.sensitivity",
++  "browser.personal.gestures.showCancelZone",
++  "browser.personal.gestures.showHint",
++  "browser.personal.gestures.showTrail",
++  "browser.personal.gestures.trailColor",
++  "browser.personal.gestures.trailThickness",
++  "browser.personal.groups.railWidth",
++  "browser.personal.groups.showCounts",
++  "browser.personal.newtab.showCustomizeButton",
++  "browser.personal.newtab.showFrequentShortcuts",
++  "browser.personal.qr.autoScanVideo",
++  "browser.personal.tabs.alwaysShowCloseButtons",
++  "browser.personal.tabs.protectPinned",
++  "browser.personal.tabs.style",
++  "browser.personal.tabs.suspend.allowActive",
++  "browser.personal.tabs.suspend.allowAudio",
++  "browser.personal.tabs.suspend.allowPinned",
++  "browser.personal.tabs.suspend.enabled",
++  "browser.personal.tabs.suspend.excludedDomains",
++  "browser.personal.tabs.suspend.keepSuspendedOnSelect",
++  "browser.personal.tabs.suspend.keepYouTubeTime",
++  "browser.personal.tabs.suspend.memoryGuard.customThresholdMb",
++  "browser.personal.tabs.suspend.memoryGuard.enabled",
++  "browser.personal.tabs.suspend.memoryGuard.mode",
++  "browser.personal.tabs.suspend.protectDownloads",
++  "browser.personal.tabs.suspend.protectForms",
++  "browser.personal.tabs.suspend.restoreScroll",
++  "browser.personal.tabs.suspend.timeoutSeconds",
++  "browser.personal.ui.fontSize",
++]);
++
+ const EXCLUDED_PREFS = new Set([
+   "addons.ignoreUserEnabledChanges",
+   "extensions.pendingActiveThemeID",
+@@ -144,7 +181,7 @@ export function isSyncablePrefName(name) {
+     return false;
+   }
+   if (name.startsWith("browser.personal.")) {
+-    return true;
++    return PERSONAL_SYNCABLE_PREFS.has(name);
+   }
+   if (EXTRA_PREFS.has(name)) {
+     return true;
+@@ -157,16 +194,7 @@ export function isSyncablePrefName(name) {
+ }
+ 
+ function collectSyncablePrefNames() {
+-  const names = new Set(EXTRA_PREFS);
+-  try {
+-    for (const name of Services.prefs
+-      .getBranch("browser.personal.")
+-      .getChildList("")) {
+-      names.add(`browser.personal.${name}`);
+-    }
+-  } catch (error) {
+-    // Ignore pref branch enumeration failures.
+-  }
++  const names = new Set([...EXTRA_PREFS, ...PERSONAL_SYNCABLE_PREFS]);
+   try {
+     for (const name of Services.prefs
+       .getBranch(MOZILLA_SYNC_PREF_PREFIX)
+diff --git a/toolkit/components/extensions/ExtensionContent.sys.mjs b/toolkit/components/extensions/ExtensionContent.sys.mjs
+index 36bfb601b424..a972c08226c1 100644
+--- a/toolkit/components/extensions/ExtensionContent.sys.mjs
++++ b/toolkit/components/extensions/ExtensionContent.sys.mjs
+@@ -106,16 +106,24 @@ function isAllowedByPersonalScope(extension, window) {
+   } catch (error) {
+     return true;
+   }
+-  if (!state?.scopes) {
++  if (state === undefined || state === null) {
+     return true;
+   }
++  if (
++    typeof state !== "object" ||
++    !state.scopes ||
++    typeof state.scopes !== "object" ||
++    Array.isArray(state.scopes)
++  ) {
++    return false;
++  }
+   const extensionId = extension.id;
+   if (!Object.prototype.hasOwnProperty.call(state.scopes, extensionId)) {
+     return true;
+   }
+   const allowed = state.scopes[extensionId];
+   if (!Array.isArray(allowed)) {
+-    return true;
++    return false;
+   }
+   let topBCId = "";
+   try {
