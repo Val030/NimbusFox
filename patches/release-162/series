@@ -172,3 +172,4 @@
 0172-Round-69-guard-synced-URLs-and-paths-encrypt-local-s.patch
 0173-Round-70-restrict-synced-personal-prefs-and-fail-clo.patch
 0174-Round-71-extract-shared-Personal-Sync-HTTP-helpers-a.patch
+0175-Round-72-split-Personal-UI-sync-suspension-and-gestu.patch
