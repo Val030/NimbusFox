@@ -1,0 +1,232 @@
+From 1f3aaf5f92c834f6c658e2038f7430633b6beec1 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 03:31:17 +0300
+Subject: [PATCH 171/171] Round 68: reset a mismatched sync provider cloud and
+ mirror local vault
+
+---
+ .../content/personal-sync-settings.mjs        | 90 +++++++++++++++++++
+ .../personal/content/personal-sync.mjs        | 50 +++++++++++
+ browser/locales/en-US/browser/personal.ftl    |  5 ++
+ 3 files changed, 145 insertions(+)
+
+diff --git a/browser/components/personal/content/personal-sync-settings.mjs b/browser/components/personal/content/personal-sync-settings.mjs
+index 9f9d56010336..21805d0f60cd 100644
+--- a/browser/components/personal/content/personal-sync-settings.mjs
++++ b/browser/components/personal/content/personal-sync-settings.mjs
+@@ -174,6 +174,7 @@ export class PersonalSyncSettings extends MozLitElement {
+     _recoveryCode: { state: true },
+     _revealRecoveryCode: { state: true },
+     _resetMode: { state: true },
++    _providerRepairConfirm: { state: true },
+     _confirmSyncToggle: { state: true },
+     _showRecovery: { state: true },
+     _syncAvailable: { state: true },
+@@ -193,6 +194,7 @@ export class PersonalSyncSettings extends MozLitElement {
+     this._recoveryCode = null;
+     this._revealRecoveryCode = false;
+     this._resetMode = null;
++    this._providerRepairConfirm = null;
+     this._confirmSyncToggle = null;
+     this._showRecovery = false;
+     this._syncAvailable = false;
+@@ -254,6 +256,7 @@ export class PersonalSyncSettings extends MozLitElement {
+     this._recoveryCode = null;
+     this._revealRecoveryCode = false;
+     this._resetMode = null;
++    this._providerRepairConfirm = null;
+     this._confirmSyncToggle = null;
+     this._showRecovery = false;
+     if (!sync) {
+@@ -483,6 +486,7 @@ export class PersonalSyncSettings extends MozLitElement {
+       this._recoveryCode = null;
+       this._showRecovery = false;
+       this._resetMode = null;
++      this._providerRepairConfirm = null;
+       this._confirmSyncToggle = null;
+       this._notice = {
+         id:
+@@ -493,6 +497,37 @@ export class PersonalSyncSettings extends MozLitElement {
+     });
+   };
+ 
++  _onProviderRepairRequest = event => {
++    const accountId =
++      event.currentTarget.getAttribute("data-sync-account") ||
++      event.currentTarget.getAttribute("data-sync-provider");
++    this._providerRepairConfirm = accountId;
++    this._resetMode = null;
++    this._confirmSyncToggle = null;
++    this._error = null;
++    this._notice = null;
++  };
++
++  _onProviderRepairCancel = () => {
++    this._providerRepairConfirm = null;
++  };
++
++  _onProviderRepairConfirm = event => {
++    const accountId =
++      event.currentTarget.getAttribute("data-sync-account") ||
++      event.currentTarget.getAttribute("data-sync-provider");
++    this._run(async () => {
++      await this._sync.resetProviderCloud(accountId);
++      this._providerRepairConfirm = null;
++      this._error = null;
++      this._notice = {
++        id: "personal-sync-provider-repaired",
++        fallback:
++          "This cloud drive was cleared. Data is being mirrored from this device.",
++      };
++    });
++  };
++
+   _onUnlock = () => {
+     const passphrase = this._value("passphrase");
+     this._run(async () => {
+@@ -901,6 +936,8 @@ export class PersonalSyncSettings extends MozLitElement {
+     const account = this._providerRowStatus(status, definition.id);
+     const connected = Boolean(account?.connected);
+     const error = account?.error || null;
++    const mismatch = Boolean(error && error.code === "vault-mismatch");
++    const repairAccountId = account?.id || definition.id;
+     const lagging = Boolean(account?.lagging);
+     const pending = Boolean(
+       status.oauthPending &&
+@@ -936,6 +973,59 @@ export class PersonalSyncSettings extends MozLitElement {
+               title=${error.code || ""}
+             ></div>`
+           : nothing}
++        ${mismatch && connected
++          ? this._providerRepairConfirm === repairAccountId
++            ? html`
++                <div
++                  class="sync-banner sync-banner-error sync-banner-compact"
++                  role="status"
++                  data-sync-provider-repair-confirm=${definition.id}
++                  data-l10n-id="personal-sync-provider-repair-confirm"
++                ></div>
++                <div class="sync-actions">
++                  <button
++                    type="button"
++                    class="sync-button danger"
++                    data-sync-action=${actionName(
++                      "repair-confirm",
++                      "yandex-repair-confirm"
++                    )}
++                    data-sync-provider=${definition.id}
++                    data-sync-account=${repairAccountId}
++                    data-l10n-id="personal-sync-provider-repair-confirm-button"
++                    ?disabled=${this._busy}
++                    @click=${this._onProviderRepairConfirm}
++                  >Clear and mirror</button>
++                  <button
++                    type="button"
++                    class="sync-button"
++                    data-sync-action=${actionName(
++                      "repair-cancel",
++                      "yandex-repair-cancel"
++                    )}
++                    data-sync-provider=${definition.id}
++                    data-sync-account=${repairAccountId}
++                    data-l10n-id="personal-sync-provider-repair-cancel"
++                    ?disabled=${this._busy}
++                    @click=${this._onProviderRepairCancel}
++                  >Cancel</button>
++                </div>
++              `
++            : html`
++                <div class="sync-actions">
++                  <button
++                    type="button"
++                    class="sync-button danger"
++                    data-sync-action=${actionName("repair", "yandex-repair")}
++                    data-sync-provider=${definition.id}
++                    data-sync-account=${repairAccountId}
++                    data-l10n-id="personal-sync-provider-repair-button"
++                    ?disabled=${this._busy}
++                    @click=${this._onProviderRepairRequest}
++                  >Clear this drive and mirror here</button>
++                </div>
++              `
++          : nothing}
+         ${pending
+           ? html`
+               <p
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index 3fbfb41961ed..f57d1b736bbd 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -1545,6 +1545,56 @@ export class PersonalSync {
+     return this.disconnectProvider("yandex");
+   }
+ 
++  async resetProviderCloud(accountId = null) {
++    if (!this.active) {
++      throw makeError("inactive");
++    }
++    if (!this.store) {
++      await this.ready;
++    }
++    const accounts = this.#resolveAccounts(accountId);
++    if (!accounts.length) {
++      throw makeError("provider-not-connected");
++    }
++    const account = accounts[0];
++    const prefs = getSyncPrefs();
++    this._resetting = true;
++    try {
++      await this.#waitForInFlightSync();
++      let provider;
++      try {
++        const definition = this.#getProviderDefinitionByKind(account.kind);
++        provider = await definition.createInstance({
++          prefs,
++          store: this.store,
++          account,
++          accountId: account.id,
++        });
++      } catch (error) {
++        throw normalizeError(error, "provider-not-connected");
++      }
++      try {
++        await provider.reset();
++      } catch (error) {
++        throw normalizeError(error, "cloud-reset-failed");
++      }
++      this.#clearProviderError(account.id);
++      this._providerConnectedMap.set(account.id, true);
++      if (this._categoriesShadow?.providers?.[account.id]) {
++        delete this._categoriesShadow.providers[account.id];
++        await this.#saveCategoriesShadow();
++      }
++    } finally {
++      this._resetting = false;
++    }
++    this._forceSync = true;
++    this.#emit();
++    if (this.state?.vault && this.masterKeyBytes) {
++      this.requestSync({ onlyIfLocalChanges: false });
++    }
++    return true;
++  }
++
+   async checkRemoteVault(accountId = null) {
+     if (!this.active) {
+       return { exists: false };
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index bed69726ab33..b94fa49dc6bf 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -522,6 +522,11 @@ personal-sync-provider-yandex = Yandex.Disk
+ personal-sync-provider-connected = connected
+ personal-sync-provider-disconnected = not connected
+ personal-sync-provider-test = Check connection
++personal-sync-provider-repair-button = Clear this drive and mirror here
++personal-sync-provider-repair-confirm = Only the NimbusFox sync folder on this cloud drive will be deleted, then data from this device will be uploaded again. Other drives and local data will not be changed.
++personal-sync-provider-repair-confirm-button = Clear and mirror
++personal-sync-provider-repair-cancel = Cancel
++personal-sync-provider-repaired = This cloud drive was cleared. Data is being mirrored from this device.
+ personal-sync-yandex-description = Bookmarks, passwords, history, addresses, cards, settings, extensions, themes, tab groups and tabs are synced end-to-end encrypted through your Yandex.Disk app folder.
+ personal-sync-yandex-login = Sign in to Yandex.Disk
+ personal-sync-yandex-auth-waiting = Finish signing in in the opened window. It will close automatically.

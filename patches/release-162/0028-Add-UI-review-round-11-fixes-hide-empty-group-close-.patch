@@ -1,7 +1,7 @@
 From d3d208f3ed2096668d610174c692f017b8497b03 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Thu, 17 Dec 2026 18:15:34 +0300
-Subject: [PATCH 028/169] Add UI review round 11 fixes: hide empty group close
+Subject: [PATCH 028/171] Add UI review round 11 fixes: hide empty group close
  item, group-scoped close, keep active group, merge duplicate main groups
 
 ---

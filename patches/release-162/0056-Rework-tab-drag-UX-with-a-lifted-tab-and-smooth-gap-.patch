@@ -1,7 +1,7 @@
 From 1de938912374455cc5f0cb1f117a9e860fa168f0 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Sun, 20 Dec 2026 10:23:28 +0300
-Subject: [PATCH 056/169] Rework tab drag UX with a lifted tab and smooth gap
+Subject: [PATCH 056/171] Rework tab drag UX with a lifted tab and smooth gap
  animation
 
 Drop the custom insertion marker and canvas ghost. The dragged tab itself now follows the pointer as an opaque lifted tab with an elevation shadow and no focus outline, while the OS drag image is suppressed with a transparent 1x1 canvas. Restore a smoother 220 ms cubic-bezier(0.2, 0, 0, 1) dragover transition and keep it active for siblings inside personal tab-group wrappers, which otherwise lost it because the dragged tab makes the whole native tab-group :active. Add pointer-travel hysteresis to drop-target switches so hand jitter near the swap threshold no longer makes neighbouring tabs bounce.

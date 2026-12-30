@@ -1,7 +1,7 @@
 From 99f76a1c7546127a9f5caa4e8d65e73fdf4b7584 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Mon, 21 Dec 2026 21:03:52 +0300
-Subject: [PATCH 075/169] Fix navigation on suspended tabs and respect tab
+Subject: [PATCH 075/171] Fix navigation on suspended tabs and respect tab
  settings
 
 ---

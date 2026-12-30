@@ -1,7 +1,7 @@
 From 19ee792f5fd84013f4ea403fb17444953c8a8547 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Fri, 25 Dec 2026 22:08:53 +0300
-Subject: [PATCH 112/169] Add per-group bookmarks toolbar folder with slide
+Subject: [PATCH 112/171] Add per-group bookmarks toolbar folder with slide
  transition
 
 ---

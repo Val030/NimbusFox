@@ -1,7 +1,7 @@
 From dbbe30ce8ac2f4c7d7e54660f1d16a1bedc7ed0b Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Fri, 25 Dec 2026 09:02:45 +0300
-Subject: [PATCH 103/169] Use block-based folder drag, fix expand hold sizing,
+Subject: [PATCH 103/171] Use block-based folder drag, fix expand hold sizing,
  scope tab context menu actions
 
 Drag expanded folder headers collapses only that folder and treats folders as atomic blocks of header and visible members. Ordinary tab drags no longer collapse folders or freeze/anchor widths; whole blocks shift coherently with hysteresis and autoscroll, and external tabs drop only before/after folder blocks. Keep width hold through folder expand animation and release after animation without re-widening non-folder tabs. Scope tab context-menu close/move actions to same-folder tabs inside folders and top-level blocks outside; route new-window and mini-window moves through personal placement.
