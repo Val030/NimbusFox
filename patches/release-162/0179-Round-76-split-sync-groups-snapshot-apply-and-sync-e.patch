@@ -1,0 +1,3424 @@
+From 4754e157173b2f97d018375afc1068e03ca79026 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 19:11:13 +0300
+Subject: [PATCH 179/180] Round 76: split sync-groups snapshot/apply and
+ sync-engine records/merge modules
+
+Extract personal-sync-groups-records.mjs and personal-sync-groups-apply.mjs behind the existing personal-sync-groups.mjs facade, and split personal-sync-engine-records.mjs from the merge/collect engine. Keep all exported APIs and behavior unchanged.
+---
+ .../content/personal-sync-engine-records.mjs  |  417 ++++++
+ .../personal/content/personal-sync-engine.mjs |  444 +-----
+ .../content/personal-sync-groups-apply.mjs    |  855 ++++++++++++
+ .../content/personal-sync-groups-records.mjs  |  396 ++++++
+ .../personal/content/personal-sync-groups.mjs | 1237 +----------------
+ browser/components/personal/jar.mn            |    3 +
+ 6 files changed, 1724 insertions(+), 1628 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-sync-engine-records.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-groups-apply.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-groups-records.mjs
+
+diff --git a/browser/components/personal/content/personal-sync-engine-records.mjs b/browser/components/personal/content/personal-sync-engine-records.mjs
+new file mode 100644
+index 000000000000..b51a0d1bf547
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-engine-records.mjs
+@@ -0,0 +1,417 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Pure data-model helpers for Personal Sync: normalization, cloning and
++// canonicalization of encrypted group records.
++
++export const GROUP_RECORD_VERSION = 1;
++
++const STACK_COLORS = new Set([
++  "blue",
++  "purple",
++  "cyan",
++  "orange",
++  "yellow",
++  "pink",
++  "green",
++  "gray",
++  "red",
++  "violet",
++]);
++const STACK_ICONS = new Set([
++  "folder",
++  "folder-open",
++  "document",
++  "briefcase",
++  "archive",
++  "bookmark",
++  "star",
++  "trash",
++]);
++const MAX_STACK_LABEL_LENGTH = 40;
++
++function numberOrZero(value) {
++  const number = Number(value);
++  return Number.isFinite(number) ? number : 0;
++}
++
++export function normalizeStackColor(value) {
++  return STACK_COLORS.has(value) ? value : "blue";
++}
++
++export function normalizeStackIcon(value) {
++  const icon = String(value || "").trim();
++  return STACK_ICONS.has(icon) ? icon : "";
++}
++
++export function normalizeStackLabel(value) {
++  return String(value || "")
++    .trim()
++    .slice(0, MAX_STACK_LABEL_LENGTH);
++}
++
++export function normalizeStackSlot(value) {
++  if (value === null || value === undefined || value === "") {
++    return null;
++  }
++  const slot = Number(value);
++  return Number.isFinite(slot) && slot >= 0 ? Math.floor(slot) : null;
++}
++
++export function normalizeStackFields(fields, { deleted = false, updatedAt, deviceId }) {
++  if (deleted) {
++    return {
++      label: "",
++      color: "blue",
++      icon: "",
++      collapsed: false,
++      slot: null,
++      deleted: true,
++      updatedAt: numberOrZero(updatedAt),
++      deviceId: String(deviceId || ""),
++    };
++  }
++  return {
++    label: normalizeStackLabel(fields?.label),
++    color: normalizeStackColor(fields?.color),
++    icon: normalizeStackIcon(fields?.icon),
++    collapsed: Boolean(fields?.collapsed),
++    slot: normalizeStackSlot(fields?.slot),
++    deleted: false,
++    updatedAt: numberOrZero(updatedAt),
++    deviceId: String(deviceId || ""),
++  };
++}
++
++function normalizeStackEntry(entry) {
++  if (!entry || typeof entry !== "object") {
++    return null;
++  }
++  const updatedAt = numberOrZero(entry.updatedAt);
++  const deviceId = String(entry.deviceId || "");
++  return normalizeStackFields(entry, {
++    deleted: Boolean(entry.deleted),
++    updatedAt,
++    deviceId,
++  });
++}
++
++export function nextTimestamp(previousUpdatedAt, now = Date.now()) {
++  return Math.max(now, numberOrZero(previousUpdatedAt) + 1);
++}
++
++export function clockCompare(a, b) {
++  const aTime = numberOrZero(a?.updatedAt);
++  const bTime = numberOrZero(b?.updatedAt);
++  if (aTime !== bTime) {
++    return aTime > bTime ? 1 : -1;
++  }
++  const aDevice = String(a?.deviceId || "");
++  const bDevice = String(b?.deviceId || "");
++  if (aDevice === bDevice) {
++    return 0;
++  }
++  return aDevice > bDevice ? 1 : -1;
++}
++
++/**
++ * Returns > 0 when `a` is newer than `b`, < 0 when `b` is newer.
++ *
++ * @param {object} a
++ * @param {object} b
++ * @returns {number}
++ */
++export function compareClocks(a, b) {
++  return clockCompare(a, b);
++}
++
++export function normalizeOrder(value) {
++  if (value === null || value === undefined || value === "") {
++    return null;
++  }
++  const order = Number(value);
++  if (!Number.isFinite(order) || order < 0) {
++    return null;
++  }
++  return Math.floor(order);
++}
++
++export function normalizeGroupFields(fields, { deleted = false, updatedAt, deviceId }) {
++  return {
++    label: deleted ? "" : String(fields?.label ?? ""),
++    color: String(fields?.color || "blue"),
++    icon: deleted ? "" : String(fields?.icon || ""),
++    defaultLabel: deleted ? false : Boolean(fields?.defaultLabel),
++    pinnedToPanel: deleted ? true : fields?.pinnedToPanel !== false,
++    noSuspend: deleted ? false : Boolean(fields?.noSuspend),
++    downloadDir: deleted ? "" : String(fields?.downloadDir ?? "").trim(),
++    bookmarksToolbarFolder: deleted
++      ? ""
++      : String(fields?.bookmarksToolbarFolder ?? "").trim(),
++    containerId: deleted ? "" : String(fields?.containerId || ""),
++    order: deleted ? null : normalizeOrder(fields?.order),
++    deleted: Boolean(deleted),
++    updatedAt: numberOrZero(updatedAt),
++    deviceId: String(deviceId || ""),
++  };
++}
++
++export function normalizeScrollY(value) {
++  const number = Number(value);
++  if (!Number.isFinite(number) || number <= 0) {
++    return 0;
++  }
++  return Math.floor(number);
++}
++
++export function normalizeVideoTime(value) {
++  if (value === null || value === undefined || value === "") {
++    return null;
++  }
++  const number = Number(value);
++  if (!Number.isFinite(number) || number <= 0) {
++    return null;
++  }
++  return number;
++}
++
++function normalizeTabEntry(entry) {
++  if (!entry || typeof entry !== "object") {
++    return null;
++  }
++  const updatedAt = numberOrZero(entry.updatedAt);
++  const deviceId = String(entry.deviceId || "");
++  if (entry.deleted) {
++    return { deleted: true, updatedAt, deviceId };
++  }
++  const order = Number(entry.order);
++  return {
++    url: String(entry.url ?? "about:blank"),
++    pinned: Boolean(entry.pinned),
++    order: Number.isFinite(order) ? Math.max(0, Math.floor(order)) : 0,
++    splitKey: String(entry.splitKey || ""),
++    containerId: String(entry.containerId || ""),
++    suspended: Boolean(entry.suspended),
++    suspendedTitle: String(entry.suspendedTitle || ""),
++    scrollY: normalizeScrollY(entry.scrollY),
++    videoTime: normalizeVideoTime(entry.videoTime),
++    stackId: String(entry.stackId || ""),
++    deleted: false,
++    updatedAt,
++    deviceId,
++  };
++}
++
++export function cloneGroup(group) {
++  if (group.deleted) {
++    return {
++      label: "",
++      color: group.color || "blue",
++      icon: "",
++      defaultLabel: false,
++      pinnedToPanel: true,
++      noSuspend: false,
++      downloadDir: "",
++      bookmarksToolbarFolder: "",
++      containerId: "",
++      order: null,
++      deleted: true,
++      updatedAt: numberOrZero(group.updatedAt),
++      deviceId: String(group.deviceId || ""),
++    };
++  }
++  return {
++    label: String(group.label ?? ""),
++    color: String(group.color || "blue"),
++    icon: String(group.icon || ""),
++    defaultLabel: Boolean(group.defaultLabel),
++    pinnedToPanel: group.pinnedToPanel !== false,
++    noSuspend: Boolean(group.noSuspend),
++    downloadDir: String(group.downloadDir || "").trim(),
++    bookmarksToolbarFolder: String(group.bookmarksToolbarFolder || "").trim(),
++    containerId: String(group.containerId || ""),
++    order: normalizeOrder(group.order),
++    deleted: false,
++    updatedAt: numberOrZero(group.updatedAt),
++    deviceId: String(group.deviceId || ""),
++  };
++}
++
++export function cloneTab(entry) {
++  if (entry.deleted) {
++    return {
++      deleted: true,
++      updatedAt: numberOrZero(entry.updatedAt),
++      deviceId: String(entry.deviceId || ""),
++    };
++  }
++  return {
++    url: String(entry.url ?? "about:blank"),
++    pinned: Boolean(entry.pinned),
++    order: Math.max(0, Math.floor(Number(entry.order) || 0)),
++    splitKey: String(entry.splitKey || ""),
++    containerId: String(entry.containerId || ""),
++    suspended: Boolean(entry.suspended),
++    suspendedTitle: String(entry.suspendedTitle || ""),
++    scrollY: normalizeScrollY(entry.scrollY),
++    videoTime: normalizeVideoTime(entry.videoTime),
++    stackId: String(entry.stackId || ""),
++    deleted: false,
++    updatedAt: numberOrZero(entry.updatedAt),
++    deviceId: String(entry.deviceId || ""),
++  };
++}
++
++export function cloneStack(entry) {
++  return normalizeStackFields(entry, {
++    deleted: Boolean(entry.deleted),
++    updatedAt: entry.updatedAt,
++    deviceId: entry.deviceId,
++  });
++}
++
++export function cloneGroupRecord(record) {
++  const tabs = {};
++  for (const key of Object.keys(record.tabs || {}).sort()) {
++    const entry = normalizeTabEntry(record.tabs[key]);
++    if (entry) {
++      tabs[key] = cloneTab(entry);
++    }
++  }
++  const stacks = {};
++  for (const key of Object.keys(record.stacks || {}).sort()) {
++    const entry = normalizeStackEntry(record.stacks[key]);
++    if (entry) {
++      stacks[key] = cloneStack(entry);
++    }
++  }
++  return {
++    version: GROUP_RECORD_VERSION,
++    cloudId: String(record.cloudId),
++    group: cloneGroup(normalizeGroupFields(record.group, record.group || {})),
++    tabs,
++    stacks,
++  };
++}
++
++/**
++ * Validate and normalize a decrypted remote group record.
++ *
++ * @param {any} value
++ * @param {string} expectedCloudId
++ * @returns {object}
++ */
++export function normalizeRemoteRecord(value, expectedCloudId) {
++  if (
++    !value ||
++    value.version !== GROUP_RECORD_VERSION ||
++    value.cloudId !== expectedCloudId ||
++    !value.group ||
++    typeof value.group !== "object" ||
++    !value.tabs ||
++    typeof value.tabs !== "object" ||
++    Array.isArray(value.tabs)
++  ) {
++    throw new Error("invalid-group-record");
++  }
++  const group = normalizeGroupFields(value.group, value.group);
++  const tabs = {};
++  for (const [syncId, rawEntry] of Object.entries(value.tabs)) {
++    if (!syncId || typeof syncId !== "string") {
++      throw new Error("invalid-group-record");
++    }
++    const entry = normalizeTabEntry(rawEntry);
++    if (!entry) {
++      throw new Error("invalid-group-record");
++    }
++    tabs[syncId] = entry;
++  }
++  const stacks = {};
++  if (value.stacks !== undefined) {
++    if (
++      !value.stacks ||
++      typeof value.stacks !== "object" ||
++      Array.isArray(value.stacks)
++    ) {
++      throw new Error("invalid-group-record");
++    }
++    for (const [stackId, rawEntry] of Object.entries(value.stacks)) {
++      if (!stackId || typeof stackId !== "string") {
++        throw new Error("invalid-group-record");
++      }
++      const entry = normalizeStackEntry(rawEntry);
++      if (!entry) {
++        throw new Error("invalid-group-record");
++      }
++      stacks[stackId] = entry;
++    }
++  }
++  return {
++    version: GROUP_RECORD_VERSION,
++    cloudId: expectedCloudId,
++    group,
++    tabs,
++    stacks,
++  };
++}
++
++function stableStringify(value) {
++  if (Array.isArray(value)) {
++    return `[${value.map(stableStringify).join(",")}]`;
++  }
++  if (value && typeof value === "object") {
++    const keys = Object.keys(value).sort();
++    return `{${keys
++      .map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
++      .join(",")}}`;
++  }
++  return JSON.stringify(value);
++}
++
++export function canonicalGroupRecord(record) {
++  return {
++    version: GROUP_RECORD_VERSION,
++    cloudId: String(record.cloudId),
++    group: cloneGroup(normalizeGroupFields(record.group, record.group)),
++    tabs: Object.keys(record.tabs || {})
++      .sort()
++      .reduce((result, syncId) => {
++        result[syncId] = cloneTab(normalizeTabEntry(record.tabs[syncId]));
++        return result;
++      }, {}),
++    stacks: Object.keys(record.stacks || {})
++      .sort()
++      .reduce((result, stackId) => {
++        result[stackId] = cloneStack(
++          normalizeStackEntry(record.stacks[stackId])
++        );
++        return result;
++      }, {}),
++  };
++}
++
++export function sameGroupRecord(a, b) {
++  if (!a || !b) {
++    return false;
++  }
++  return (
++    stableStringify(canonicalGroupRecord(a)) ===
++    stableStringify(canonicalGroupRecord(b))
++  );
++}
++
++export function canonicalWorld(records) {
++  const result = {};
++  for (const cloudId of Object.keys(records || {}).sort()) {
++    result[cloudId] = canonicalGroupRecord(records[cloudId]);
++  }
++  return result;
++}
++
++export function tabsInOrder(record) {
++  return Object.entries(record?.tabs || {})
++    .filter(([, entry]) => !entry.deleted)
++    .sort(([, a], [, b]) => a.order - b.order || a.updatedAt - b.updatedAt)
++    .map(([syncId, entry]) => ({ syncId, ...entry }));
++}
+diff --git a/browser/components/personal/content/personal-sync-engine.mjs b/browser/components/personal/content/personal-sync-engine.mjs
+index eef1657bdb27..684d5c8751c7 100644
+--- a/browser/components/personal/content/personal-sync-engine.mjs
++++ b/browser/components/personal/content/personal-sync-engine.mjs
+@@ -2,360 +2,36 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+-// Pure data-model helpers for Personal Sync. Cloud group files are encrypted
+-// JSON documents; this module implements the per-entity last-writer-wins merge
+-// with tombstones so the same core can be reused by future engines.
+-
+-export const GROUP_RECORD_VERSION = 1;
+-
+-const STACK_COLORS = new Set([
+-  "blue",
+-  "purple",
+-  "cyan",
+-  "orange",
+-  "yellow",
+-  "pink",
+-  "green",
+-  "gray",
+-  "red",
+-  "violet",
+-]);
+-const STACK_ICONS = new Set([
+-  "folder",
+-  "folder-open",
+-  "document",
+-  "briefcase",
+-  "archive",
+-  "bookmark",
+-  "star",
+-  "trash",
+-]);
+-const MAX_STACK_LABEL_LENGTH = 40;
+-
+-function numberOrZero(value) {
+-  const number = Number(value);
+-  return Number.isFinite(number) ? number : 0;
+-}
+-
+-function normalizeStackColor(value) {
+-  return STACK_COLORS.has(value) ? value : "blue";
+-}
+-
+-function normalizeStackIcon(value) {
+-  const icon = String(value || "").trim();
+-  return STACK_ICONS.has(icon) ? icon : "";
+-}
+-
+-function normalizeStackLabel(value) {
+-  return String(value || "")
+-    .trim()
+-    .slice(0, MAX_STACK_LABEL_LENGTH);
+-}
+-
+-function normalizeStackSlot(value) {
+-  if (value === null || value === undefined || value === "") {
+-    return null;
+-  }
+-  const slot = Number(value);
+-  return Number.isFinite(slot) && slot >= 0 ? Math.floor(slot) : null;
+-}
+-
+-function normalizeStackFields(fields, { deleted = false, updatedAt, deviceId }) {
+-  if (deleted) {
+-    return {
+-      label: "",
+-      color: "blue",
+-      icon: "",
+-      collapsed: false,
+-      slot: null,
+-      deleted: true,
+-      updatedAt: numberOrZero(updatedAt),
+-      deviceId: String(deviceId || ""),
+-    };
+-  }
+-  return {
+-    label: normalizeStackLabel(fields?.label),
+-    color: normalizeStackColor(fields?.color),
+-    icon: normalizeStackIcon(fields?.icon),
+-    collapsed: Boolean(fields?.collapsed),
+-    slot: normalizeStackSlot(fields?.slot),
+-    deleted: false,
+-    updatedAt: numberOrZero(updatedAt),
+-    deviceId: String(deviceId || ""),
+-  };
+-}
+-
+-function normalizeStackEntry(entry) {
+-  if (!entry || typeof entry !== "object") {
+-    return null;
+-  }
+-  const updatedAt = numberOrZero(entry.updatedAt);
+-  const deviceId = String(entry.deviceId || "");
+-  return normalizeStackFields(entry, {
+-    deleted: Boolean(entry.deleted),
+-    updatedAt,
+-    deviceId,
+-  });
+-}
+-
+-export function nextTimestamp(previousUpdatedAt, now = Date.now()) {
+-  return Math.max(now, numberOrZero(previousUpdatedAt) + 1);
+-}
+-
+-function clockCompare(a, b) {
+-  const aTime = numberOrZero(a?.updatedAt);
+-  const bTime = numberOrZero(b?.updatedAt);
+-  if (aTime !== bTime) {
+-    return aTime > bTime ? 1 : -1;
+-  }
+-  const aDevice = String(a?.deviceId || "");
+-  const bDevice = String(b?.deviceId || "");
+-  if (aDevice === bDevice) {
+-    return 0;
+-  }
+-  return aDevice > bDevice ? 1 : -1;
+-}
+-
+-/**
+- * Returns > 0 when `a` is newer than `b`, < 0 when `b` is newer.
+- *
+- * @param {object} a
+- * @param {object} b
+- * @returns {number}
+- */
+-export function compareClocks(a, b) {
+-  return clockCompare(a, b);
+-}
+-
+-function normalizeOrder(value) {
+-  if (value === null || value === undefined || value === "") {
+-    return null;
+-  }
+-  const order = Number(value);
+-  if (!Number.isFinite(order) || order < 0) {
+-    return null;
+-  }
+-  return Math.floor(order);
+-}
+-
+-function normalizeGroupFields(fields, { deleted = false, updatedAt, deviceId }) {
+-  return {
+-    label: deleted ? "" : String(fields?.label ?? ""),
+-    color: String(fields?.color || "blue"),
+-    icon: deleted ? "" : String(fields?.icon || ""),
+-    defaultLabel: deleted ? false : Boolean(fields?.defaultLabel),
+-    pinnedToPanel: deleted ? true : fields?.pinnedToPanel !== false,
+-    noSuspend: deleted ? false : Boolean(fields?.noSuspend),
+-    downloadDir: deleted ? "" : String(fields?.downloadDir ?? "").trim(),
+-    bookmarksToolbarFolder: deleted
+-      ? ""
+-      : String(fields?.bookmarksToolbarFolder ?? "").trim(),
+-    containerId: deleted ? "" : String(fields?.containerId || ""),
+-    order: deleted ? null : normalizeOrder(fields?.order),
+-    deleted: Boolean(deleted),
+-    updatedAt: numberOrZero(updatedAt),
+-    deviceId: String(deviceId || ""),
+-  };
+-}
+-
+-function normalizeScrollY(value) {
+-  const number = Number(value);
+-  if (!Number.isFinite(number) || number <= 0) {
+-    return 0;
+-  }
+-  return Math.floor(number);
+-}
+-
+-function normalizeVideoTime(value) {
+-  if (value === null || value === undefined || value === "") {
+-    return null;
+-  }
+-  const number = Number(value);
+-  if (!Number.isFinite(number) || number <= 0) {
+-    return null;
+-  }
+-  return number;
+-}
+-
+-function normalizeTabEntry(entry) {
+-  if (!entry || typeof entry !== "object") {
+-    return null;
+-  }
+-  const updatedAt = numberOrZero(entry.updatedAt);
+-  const deviceId = String(entry.deviceId || "");
+-  if (entry.deleted) {
+-    return { deleted: true, updatedAt, deviceId };
+-  }
+-  const order = Number(entry.order);
+-  return {
+-    url: String(entry.url ?? "about:blank"),
+-    pinned: Boolean(entry.pinned),
+-    order: Number.isFinite(order) ? Math.max(0, Math.floor(order)) : 0,
+-    splitKey: String(entry.splitKey || ""),
+-    containerId: String(entry.containerId || ""),
+-    suspended: Boolean(entry.suspended),
+-    suspendedTitle: String(entry.suspendedTitle || ""),
+-    scrollY: normalizeScrollY(entry.scrollY),
+-    videoTime: normalizeVideoTime(entry.videoTime),
+-    stackId: String(entry.stackId || ""),
+-    deleted: false,
+-    updatedAt,
+-    deviceId,
+-  };
+-}
+-
+-function cloneGroup(group) {
+-  if (group.deleted) {
+-    return {
+-      label: "",
+-      color: group.color || "blue",
+-      icon: "",
+-      defaultLabel: false,
+-      pinnedToPanel: true,
+-      noSuspend: false,
+-      downloadDir: "",
+-      bookmarksToolbarFolder: "",
+-      containerId: "",
+-      order: null,
+-      deleted: true,
+-      updatedAt: numberOrZero(group.updatedAt),
+-      deviceId: String(group.deviceId || ""),
+-    };
+-  }
+-  return {
+-    label: String(group.label ?? ""),
+-    color: String(group.color || "blue"),
+-    icon: String(group.icon || ""),
+-    defaultLabel: Boolean(group.defaultLabel),
+-    pinnedToPanel: group.pinnedToPanel !== false,
+-    noSuspend: Boolean(group.noSuspend),
+-    downloadDir: String(group.downloadDir || "").trim(),
+-    bookmarksToolbarFolder: String(group.bookmarksToolbarFolder || "").trim(),
+-    containerId: String(group.containerId || ""),
+-    order: normalizeOrder(group.order),
+-    deleted: false,
+-    updatedAt: numberOrZero(group.updatedAt),
+-    deviceId: String(group.deviceId || ""),
+-  };
+-}
+-
+-function cloneTab(entry) {
+-  if (entry.deleted) {
+-    return {
+-      deleted: true,
+-      updatedAt: numberOrZero(entry.updatedAt),
+-      deviceId: String(entry.deviceId || ""),
+-    };
+-  }
+-  return {
+-    url: String(entry.url ?? "about:blank"),
+-    pinned: Boolean(entry.pinned),
+-    order: Math.max(0, Math.floor(Number(entry.order) || 0)),
+-    splitKey: String(entry.splitKey || ""),
+-    containerId: String(entry.containerId || ""),
+-    suspended: Boolean(entry.suspended),
+-    suspendedTitle: String(entry.suspendedTitle || ""),
+-    scrollY: normalizeScrollY(entry.scrollY),
+-    videoTime: normalizeVideoTime(entry.videoTime),
+-    stackId: String(entry.stackId || ""),
+-    deleted: false,
+-    updatedAt: numberOrZero(entry.updatedAt),
+-    deviceId: String(entry.deviceId || ""),
+-  };
+-}
+-
+-function cloneStack(entry) {
+-  return normalizeStackFields(entry, {
+-    deleted: Boolean(entry.deleted),
+-    updatedAt: entry.updatedAt,
+-    deviceId: entry.deviceId,
+-  });
+-}
+-
+-export function cloneGroupRecord(record) {
+-  const tabs = {};
+-  for (const key of Object.keys(record.tabs || {}).sort()) {
+-    const entry = normalizeTabEntry(record.tabs[key]);
+-    if (entry) {
+-      tabs[key] = cloneTab(entry);
+-    }
+-  }
+-  const stacks = {};
+-  for (const key of Object.keys(record.stacks || {}).sort()) {
+-    const entry = normalizeStackEntry(record.stacks[key]);
+-    if (entry) {
+-      stacks[key] = cloneStack(entry);
+-    }
+-  }
+-  return {
+-    version: GROUP_RECORD_VERSION,
+-    cloudId: String(record.cloudId),
+-    group: cloneGroup(normalizeGroupFields(record.group, record.group || {})),
+-    tabs,
+-    stacks,
+-  };
+-}
+-
+-/**
+- * Validate and normalize a decrypted remote group record.
+- *
+- * @param {any} value
+- * @param {string} expectedCloudId
+- * @returns {object}
+- */
+-export function normalizeRemoteRecord(value, expectedCloudId) {
+-  if (
+-    !value ||
+-    value.version !== GROUP_RECORD_VERSION ||
+-    value.cloudId !== expectedCloudId ||
+-    !value.group ||
+-    typeof value.group !== "object" ||
+-    !value.tabs ||
+-    typeof value.tabs !== "object" ||
+-    Array.isArray(value.tabs)
+-  ) {
+-    throw new Error("invalid-group-record");
+-  }
+-  const group = normalizeGroupFields(value.group, value.group);
+-  const tabs = {};
+-  for (const [syncId, rawEntry] of Object.entries(value.tabs)) {
+-    if (!syncId || typeof syncId !== "string") {
+-      throw new Error("invalid-group-record");
+-    }
+-    const entry = normalizeTabEntry(rawEntry);
+-    if (!entry) {
+-      throw new Error("invalid-group-record");
+-    }
+-    tabs[syncId] = entry;
+-  }
+-  const stacks = {};
+-  if (value.stacks !== undefined) {
+-    if (
+-      !value.stacks ||
+-      typeof value.stacks !== "object" ||
+-      Array.isArray(value.stacks)
+-    ) {
+-      throw new Error("invalid-group-record");
+-    }
+-    for (const [stackId, rawEntry] of Object.entries(value.stacks)) {
+-      if (!stackId || typeof stackId !== "string") {
+-        throw new Error("invalid-group-record");
+-      }
+-      const entry = normalizeStackEntry(rawEntry);
+-      if (!entry) {
+-        throw new Error("invalid-group-record");
+-      }
+-      stacks[stackId] = entry;
+-    }
+-  }
+-  return {
+-    version: GROUP_RECORD_VERSION,
+-    cloudId: expectedCloudId,
+-    group,
+-    tabs,
+-    stacks,
+-  };
+-}
++import {
++  GROUP_RECORD_VERSION,
++  clockCompare,
++  cloneGroup,
++  cloneGroupRecord,
++  cloneStack,
++  cloneTab,
++  nextTimestamp,
++  normalizeGroupFields,
++  normalizeOrder,
++  normalizeScrollY,
++  normalizeStackColor,
++  normalizeStackFields,
++  normalizeStackIcon,
++  normalizeStackLabel,
++  normalizeStackSlot,
++  normalizeVideoTime,
++} from "chrome://browser/content/personal/personal-sync-engine-records.mjs";
++
++export {
++  GROUP_RECORD_VERSION,
++  canonicalGroupRecord,
++  canonicalWorld,
++  cloneGroupRecord,
++  compareClocks,
++  nextTimestamp,
++  normalizeRemoteRecord,
++  sameGroupRecord,
++  tabsInOrder,
++} from "chrome://browser/content/personal/personal-sync-engine-records.mjs";
+ 
+ function pickNewer(local, remote) {
+   if (!local) {
+@@ -791,63 +467,3 @@ export function collectLocalIntoShadow(
+ 
+   return changed;
+ }
+-
+-function stableStringify(value) {
+-  if (Array.isArray(value)) {
+-    return `[${value.map(stableStringify).join(",")}]`;
+-  }
+-  if (value && typeof value === "object") {
+-    const keys = Object.keys(value).sort();
+-    return `{${keys
+-      .map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
+-      .join(",")}}`;
+-  }
+-  return JSON.stringify(value);
+-}
+-
+-export function canonicalGroupRecord(record) {
+-  return {
+-    version: GROUP_RECORD_VERSION,
+-    cloudId: String(record.cloudId),
+-    group: cloneGroup(normalizeGroupFields(record.group, record.group)),
+-    tabs: Object.keys(record.tabs || {})
+-      .sort()
+-      .reduce((result, syncId) => {
+-        result[syncId] = cloneTab(normalizeTabEntry(record.tabs[syncId]));
+-        return result;
+-      }, {}),
+-    stacks: Object.keys(record.stacks || {})
+-      .sort()
+-      .reduce((result, stackId) => {
+-        result[stackId] = cloneStack(
+-          normalizeStackEntry(record.stacks[stackId])
+-        );
+-        return result;
+-      }, {}),
+-  };
+-}
+-
+-export function sameGroupRecord(a, b) {
+-  if (!a || !b) {
+-    return false;
+-  }
+-  return (
+-    stableStringify(canonicalGroupRecord(a)) ===
+-    stableStringify(canonicalGroupRecord(b))
+-  );
+-}
+-
+-export function canonicalWorld(records) {
+-  const result = {};
+-  for (const cloudId of Object.keys(records || {}).sort()) {
+-    result[cloudId] = canonicalGroupRecord(records[cloudId]);
+-  }
+-  return result;
+-}
+-
+-export function tabsInOrder(record) {
+-  return Object.entries(record?.tabs || {})
+-    .filter(([, entry]) => !entry.deleted)
+-    .sort(([, a], [, b]) => a.order - b.order || a.updatedAt - b.updatedAt)
+-    .map(([syncId, entry]) => ({ syncId, ...entry }));
+-}
+diff --git a/browser/components/personal/content/personal-sync-groups-apply.mjs b/browser/components/personal/content/personal-sync-groups-apply.mjs
+new file mode 100644
+index 000000000000..a4246911c83d
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-groups-apply.mjs
+@@ -0,0 +1,855 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { tabsInOrder } from "chrome://browser/content/personal/personal-sync-engine.mjs";
++import { sanitizeSyncedTabUrl } from "chrome://browser/content/personal/personal-sync-validation.mjs";
++import {
++  ATTR_GROUP_NO_SUSPEND,
++  ATTR_TAB_SUSPENDED,
++  getSuspendedTabTitle,
++  getSuspendedTabURL,
++  setSuspendedTabData,
++} from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
++import {
++  ATTR_GROUP_ICON,
++  getTabContainerId,
++  normalizeGroupIcon,
++  setGroupContainerId,
++} from "chrome://browser/content/personal/personal-containers.mjs";
++import {
++  isValidContainerSyncId,
++  resolveLocalContainerId,
++} from "chrome://browser/content/personal/personal-sync-containers.mjs";
++import {
++  ATTR_GROUP_DOWNLOAD_DIR,
++  normalizeGroupDownloadDir,
++  setGroupDownloadDirAttr,
++} from "chrome://browser/content/personal/personal-group-downloads.mjs";
++import {
++  ATTR_GROUP_BOOKMARKS_FOLDER,
++  normalizeBookmarksFolderGuid,
++  setGroupBookmarksFolderAttr,
++} from "chrome://browser/content/personal/personal-group-bookmarks.mjs";
++import {
++  ATTR_STACKS,
++  getTabStackId,
++  normalizeStack,
++  readStacks,
++  setTabStackId,
++  writeStacks,
++} from "chrome://browser/content/personal/personal-tab-stacks.mjs";
++import {
++  ATTR_CLOSE_PLACEHOLDER,
++  ATTR_CLOUD,
++  ATTR_CLOUD_ID,
++  ATTR_DEFAULT_LABEL,
++  ATTR_LOCAL_ONLY,
++  ATTR_MAIN_GROUP,
++  ATTR_PINNED,
++  ATTR_PINNED_TO_PANEL,
++  ATTR_SYNC_ID,
++  VALID_COLORS,
++  applySuspendedCustomValues,
++  getTabSyncedUrl,
++} from "chrome://browser/content/personal/personal-sync-groups-records.mjs";
++
++function displayLabel(manager, groupRecord) {
++  if (groupRecord.defaultLabel) {
++    return manager.defaultGroupLabel || "Main";
++  }
++  return String(groupRecord.label || "");
++}
++
++function createCloudGroup(manager, cloudId, groupRecord) {
++  const label = displayLabel(manager, groupRecord) || "Group";
++  const color = VALID_COLORS.has(groupRecord.color)
++    ? groupRecord.color
++    : "blue";
++  const containerSyncId = String(groupRecord.containerId || "");
++  let localContainerId = 0;
++  if (containerSyncId) {
++    if (!isValidContainerSyncId(containerSyncId)) {
++      return null;
++    }
++    localContainerId = resolveLocalContainerId(containerSyncId);
++    if (!localContainerId) {
++      return null;
++    }
++  }
++  let group = null;
++  try {
++    group = gBrowser.addTabGroup([], {
++      allowEmpty: true,
++      label,
++      color,
++    });
++  } catch (error) {
++    console.error("PersonalSync: cannot create cloud group", error);
++    return null;
++  }
++  if (!group) {
++    return null;
++  }
++  group.setAttribute(ATTR_CLOUD, "true");
++  group.setAttribute(ATTR_CLOUD_ID, cloudId);
++  group.setAttribute(
++    ATTR_PINNED_TO_PANEL,
++    groupRecord.pinnedToPanel === false ? "false" : "true"
++  );
++  if (groupRecord.noSuspend) {
++    group.setAttribute(ATTR_GROUP_NO_SUSPEND, "true");
++  }
++  const downloadDir = normalizeGroupDownloadDir(groupRecord.downloadDir);
++  if (downloadDir) {
++    group.setAttribute(ATTR_GROUP_DOWNLOAD_DIR, downloadDir);
++  }
++  const bookmarksFolder = normalizeBookmarksFolderGuid(
++    groupRecord.bookmarksToolbarFolder
++  );
++  if (bookmarksFolder) {
++    group.setAttribute(ATTR_GROUP_BOOKMARKS_FOLDER, bookmarksFolder);
++  }
++  if (cloudId === "main") {
++    group.setAttribute(ATTR_MAIN_GROUP, "true");
++  }
++  const icon = normalizeGroupIcon(groupRecord.icon);
++  if (icon) {
++    group.setAttribute(ATTR_GROUP_ICON, icon);
++  }
++  if (groupRecord.defaultLabel) {
++    group.setAttribute(ATTR_DEFAULT_LABEL, "true");
++  }
++  setGroupContainerId(group, localContainerId);
++  return group;
++}
++
++function updateCloudGroup(manager, group, record, cloudId) {
++  const groupRecord = record.group;
++  const containerSyncId = String(groupRecord.containerId || "");
++  const localContainerId = containerSyncId
++    ? resolveLocalContainerId(containerSyncId)
++    : 0;
++  if (containerSyncId && !localContainerId) {
++    return false;
++  }
++  if (!group.hasAttribute(ATTR_CLOUD)) {
++    group.setAttribute(ATTR_CLOUD, "true");
++  }
++  if (group.getAttribute(ATTR_CLOUD_ID) !== cloudId) {
++    group.setAttribute(ATTR_CLOUD_ID, cloudId);
++  }
++  if (group.hasAttribute(ATTR_LOCAL_ONLY)) {
++    group.removeAttribute(ATTR_LOCAL_ONLY);
++  }
++  if (cloudId === "main" && !group.hasAttribute(ATTR_MAIN_GROUP)) {
++    group.setAttribute(ATTR_MAIN_GROUP, "true");
++  }
++  const pinnedValue = groupRecord.pinnedToPanel === false ? "false" : "true";
++  if (group.getAttribute(ATTR_PINNED_TO_PANEL) !== pinnedValue) {
++    group.setAttribute(ATTR_PINNED_TO_PANEL, pinnedValue);
++  }
++  if (groupRecord.noSuspend) {
++    if (!group.hasAttribute(ATTR_GROUP_NO_SUSPEND)) {
++      group.setAttribute(ATTR_GROUP_NO_SUSPEND, "true");
++    }
++  } else if (group.hasAttribute(ATTR_GROUP_NO_SUSPEND)) {
++    group.removeAttribute(ATTR_GROUP_NO_SUSPEND);
++  }
++  const downloadDir = normalizeGroupDownloadDir(groupRecord.downloadDir);
++  if (setGroupDownloadDirAttr(group, downloadDir)) {
++    manager.downloads?.applyGroup?.(group);
++  }
++  const bookmarksFolder = normalizeBookmarksFolderGuid(
++    groupRecord.bookmarksToolbarFolder
++  );
++  if (setGroupBookmarksFolderAttr(group, bookmarksFolder)) {
++    manager.bookmarks?.onGroupSettingsChanged?.(group);
++  }
++  const wantDefaultLabel = Boolean(groupRecord.defaultLabel);
++  if (wantDefaultLabel) {
++    if (!group.hasAttribute(ATTR_DEFAULT_LABEL)) {
++      group.setAttribute(ATTR_DEFAULT_LABEL, "true");
++    }
++  } else if (group.hasAttribute(ATTR_DEFAULT_LABEL)) {
++    group.removeAttribute(ATTR_DEFAULT_LABEL);
++  }
++  const label = wantDefaultLabel
++    ? manager.defaultGroupLabel || "Main"
++    : String(groupRecord.label || "");
++  if (group.label !== label) {
++    try {
++      group.label = label;
++    } catch (error) {
++      // Ignore invalid group label update.
++    }
++  }
++  const color = VALID_COLORS.has(groupRecord.color)
++    ? groupRecord.color
++    : "blue";
++  if (group.color !== color) {
++    try {
++      group.color = color;
++    } catch (error) {
++      // Ignore invalid color.
++    }
++  }
++  const icon = normalizeGroupIcon(groupRecord.icon);
++  if (icon) {
++    if (group.getAttribute(ATTR_GROUP_ICON) !== icon) {
++      group.setAttribute(ATTR_GROUP_ICON, icon);
++    }
++  } else if (group.hasAttribute(ATTR_GROUP_ICON)) {
++    group.removeAttribute(ATTR_GROUP_ICON);
++  }
++  setGroupContainerId(group, localContainerId);
++  return true;
++}
++
++function findCloudGroupInWindow(manager, syncId, excludedGroup) {
++  for (const group of Array.from(manager.groups || [])) {
++    if (
++      group === excludedGroup ||
++      !group?.isConnected ||
++      group.hasAttribute(ATTR_LOCAL_ONLY) ||
++      !group.hasAttribute(ATTR_CLOUD)
++    ) {
++      continue;
++    }
++    for (const tab of group.tabs) {
++      if (tab.getAttribute(ATTR_SYNC_ID) === syncId) {
++        return tab;
++      }
++    }
++  }
++  return null;
++}
++
++function removeTabQuietly(tab) {
++  if (!tab?.isConnected) {
++    return;
++  }
++  try {
++    gBrowser.removeTab(tab, { animate: false, skipSessionStore: true });
++  } catch (error) {
++    console.error("PersonalSync: cannot remove remote-deleted tab", error);
++  }
++}
++
++function yieldToMainThread() {
++  return new Promise(resolve => {
++    const win = gBrowser?.ownerGlobal;
++    if (win?.setTimeout) {
++      win.setTimeout(resolve, 0);
++    } else {
++      resolve();
++    }
++  });
++}
++
++function removeCloudGroup(manager, group) {
++  if (!group?.isConnected) {
++    return;
++  }
++  for (const tab of [...group.tabs]) {
++    removeTabQuietly(tab);
++  }
++  if (group.isConnected) {
++    manager.removeGroupNodeForSync(group);
++  }
++}
++
++function getGroupSplitWrappers(group) {
++  return Array.from(group?.children || []).filter(
++    node => node.localName === "tab-split-view-wrapper"
++  );
++}
++
++function applyRecordStacks(group, record) {
++  const localStacks = readStacks(group);
++  const recordStacks = record.stacks || {};
++  const next = [];
++  for (const [stackId, entry] of Object.entries(recordStacks)) {
++    if (entry.deleted) {
++      continue;
++    }
++    const stack = normalizeStack({
++      id: stackId,
++      label: entry.label,
++      color: entry.color,
++      icon: entry.icon,
++      collapsed: Boolean(entry.collapsed),
++      slot: entry.slot,
++    });
++    if (stack) {
++      next.push(stack);
++    }
++  }
++  for (const stack of localStacks) {
++    if (
++      !Object.prototype.hasOwnProperty.call(recordStacks, stack.id) &&
++      !next.some(item => item.id === stack.id)
++    ) {
++      // A folder that only contains non-synced tabs stays local.
++      next.push(stack);
++    }
++  }
++  const before = group.getAttribute(ATTR_STACKS) || "";
++  const written = writeStacks(group, next);
++  const after = group.getAttribute(ATTR_STACKS) || "";
++  return { stacks: written, changed: before !== after };
++}
++
++async function reconcileGroupTabs(manager, group, record) {
++  const appliedStacks = applyRecordStacks(group, record);
++  const liveStackIds = new Set(appliedStacks.stacks.map(stack => stack.id));
++  const desired = tabsInOrder(record);
++  const desiredIds = new Set(desired.map(entry => entry.syncId));
++  const localById = new Map();
++  for (const tab of [...group.tabs]) {
++    const syncId = tab.getAttribute(ATTR_SYNC_ID);
++    if (syncId) {
++      localById.set(syncId, tab);
++    }
++  }
++  const orderedEntries = [];
++  let processedSinceYield = 0;
++  for (const entry of desired) {
++    const { syncId, pinned } = entry;
++    const url = sanitizeSyncedTabUrl(entry.url);
++    const containerSyncId = String(
++      entry.containerId || record.group?.containerId || ""
++    );
++    let desiredContainerId = containerSyncId
++      ? resolveLocalContainerId(containerSyncId)
++      : 0;
++    if (containerSyncId && !desiredContainerId) {
++      desiredContainerId = record.group?.containerId
++        ? resolveLocalContainerId(record.group.containerId)
++        : 0;
++    }
++    let tab = localById.get(syncId) || null;
++    if (tab && tab.group !== group) {
++      tab = null;
++    }
++    if (!tab) {
++      const other = findCloudGroupInWindow(manager, syncId, group);
++      if (other?.group && !other.group.hasAttribute(ATTR_LOCAL_ONLY)) {
++        try {
++          group.addTabs([other]);
++          if (other.group === group) {
++            tab = other;
++            localById.set(syncId, tab);
++          }
++        } catch (error) {
++          console.error("PersonalSync: cannot move tab between groups", error);
++        }
++      }
++    }
++    if (!tab) {
++      let created = null;
++      const wantSuspended = Boolean(entry.suspended) && Boolean(url);
++      // Cloud restore of large groups must not eagerly load thousands of
++      // pages: unsuspended tabs are restored as normal lazy/pending tabs
++      // (they load when selected), suspended ones keep the personal
++      // placeholder. The cloud `suspended` flag itself stays intact.
++      const lazyRestore =
++        Boolean(url) && url !== "about:blank" && url !== "about:opentabs";
++      try {
++        const options = {
++          inBackground: true,
++          tabGroup: group,
++          userContextId: desiredContainerId || 0,
++        };
++        if (lazyRestore) {
++          options.createLazyBrowser = true;
++          options.lazyTabTitle = entry.suspendedTitle || url;
++        }
++        created = gBrowser.addTrustedTab(url || "about:blank", options);
++      } catch (error) {
++        try {
++          created = gBrowser.addTrustedTab("about:blank", {
++            inBackground: true,
++            tabGroup: group,
++            userContextId: desiredContainerId || 0,
++          });
++        } catch (fallbackError) {
++          created = null;
++        }
++      }
++      if (!created) {
++        continue;
++      }
++      created.setAttribute(ATTR_SYNC_ID, syncId);
++      if (pinned) {
++        created.setAttribute(ATTR_PINNED, "true");
++      }
++      try {
++        if (created.group !== group) {
++          group.addTabs([created]);
++        }
++      } catch (error) {
++        removeTabQuietly(created);
++        continue;
++      }
++      if (
++        wantSuspended &&
++        created.hasAttribute("pending") &&
++        !created.hasAttribute(ATTR_TAB_SUSPENDED)
++      ) {
++        setSuspendedTabData(created, url, entry.suspendedTitle || url);
++        applySuspendedCustomValues(created, entry);
++      }
++      tab = created;
++      localById.set(syncId, tab);
++    }
++    if (
++      tab?.isConnected &&
++      tab.group === group &&
++      getTabContainerId(tab) !== desiredContainerId
++    ) {
++      let recreated = null;
++      try {
++        recreated = await manager.recreateTabInContext(
++          tab,
++          desiredContainerId,
++          { targetGroup: group }
++        );
++      } catch (error) {
++        recreated = null;
++      }
++      if (!recreated?.isConnected) {
++        continue;
++      }
++      if (recreated.group !== group) {
++        try {
++          group.addTabs([recreated]);
++        } catch (error) {
++          removeTabQuietly(recreated);
++          continue;
++        }
++      }
++      recreated.setAttribute(ATTR_SYNC_ID, syncId);
++      localById.set(syncId, recreated);
++      tab = recreated;
++    }
++    if (!tab?.isConnected || tab.group !== group) {
++      continue;
++    }
++    if (tab.getAttribute(ATTR_SYNC_ID) !== syncId) {
++      tab.setAttribute(ATTR_SYNC_ID, syncId);
++    }
++    if (pinned) {
++      if (!tab.hasAttribute(ATTR_PINNED)) {
++        tab.setAttribute(ATTR_PINNED, "true");
++      }
++    } else if (tab.hasAttribute(ATTR_PINNED)) {
++      tab.removeAttribute(ATTR_PINNED);
++    }
++    const tabStackId =
++      !pinned && entry.stackId && liveStackIds.has(entry.stackId)
++        ? entry.stackId
++        : "";
++    if (getTabStackId(tab) !== tabStackId) {
++      setTabStackId(tab, tabStackId);
++    }
++
++    const suspension =
++      gBrowser.ownerGlobal?.PersonalTabSuspension || null;
++    const isSuspended = tab.hasAttribute(ATTR_TAB_SUSPENDED);
++    const suspendedTitle = entry.suspendedTitle || url || "";
++    if (entry.suspended && url) {
++      if (!isSuspended) {
++        let suspendedNow = false;
++        if (suspension?.suspendTab) {
++          try {
++            suspendedNow = await suspension.suspendTab(tab, {
++              manual: true,
++            });
++          } catch (error) {
++            suspendedNow = false;
++          }
++        }
++        if (suspendedNow) {
++          setSuspendedTabData(tab, url, suspendedTitle);
++          applySuspendedCustomValues(tab, entry);
++        }
++      } else {
++        if (
++          getSuspendedTabURL(tab) !== url ||
++          getSuspendedTabTitle(tab) !== suspendedTitle
++        ) {
++          setSuspendedTabData(tab, url, suspendedTitle);
++        }
++        applySuspendedCustomValues(tab, entry);
++      }
++    } else if (!entry.suspended && isSuspended) {
++      if (suspension?.restoreTab) {
++        try {
++          await suspension.restoreTab(tab);
++        } catch (error) {
++          // Keep the placeholder if restoring is not possible right now.
++        }
++      }
++    }
++
++    const currentUrl = getTabSyncedUrl(tab);
++    const keepSuspended =
++      entry.suspended && tab.hasAttribute(ATTR_TAB_SUSPENDED);
++    if (url && url !== currentUrl && !keepSuspended) {
++      try {
++        tab.linkedBrowser.loadURI(Services.io.newURI(url), {
++          triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
++        });
++      } catch (error) {
++        // Keep the existing document when the remote URL cannot be loaded.
++      }
++    }
++    orderedEntries.push({ entry, tab });
++    if (++processedSinceYield >= 25) {
++      processedSinceYield = 0;
++      await yieldToMainThread();
++    }
++  }
++
++  for (const [syncId, tab] of [...localById.entries()]) {
++    if (desiredIds.has(syncId)) {
++      continue;
++    }
++    if (tab?.isConnected && tab.group === group && record.tabs[syncId]?.deleted) {
++      removeTabQuietly(tab);
++    }
++  }
++
++  if (orderedEntries.length) {
++    for (const tab of [...group.tabs]) {
++      if (tab.hasAttribute(ATTR_CLOSE_PLACEHOLDER)) {
++        removeTabQuietly(tab);
++      }
++    }
++
++    const blockEntries = new Map();
++    for (const { entry, tab } of orderedEntries) {
++      if (
++        !entry.splitKey ||
++        entry.pinned ||
++        !tab?.isConnected ||
++        tab.group !== group
++      ) {
++        continue;
++      }
++      if (!blockEntries.has(entry.splitKey)) {
++        blockEntries.set(entry.splitKey, []);
++      }
++      blockEntries.get(entry.splitKey).push({ entry, tab });
++    }
++    for (const [key, items] of [...blockEntries.entries()]) {
++      if (items.length < 2) {
++        blockEntries.delete(key);
++      }
++    }
++
++    const units = [];
++    const placedBlocks = new Set();
++    for (const { entry, tab } of orderedEntries) {
++      const key = entry.splitKey;
++      if (key && blockEntries.has(key)) {
++        if (placedBlocks.has(key)) {
++          continue;
++        }
++        placedBlocks.add(key);
++        const tabs = blockEntries
++          .get(key)
++          .map(item => item.tab)
++          .filter(tabItem => tabItem?.isConnected && tabItem.group === group);
++        if (tabs.length >= 2) {
++          units.push({ splitKey: key, tabs });
++        }
++      } else if (tab?.isConnected && tab.group === group) {
++        units.push({ splitKey: "", tabs: [tab] });
++      }
++    }
++
++    const desiredTabs = units.flatMap(unit => unit.tabs);
++    const desiredBlocks = new Map();
++    for (const unit of units) {
++      if (unit.splitKey && unit.tabs.length >= 2) {
++        desiredBlocks.set(unit.splitKey, unit.tabs);
++      }
++    }
++    const desiredTabBlockKey = new Map();
++    for (const [key, tabs] of desiredBlocks) {
++      for (const tab of tabs) {
++        desiredTabBlockKey.set(tab, key);
++      }
++    }
++
++    const currentSynced = [...group.tabs].filter(tab =>
++      desiredIds.has(tab.getAttribute(ATTR_SYNC_ID))
++    );
++    const alreadyOrdered =
++      currentSynced.length === desiredTabs.length &&
++      currentSynced.every((tab, index) => tab === desiredTabs[index]);
++
++    const localWrappers = getGroupSplitWrappers(group).filter(wrapper =>
++      wrapper.tabs.some(tab => tab.hasAttribute(ATTR_SYNC_ID))
++    );
++    let hasIncompatibleWrapper = false;
++    for (const wrapper of localWrappers) {
++      const tabs = wrapper.tabs.slice();
++      const key = desiredTabBlockKey.get(tabs[0]);
++      const expected = key ? desiredBlocks.get(key) || [] : [];
++      if (
++        !key ||
++        expected.length !== tabs.length ||
++        !expected.every((tab, index) => tab === tabs[index])
++      ) {
++        hasIncompatibleWrapper = true;
++        break;
++      }
++    }
++
++    if (hasIncompatibleWrapper || (!alreadyOrdered && localWrappers.length)) {
++      // Split View wrappers keep tabs out of the direct group child list;
++      // detach them before reordering and rebuild the desired pairs below.
++      for (const wrapper of localWrappers) {
++        try {
++          wrapper.unsplitTabs();
++        } catch (error) {
++          console.error("PersonalSync: cannot unsplit local split view", error);
++        }
++      }
++    }
++
++    if (!alreadyOrdered) {
++      // Reorder only the synced tabs, moving a tab right after its predecessor
++      // when needed. Unsynced tabs (new tab page, blank tabs, container tabs,
++      // closes in progress) stay in place instead of drifting to the front.
++      let previous = null;
++      for (const tab of desiredTabs) {
++        if (!tab?.isConnected || tab.group !== group) {
++          continue;
++        }
++        if (!previous) {
++          previous = tab;
++          continue;
++        }
++        const tabsNow = [...group.tabs];
++        const previousIndex = tabsNow.indexOf(previous);
++        const tabIndex = tabsNow.indexOf(tab);
++        if (previousIndex === -1 || tabIndex === -1) {
++          previous = tab;
++          continue;
++        }
++        if (tabIndex < previousIndex) {
++          try {
++            group.insertBefore(tab, previous.nextSibling);
++          } catch (error) {
++            // Keep current order if the native group rejects the move.
++          }
++        }
++        previous = tab;
++      }
++      for (const tabs of desiredBlocks.values()) {
++        for (let index = 1; index < tabs.length; index++) {
++          const previousTab = tabs[index - 1];
++          const tab = tabs[index];
++          if (
++            !previousTab?.isConnected ||
++            !tab?.isConnected ||
++            previousTab.group !== group ||
++            tab.group !== group
++          ) {
++            continue;
++          }
++          if (tab.previousElementSibling !== previousTab) {
++            try {
++              group.insertBefore(tab, previousTab.nextSibling);
++            } catch (error) {
++              // Keep current order if the native group rejects the move.
++            }
++          }
++        }
++      }
++    }
++
++    for (const tabs of desiredBlocks.values()) {
++      const liveTabs = tabs.filter(
++        tab => tab?.isConnected && tab.group === group
++      );
++      if (liveTabs.length < 2) {
++        continue;
++      }
++      const firstWrapper = liveTabs[0].splitview;
++      if (
++        firstWrapper &&
++        firstWrapper.tabs.length === liveTabs.length &&
++        liveTabs.every((tab, index) => firstWrapper.tabs[index] === tab)
++      ) {
++        continue;
++      }
++      const wrappersToSplit = new Set(
++        liveTabs.map(tab => tab.splitview).filter(Boolean)
++      );
++      for (const wrapper of wrappersToSplit) {
++        try {
++          wrapper.unsplitTabs();
++        } catch (error) {
++          console.error("PersonalSync: cannot replace split view pair", error);
++        }
++      }
++      const readyTabs = liveTabs.filter(
++        tab => tab?.isConnected && tab.group === group && !tab.splitview
++      );
++      if (readyTabs.length < 2) {
++        continue;
++      }
++      try {
++        gBrowser.addTabSplitView(readyTabs, { insertBefore: readyTabs[0] });
++      } catch (error) {
++        console.error("PersonalSync: cannot create split view", error);
++      }
++    }
++  }
++  manager.normalizeStacksAfterSync?.(group);
++}
++
++/**
++ * Apply the merged cloud world to the primary window DOM while suppressing
++ * local change events.
++ *
++ * @param {object} options
++ * @param {object} options.manager
++ * @param {Record<string, object>} options.mergedGroups
++ */
++export async function applyMergedWorld({ manager, mergedGroups }) {
++  manager.suppressEvents++;
++  let finished = false;
++  try {
++    const domGroups = new Map();
++    for (const group of Array.from(manager.groups || [])) {
++      if (!group?.isConnected || group.hasAttribute(ATTR_LOCAL_ONLY)) {
++        continue;
++      }
++      if (!group.hasAttribute(ATTR_CLOUD)) {
++        continue;
++      }
++      let cloudId = group.getAttribute(ATTR_CLOUD_ID);
++      if (manager.isDefaultGroup(group)) {
++        cloudId = "main";
++      }
++      if (cloudId) {
++        domGroups.set(cloudId, group);
++      }
++    }
++    const mainGroup =
++      Array.from(manager.groups || []).find(
++        item => item?.isConnected && manager.isDefaultGroup(item)
++      ) || null;
++    const mainLocalOnly = Boolean(mainGroup?.hasAttribute(ATTR_LOCAL_ONLY));
++
++    const recordOrder = record => {
++      const value = record?.group?.order;
++      if (value === null || value === undefined) {
++        return null;
++      }
++      const order = Number(value);
++      return Number.isFinite(order) && order >= 0 ? Math.floor(order) : null;
++    };
++    const entries = Object.entries(mergedGroups || {}).sort(([aId, a], [bId, b]) => {
++      const aOrder = recordOrder(a);
++      const bOrder = recordOrder(b);
++      if (aOrder != null && bOrder != null && aOrder !== bOrder) {
++        return aOrder - bOrder;
++      }
++      if ((aOrder != null) !== (bOrder != null)) {
++        return aOrder != null ? -1 : 1;
++      }
++      if (aId === "main") {
++        return -1;
++      }
++      if (bId === "main") {
++        return 1;
++      }
++      return aId.localeCompare(bId);
++    });
++
++    for (const [cloudId, record] of entries) {
++      if (cloudId === "main" && mainLocalOnly) {
++        // The main group is local-only on this device; keep the remote main
++        // record for other devices without applying it here.
++        continue;
++      }
++      let group = domGroups.get(cloudId) || null;
++      if (record.group.deleted) {
++        if (group?.isConnected) {
++          removeCloudGroup(manager, group);
++          domGroups.delete(cloudId);
++        }
++        continue;
++      }
++      if (!group?.isConnected) {
++        if (cloudId === "main") {
++          group = mainGroup;
++        }
++        if (!group?.isConnected) {
++          group = createCloudGroup(manager, cloudId, record.group);
++          if (group) {
++            domGroups.set(cloudId, group);
++          }
++        }
++      }
++      if (!group?.isConnected) {
++        continue;
++      }
++      if (!updateCloudGroup(manager, group, record, cloudId)) {
++        continue;
++      }
++      await reconcileGroupTabs(manager, group, record);
++      await yieldToMainThread();
++    }
++    const orderedGroups = entries
++      .filter(
++        ([cloudId, record]) =>
++          !(cloudId === "main" && mainLocalOnly) && !record.group.deleted
++      )
++      .map(([cloudId]) => domGroups.get(cloudId))
++      .filter(
++        group =>
++          group?.isConnected &&
++          group.hasAttribute(ATTR_CLOUD) &&
++          !group.hasAttribute(ATTR_LOCAL_ONLY)
++      );
++    if (orderedGroups.length > 1) {
++      manager.applyGroupOrder(orderedGroups, { notify: false });
++    }
++    // Let the manager's queued TabGroupCreate microtasks observe suppression
++    // while event suppression is still active.
++    await Promise.resolve();
++    finished = true;
++  } finally {
++    manager.suppressEvents--;
++    if (finished) {
++      manager.normalizePinnedTabOrder?.();
++      manager.ensureValidActiveGroupAfterSync();
++      manager.downloads?.applyAll?.();
++      manager.bookmarks?.applyActiveGroup?.({ animate: false });
++      manager.ui?.scheduleUpdate?.();
++    }
++  }
++}
++
++export function stripCloudAttributes(manager) {
++  for (const group of Array.from(manager.groups || [])) {
++    if (!group?.isConnected) {
++      continue;
++    }
++    group.removeAttribute(ATTR_CLOUD);
++    group.removeAttribute(ATTR_CLOUD_ID);
++    group.removeAttribute(ATTR_LOCAL_ONLY);
++    for (const tab of group.tabs || []) {
++      tab.removeAttribute(ATTR_SYNC_ID);
++    }
++  }
++  manager.ui?.scheduleUpdate();
++}
+diff --git a/browser/components/personal/content/personal-sync-groups-records.mjs b/browser/components/personal/content/personal-sync-groups-records.mjs
+new file mode 100644
+index 000000000000..b0a207b2e839
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-groups-records.mjs
+@@ -0,0 +1,396 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { sanitizeSyncedTabUrl } from "chrome://browser/content/personal/personal-sync-validation.mjs";
++import {
++  ATTR_GROUP_NO_SUSPEND,
++  ATTR_TAB_SUSPENDED,
++  getSuspendedTabTitle,
++  getSuspendedTabURL,
++} from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
++import {
++  ATTR_GROUP_ICON,
++  getGroupContainerId,
++  getTabContainerId,
++  isPrivateTab,
++  isPublicContainerId,
++  normalizeGroupIcon,
++} from "chrome://browser/content/personal/personal-containers.mjs";
++import { getContainerSyncIdForLocalId } from "chrome://browser/content/personal/personal-sync-containers.mjs";
++import { getGroupDownloadDir } from "chrome://browser/content/personal/personal-group-downloads.mjs";
++import { getGroupBookmarksFolder } from "chrome://browser/content/personal/personal-group-bookmarks.mjs";
++import {
++  getTabStackId,
++  isStackableTab,
++  readStacks,
++} from "chrome://browser/content/personal/personal-tab-stacks.mjs";
++
++const { SessionStore } = ChromeUtils.importESModule(
++  "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs"
++);
++
++const SUSPENDED_SCROLL_KEY = "personal-suspended-scroll-y";
++const SUSPENDED_VIDEO_TIME_KEY = "personal-suspended-video-time";
++
++function setCustomSuspendedValue(tab, key, value) {
++  try {
++    if (value) {
++      SessionStore.setCustomTabValue?.(tab, key, String(value));
++    } else {
++      SessionStore.deleteCustomTabValue?.(tab, key);
++    }
++  } catch (error) {
++    // Persisting restoration state is best-effort.
++  }
++}
++
++export function applySuspendedCustomValues(tab, entry) {
++  const scrollY = Number(entry.scrollY);
++  setCustomSuspendedValue(
++    tab,
++    SUSPENDED_SCROLL_KEY,
++    Number.isFinite(scrollY) && scrollY > 0 ? Math.round(scrollY) : ""
++  );
++  const videoTime = Number(entry.videoTime);
++  setCustomSuspendedValue(
++    tab,
++    SUSPENDED_VIDEO_TIME_KEY,
++    Number.isFinite(videoTime) && videoTime > 0 ? videoTime : ""
++  );
++}
++
++export const ATTR_CLOUD = "personal-cloud";
++export const ATTR_CLOUD_ID = "personal-cloud-id";
++export const ATTR_LOCAL_ONLY = "personal-local-only";
++export const ATTR_SYNC_ID = "personal-sync-id";
++export const ATTR_PINNED = "personal-pinned";
++export const ATTR_DEFAULT_LABEL = "personal-default-label";
++export const ATTR_MAIN_GROUP = "personal-main-group";
++export const ATTR_PINNED_TO_PANEL = "personal-pinned-to-panel";
++export const ATTR_CLOSE_PLACEHOLDER = "personal-close-placeholder";
++
++export const VALID_COLORS = new Set([
++  "blue",
++  "purple",
++  "cyan",
++  "orange",
++  "yellow",
++  "pink",
++  "green",
++  "gray",
++  "red",
++  "violet",
++]);
++
++function newId() {
++  return crypto.randomUUID();
++}
++
++export function getGroupCloudId(manager, group) {
++  if (!group?.isConnected) {
++    return null;
++  }
++  if (manager.isDefaultGroup(group)) {
++    return "main";
++  }
++  return group.getAttribute(ATTR_CLOUD_ID) || null;
++}
++
++const NON_SYNCED_URLS = new Set([
++  "chrome://browser/content/blanktab.html",
++  "about:newtab",
++  "about:home",
++  "about:welcome",
++  "about:blank",
++]);
++
++export function isSyncableTab(tab) {
++  if (!tab?.isConnected) {
++    return false;
++  }
++  const containerId = getTabContainerId(tab);
++  if (containerId !== 0 && !isPublicContainerId(containerId)) {
++    return false;
++  }
++  const url = getTabSyncedUrl(tab);
++  return Boolean(
++    !tab.closing &&
++      !tab.hidden &&
++      tab.linkedBrowser &&
++      !tab.hasAttribute(ATTR_CLOSE_PLACEHOLDER) &&
++      !isPrivateTab(tab) &&
++      !NON_SYNCED_URLS.has(url) &&
++      sanitizeSyncedTabUrl(url)
++  );
++}
++
++export function getTabSyncedUrl(tab) {
++  try {
++    const suspendedURL = getSuspendedTabURL(tab);
++    if (suspendedURL) {
++      return suspendedURL;
++    }
++    try {
++      const win =
++        tab?.ownerDocument?.defaultView ||
++        Services.wm.getMostRecentWindow("navigator:browser");
++      const pendingURL = win?.PersonalTabSuspension?.getTabPageURL?.(tab) || "";
++      if (
++        pendingURL &&
++        pendingURL !== "about:blank" &&
++        pendingURL !== "about:newtab"
++      ) {
++        return pendingURL;
++      }
++    } catch (error) {
++      // Fall through to the direct browser URI.
++    }
++    const direct = tab?.linkedBrowser?.currentURI?.spec || "";
++    if (direct && direct !== "about:blank") {
++      return direct;
++    }
++    // Session-restored lazy tabs (including tabs restored inside a Split View
++    // or a background group) may not have loaded their browser yet and expose
++    // about:blank as currentURI. Keep their saved URL so sync does not mistake
++    // them for blank tabs and tombstone them.
++    const stateText = globalThis.SessionStore?.getTabState?.(tab);
++    if (stateText) {
++      const state = JSON.parse(stateText);
++      const entries = state.entries || [];
++      if (entries.length) {
++        let index = Number(state.index) - 1;
++        if (!Number.isFinite(index) || index < 0) {
++          index = entries.length - 1;
++        }
++        index = Math.min(index, entries.length - 1);
++        const savedURL = entries[index]?.url || "";
++        if (savedURL) {
++          return savedURL;
++        }
++      }
++    }
++    return direct;
++  } catch (error) {
++    return "";
++  }
++}
++
++export function ensureTabSyncIds(group) {
++  if (!group?.isConnected) {
++    return;
++  }
++  for (const tab of group.tabs) {
++    if (!tab.hasAttribute(ATTR_SYNC_ID)) {
++      tab.setAttribute(ATTR_SYNC_ID, newId());
++    }
++  }
++}
++
++export function ensureGroupCloud(manager, group, { shouldSync = true } = {}) {
++  if (!group?.isConnected || !shouldSync) {
++    return false;
++  }
++  if (group.hasAttribute(ATTR_LOCAL_ONLY)) {
++    return false;
++  }
++  let cloudId = group.getAttribute(ATTR_CLOUD_ID);
++  if (manager.isDefaultGroup(group)) {
++    cloudId = "main";
++  } else if (!cloudId || cloudId === "main") {
++    cloudId = newId();
++  }
++  let changed = false;
++  if (group.getAttribute(ATTR_CLOUD_ID) !== cloudId) {
++    group.setAttribute(ATTR_CLOUD_ID, cloudId);
++    changed = true;
++  }
++  if (!group.hasAttribute(ATTR_CLOUD)) {
++    group.setAttribute(ATTR_CLOUD, "true");
++    changed = true;
++  }
++  ensureTabSyncIds(group);
++  return changed;
++}
++
++export function markAllGroupsCloudByDefault(manager, shouldSync) {
++  if (!shouldSync) {
++    return false;
++  }
++  let changed = false;
++  for (const group of Array.from(manager.groups || [])) {
++    if (!group?.isConnected) {
++      continue;
++    }
++    if (
++      getGroupContainerId(group) > 0 &&
++      group.hasAttribute(ATTR_LOCAL_ONLY)
++    ) {
++      // Container groups used to be forced local-only; now they sync with
++      // their container binding and tabs.
++      group.removeAttribute(ATTR_LOCAL_ONLY);
++      changed = true;
++    }
++    if (group.hasAttribute(ATTR_LOCAL_ONLY)) {
++      continue;
++    }
++    if (ensureGroupCloud(manager, group, { shouldSync: true })) {
++      changed = true;
++    }
++  }
++  return changed;
++}
++
++export function isMainGroupLocalOnly(manager) {
++  const mainGroup = Array.from(manager.groups || []).find(
++    group => group?.isConnected && manager.isDefaultGroup(group)
++  );
++  return Boolean(mainGroup?.hasAttribute(ATTR_LOCAL_ONLY));
++}
++
++export function collectLocalSnapshot(manager) {
++  const groups = [];
++  for (const group of Array.from(manager.groups || [])) {
++    if (
++      !group?.isConnected ||
++      group.hasAttribute(ATTR_LOCAL_ONLY) ||
++      !group.hasAttribute(ATTR_CLOUD)
++    ) {
++      continue;
++    }
++    const cloudId = getGroupCloudId(manager, group);
++    if (!cloudId) {
++      continue;
++    }
++    if (group.getAttribute(ATTR_CLOUD_ID) !== cloudId) {
++      group.setAttribute(ATTR_CLOUD_ID, cloudId);
++    }
++    ensureTabSyncIds(group);
++    const defaultLabel = group.hasAttribute(ATTR_DEFAULT_LABEL);
++    const groupContainerId = getGroupContainerId(group);
++    const groupContainerSyncId = groupContainerId
++      ? getContainerSyncIdForLocalId(groupContainerId, { create: true })
++      : "";
++    const groupTabs = [...group.tabs];
++    const splitKeys = new Map();
++    for (const tab of groupTabs) {
++      const splitview = tab.splitview;
++      if (!splitview || splitKeys.has(tab)) {
++        continue;
++      }
++      const allMembers = splitview.tabs.filter(
++        member => member.group === group
++      );
++      if (allMembers.some(member => member.hasAttribute(ATTR_PINNED))) {
++        continue;
++      }
++      const members = allMembers.filter(member => isSyncableTab(member));
++      const syncIds = members
++        .map(member => member.getAttribute(ATTR_SYNC_ID))
++        .filter(Boolean)
++        .sort();
++      if (syncIds.length < 2 || syncIds.length !== members.length) {
++        continue;
++      }
++      const key = `split:${syncIds.join("+")}`;
++      for (const member of members) {
++        splitKeys.set(member, key);
++      }
++    }
++    const localStacks = readStacks(group);
++    const localStackIds = new Set(localStacks.map(stack => stack.id));
++    const tabs = [];
++    let order = 0;
++    for (const tab of groupTabs) {
++      if (!isSyncableTab(tab)) {
++        continue;
++      }
++      const syncId = tab.getAttribute(ATTR_SYNC_ID);
++      if (!syncId) {
++        continue;
++      }
++      const url = sanitizeSyncedTabUrl(getTabSyncedUrl(tab));
++      if (!url) {
++        continue;
++      }
++      const suspended = tab.hasAttribute(ATTR_TAB_SUSPENDED);
++      let suspendedTitle = "";
++      let scrollY = 0;
++      let videoTime = null;
++      if (suspended) {
++        suspendedTitle = getSuspendedTabTitle(tab) || tab.label || url;
++        try {
++          const rawScroll = Number.parseFloat(
++            SessionStore.getCustomTabValue?.(tab, SUSPENDED_SCROLL_KEY) || "0"
++          );
++          if (Number.isFinite(rawScroll) && rawScroll > 0) {
++            scrollY = Math.round(rawScroll);
++          }
++          const rawVideo = Number.parseFloat(
++            SessionStore.getCustomTabValue?.(tab, SUSPENDED_VIDEO_TIME_KEY) || ""
++          );
++          if (Number.isFinite(rawVideo) && rawVideo > 0) {
++            videoTime = rawVideo;
++          }
++        } catch (error) {
++          // Custom values are best-effort.
++        }
++      }
++      const tabContainerId = getTabContainerId(tab);
++      const tabContainerSyncId =
++        tabContainerId > 0 && isPublicContainerId(tabContainerId)
++          ? getContainerSyncIdForLocalId(tabContainerId, { create: true })
++          : "";
++      const pinned = tab.hasAttribute(ATTR_PINNED);
++      const rawStackId = getTabStackId(tab);
++      const stackId =
++        !pinned &&
++        rawStackId &&
++        localStackIds.has(rawStackId) &&
++        isStackableTab(tab)
++          ? rawStackId
++          : "";
++      tabs.push({
++        syncId,
++        url,
++        pinned,
++        splitKey: splitKeys.get(tab) || "",
++        containerId: tabContainerSyncId,
++        suspended,
++        suspendedTitle,
++        scrollY,
++        videoTime,
++        stackId,
++        order: order++,
++      });
++    }
++    const stacks = localStacks.map(stack => ({
++      id: stack.id,
++      label: stack.label,
++      color: stack.color,
++      icon: stack.icon,
++      collapsed: stack.collapsed,
++      slot: stack.slot,
++    }));
++    groups.push({
++      cloudId,
++      label: defaultLabel ? "" : String(group.label || "").trim(),
++      color: String(group.color || "blue"),
++      icon: normalizeGroupIcon(group.getAttribute(ATTR_GROUP_ICON) || ""),
++      defaultLabel,
++      pinnedToPanel: manager.isPinnedToPanel
++        ? manager.isPinnedToPanel(group)
++        : group.getAttribute(ATTR_PINNED_TO_PANEL) !== "false",
++      noSuspend: group.hasAttribute(ATTR_GROUP_NO_SUSPEND),
++      downloadDir: getGroupDownloadDir(group),
++      bookmarksToolbarFolder: getGroupBookmarksFolder(group),
++      containerId: groupContainerSyncId,
++      // Order is the position among synced groups, independent of local-only
++      // groups that stay on this device.
++      order: groups.length,
++      tabs,
++      stacks,
++    });
++  }
++  return { groups };
++}
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index dbb33ae61d44..7baedb64fe6e 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -2,1217 +2,26 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+-import { tabsInOrder } from "chrome://browser/content/personal/personal-sync-engine.mjs";
+-import { sanitizeSyncedTabUrl } from "chrome://browser/content/personal/personal-sync-validation.mjs";
+-import {
+-  ATTR_GROUP_NO_SUSPEND,
+-  ATTR_TAB_SUSPENDED,
+-  getSuspendedTabTitle,
+-  getSuspendedTabURL,
+-  setSuspendedTabData,
+-} from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
+-
+-const { SessionStore } = ChromeUtils.importESModule(
+-  "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs"
+-);
+-
+-const SUSPENDED_SCROLL_KEY = "personal-suspended-scroll-y";
+-const SUSPENDED_VIDEO_TIME_KEY = "personal-suspended-video-time";
+-
+-function setCustomSuspendedValue(tab, key, value) {
+-  try {
+-    if (value) {
+-      SessionStore.setCustomTabValue?.(tab, key, String(value));
+-    } else {
+-      SessionStore.deleteCustomTabValue?.(tab, key);
+-    }
+-  } catch (error) {
+-    // Persisting restoration state is best-effort.
+-  }
+-}
+-
+-function applySuspendedCustomValues(tab, entry) {
+-  const scrollY = Number(entry.scrollY);
+-  setCustomSuspendedValue(
+-    tab,
+-    SUSPENDED_SCROLL_KEY,
+-    Number.isFinite(scrollY) && scrollY > 0 ? Math.round(scrollY) : ""
+-  );
+-  const videoTime = Number(entry.videoTime);
+-  setCustomSuspendedValue(
+-    tab,
+-    SUSPENDED_VIDEO_TIME_KEY,
+-    Number.isFinite(videoTime) && videoTime > 0 ? videoTime : ""
+-  );
+-}
+-import {
+-  ATTR_GROUP_CONTAINER,
+-  ATTR_GROUP_ICON,
+-  getGroupContainerId,
+-  getTabContainerId,
+-  isPrivateTab,
+-  isPublicContainerId,
+-  normalizeGroupIcon,
+-  setGroupContainerId,
+-} from "chrome://browser/content/personal/personal-containers.mjs";
+-import {
+-  getContainerSyncIdForLocalId,
+-  isValidContainerSyncId,
+-  resolveLocalContainerId,
+-} from "chrome://browser/content/personal/personal-sync-containers.mjs";
+-import {
+-  ATTR_GROUP_DOWNLOAD_DIR,
+-  getGroupDownloadDir,
+-  normalizeGroupDownloadDir,
+-  setGroupDownloadDirAttr,
+-} from "chrome://browser/content/personal/personal-group-downloads.mjs";
+-import {
+-  ATTR_GROUP_BOOKMARKS_FOLDER,
+-  getGroupBookmarksFolder,
+-  normalizeBookmarksFolderGuid,
+-  setGroupBookmarksFolderAttr,
+-} from "chrome://browser/content/personal/personal-group-bookmarks.mjs";
+-import {
+-  ATTR_STACKS,
+-  getTabStackId,
+-  isStackableTab,
+-  normalizeStack,
+-  readStacks,
+-  setTabStackId,
+-  writeStacks,
+-} from "chrome://browser/content/personal/personal-tab-stacks.mjs";
+-
+-export const ATTR_CLOUD = "personal-cloud";
+-export const ATTR_CLOUD_ID = "personal-cloud-id";
+-export const ATTR_LOCAL_ONLY = "personal-local-only";
+-export const ATTR_SYNC_ID = "personal-sync-id";
+-export const ATTR_PINNED = "personal-pinned";
+-export const ATTR_DEFAULT_LABEL = "personal-default-label";
+-export const ATTR_MAIN_GROUP = "personal-main-group";
+-export const ATTR_PINNED_TO_PANEL = "personal-pinned-to-panel";
+-export const ATTR_CLOSE_PLACEHOLDER = "personal-close-placeholder";
+-
+-const VALID_COLORS = new Set([
+-  "blue",
+-  "purple",
+-  "cyan",
+-  "orange",
+-  "yellow",
+-  "pink",
+-  "green",
+-  "gray",
+-  "red",
+-  "violet",
+-]);
+-
+-function newId() {
+-  return crypto.randomUUID();
+-}
+-
+-export function getGroupCloudId(manager, group) {
+-  if (!group?.isConnected) {
+-    return null;
+-  }
+-  if (manager.isDefaultGroup(group)) {
+-    return "main";
+-  }
+-  return group.getAttribute(ATTR_CLOUD_ID) || null;
+-}
+-
+-const NON_SYNCED_URLS = new Set([
+-  "chrome://browser/content/blanktab.html",
+-  "about:newtab",
+-  "about:home",
+-  "about:welcome",
+-  "about:blank",
+-]);
+-
+-export function isSyncableTab(tab) {
+-  if (!tab?.isConnected) {
+-    return false;
+-  }
+-  const containerId = getTabContainerId(tab);
+-  if (containerId !== 0 && !isPublicContainerId(containerId)) {
+-    return false;
+-  }
+-  const url = getTabSyncedUrl(tab);
+-  return Boolean(
+-    !tab.closing &&
+-      !tab.hidden &&
+-      tab.linkedBrowser &&
+-      !tab.hasAttribute(ATTR_CLOSE_PLACEHOLDER) &&
+-      !isPrivateTab(tab) &&
+-      !NON_SYNCED_URLS.has(url) &&
+-      sanitizeSyncedTabUrl(url)
+-  );
+-}
+-
+-export function getTabSyncedUrl(tab) {
+-  try {
+-    const suspendedURL = getSuspendedTabURL(tab);
+-    if (suspendedURL) {
+-      return suspendedURL;
+-    }
+-    try {
+-      const win =
+-        tab?.ownerDocument?.defaultView ||
+-        Services.wm.getMostRecentWindow("navigator:browser");
+-      const pendingURL = win?.PersonalTabSuspension?.getTabPageURL?.(tab) || "";
+-      if (
+-        pendingURL &&
+-        pendingURL !== "about:blank" &&
+-        pendingURL !== "about:newtab"
+-      ) {
+-        return pendingURL;
+-      }
+-    } catch (error) {
+-      // Fall through to the direct browser URI.
+-    }
+-    const direct = tab?.linkedBrowser?.currentURI?.spec || "";
+-    if (direct && direct !== "about:blank") {
+-      return direct;
+-    }
+-    // Session-restored lazy tabs (including tabs restored inside a Split View
+-    // or a background group) may not have loaded their browser yet and expose
+-    // about:blank as currentURI. Keep their saved URL so sync does not mistake
+-    // them for blank tabs and tombstone them.
+-    const stateText = globalThis.SessionStore?.getTabState?.(tab);
+-    if (stateText) {
+-      const state = JSON.parse(stateText);
+-      const entries = state.entries || [];
+-      if (entries.length) {
+-        let index = Number(state.index) - 1;
+-        if (!Number.isFinite(index) || index < 0) {
+-          index = entries.length - 1;
+-        }
+-        index = Math.min(index, entries.length - 1);
+-        const savedURL = entries[index]?.url || "";
+-        if (savedURL) {
+-          return savedURL;
+-        }
+-      }
+-    }
+-    return direct;
+-  } catch (error) {
+-    return "";
+-  }
+-}
+-
+-export function ensureTabSyncIds(group) {
+-  if (!group?.isConnected) {
+-    return;
+-  }
+-  for (const tab of group.tabs) {
+-    if (!tab.hasAttribute(ATTR_SYNC_ID)) {
+-      tab.setAttribute(ATTR_SYNC_ID, newId());
+-    }
+-  }
+-}
+-
+-export function ensureGroupCloud(manager, group, { shouldSync = true } = {}) {
+-  if (!group?.isConnected || !shouldSync) {
+-    return false;
+-  }
+-  if (group.hasAttribute(ATTR_LOCAL_ONLY)) {
+-    return false;
+-  }
+-  let cloudId = group.getAttribute(ATTR_CLOUD_ID);
+-  if (manager.isDefaultGroup(group)) {
+-    cloudId = "main";
+-  } else if (!cloudId || cloudId === "main") {
+-    cloudId = newId();
+-  }
+-  let changed = false;
+-  if (group.getAttribute(ATTR_CLOUD_ID) !== cloudId) {
+-    group.setAttribute(ATTR_CLOUD_ID, cloudId);
+-    changed = true;
+-  }
+-  if (!group.hasAttribute(ATTR_CLOUD)) {
+-    group.setAttribute(ATTR_CLOUD, "true");
+-    changed = true;
+-  }
+-  ensureTabSyncIds(group);
+-  return changed;
+-}
+-
+-export function markAllGroupsCloudByDefault(manager, shouldSync) {
+-  if (!shouldSync) {
+-    return false;
+-  }
+-  let changed = false;
+-  for (const group of Array.from(manager.groups || [])) {
+-    if (!group?.isConnected) {
+-      continue;
+-    }
+-    if (
+-      getGroupContainerId(group) > 0 &&
+-      group.hasAttribute(ATTR_LOCAL_ONLY)
+-    ) {
+-      // Container groups used to be forced local-only; now they sync with
+-      // their container binding and tabs.
+-      group.removeAttribute(ATTR_LOCAL_ONLY);
+-      changed = true;
+-    }
+-    if (group.hasAttribute(ATTR_LOCAL_ONLY)) {
+-      continue;
+-    }
+-    if (ensureGroupCloud(manager, group, { shouldSync: true })) {
+-      changed = true;
+-    }
+-  }
+-  return changed;
+-}
+-
+-export function isMainGroupLocalOnly(manager) {
+-  const mainGroup = Array.from(manager.groups || []).find(
+-    group => group?.isConnected && manager.isDefaultGroup(group)
+-  );
+-  return Boolean(mainGroup?.hasAttribute(ATTR_LOCAL_ONLY));
+-}
+-
+-export function collectLocalSnapshot(manager) {
+-  const groups = [];
+-  for (const group of Array.from(manager.groups || [])) {
+-    if (
+-      !group?.isConnected ||
+-      group.hasAttribute(ATTR_LOCAL_ONLY) ||
+-      !group.hasAttribute(ATTR_CLOUD)
+-    ) {
+-      continue;
+-    }
+-    const cloudId = getGroupCloudId(manager, group);
+-    if (!cloudId) {
+-      continue;
+-    }
+-    if (group.getAttribute(ATTR_CLOUD_ID) !== cloudId) {
+-      group.setAttribute(ATTR_CLOUD_ID, cloudId);
+-    }
+-    ensureTabSyncIds(group);
+-    const defaultLabel = group.hasAttribute(ATTR_DEFAULT_LABEL);
+-    const groupContainerId = getGroupContainerId(group);
+-    const groupContainerSyncId = groupContainerId
+-      ? getContainerSyncIdForLocalId(groupContainerId, { create: true })
+-      : "";
+-    const groupTabs = [...group.tabs];
+-    const splitKeys = new Map();
+-    for (const tab of groupTabs) {
+-      const splitview = tab.splitview;
+-      if (!splitview || splitKeys.has(tab)) {
+-        continue;
+-      }
+-      const allMembers = splitview.tabs.filter(
+-        member => member.group === group
+-      );
+-      if (allMembers.some(member => member.hasAttribute(ATTR_PINNED))) {
+-        continue;
+-      }
+-      const members = allMembers.filter(member => isSyncableTab(member));
+-      const syncIds = members
+-        .map(member => member.getAttribute(ATTR_SYNC_ID))
+-        .filter(Boolean)
+-        .sort();
+-      if (syncIds.length < 2 || syncIds.length !== members.length) {
+-        continue;
+-      }
+-      const key = `split:${syncIds.join("+")}`;
+-      for (const member of members) {
+-        splitKeys.set(member, key);
+-      }
+-    }
+-    const localStacks = readStacks(group);
+-    const localStackIds = new Set(localStacks.map(stack => stack.id));
+-    const tabs = [];
+-    let order = 0;
+-    for (const tab of groupTabs) {
+-      if (!isSyncableTab(tab)) {
+-        continue;
+-      }
+-      const syncId = tab.getAttribute(ATTR_SYNC_ID);
+-      if (!syncId) {
+-        continue;
+-      }
+-      const url = sanitizeSyncedTabUrl(getTabSyncedUrl(tab));
+-      if (!url) {
+-        continue;
+-      }
+-      const suspended = tab.hasAttribute(ATTR_TAB_SUSPENDED);
+-      let suspendedTitle = "";
+-      let scrollY = 0;
+-      let videoTime = null;
+-      if (suspended) {
+-        suspendedTitle = getSuspendedTabTitle(tab) || tab.label || url;
+-        try {
+-          const rawScroll = Number.parseFloat(
+-            SessionStore.getCustomTabValue?.(tab, SUSPENDED_SCROLL_KEY) || "0"
+-          );
+-          if (Number.isFinite(rawScroll) && rawScroll > 0) {
+-            scrollY = Math.round(rawScroll);
+-          }
+-          const rawVideo = Number.parseFloat(
+-            SessionStore.getCustomTabValue?.(tab, SUSPENDED_VIDEO_TIME_KEY) || ""
+-          );
+-          if (Number.isFinite(rawVideo) && rawVideo > 0) {
+-            videoTime = rawVideo;
+-          }
+-        } catch (error) {
+-          // Custom values are best-effort.
+-        }
+-      }
+-      const tabContainerId = getTabContainerId(tab);
+-      const tabContainerSyncId =
+-        tabContainerId > 0 && isPublicContainerId(tabContainerId)
+-          ? getContainerSyncIdForLocalId(tabContainerId, { create: true })
+-          : "";
+-      const pinned = tab.hasAttribute(ATTR_PINNED);
+-      const rawStackId = getTabStackId(tab);
+-      const stackId =
+-        !pinned &&
+-        rawStackId &&
+-        localStackIds.has(rawStackId) &&
+-        isStackableTab(tab)
+-          ? rawStackId
+-          : "";
+-      tabs.push({
+-        syncId,
+-        url,
+-        pinned,
+-        splitKey: splitKeys.get(tab) || "",
+-        containerId: tabContainerSyncId,
+-        suspended,
+-        suspendedTitle,
+-        scrollY,
+-        videoTime,
+-        stackId,
+-        order: order++,
+-      });
+-    }
+-    const stacks = localStacks.map(stack => ({
+-      id: stack.id,
+-      label: stack.label,
+-      color: stack.color,
+-      icon: stack.icon,
+-      collapsed: stack.collapsed,
+-      slot: stack.slot,
+-    }));
+-    groups.push({
+-      cloudId,
+-      label: defaultLabel ? "" : String(group.label || "").trim(),
+-      color: String(group.color || "blue"),
+-      icon: normalizeGroupIcon(group.getAttribute(ATTR_GROUP_ICON) || ""),
+-      defaultLabel,
+-      pinnedToPanel: manager.isPinnedToPanel
+-        ? manager.isPinnedToPanel(group)
+-        : group.getAttribute(ATTR_PINNED_TO_PANEL) !== "false",
+-      noSuspend: group.hasAttribute(ATTR_GROUP_NO_SUSPEND),
+-      downloadDir: getGroupDownloadDir(group),
+-      bookmarksToolbarFolder: getGroupBookmarksFolder(group),
+-      containerId: groupContainerSyncId,
+-      // Order is the position among synced groups, independent of local-only
+-      // groups that stay on this device.
+-      order: groups.length,
+-      tabs,
+-      stacks,
+-    });
+-  }
+-  return { groups };
+-}
+-
+-function displayLabel(manager, groupRecord) {
+-  if (groupRecord.defaultLabel) {
+-    return manager.defaultGroupLabel || "Main";
+-  }
+-  return String(groupRecord.label || "");
+-}
+-
+-function createCloudGroup(manager, cloudId, groupRecord) {
+-  const label = displayLabel(manager, groupRecord) || "Group";
+-  const color = VALID_COLORS.has(groupRecord.color)
+-    ? groupRecord.color
+-    : "blue";
+-  const containerSyncId = String(groupRecord.containerId || "");
+-  let localContainerId = 0;
+-  if (containerSyncId) {
+-    if (!isValidContainerSyncId(containerSyncId)) {
+-      return null;
+-    }
+-    localContainerId = resolveLocalContainerId(containerSyncId);
+-    if (!localContainerId) {
+-      return null;
+-    }
+-  }
+-  let group = null;
+-  try {
+-    group = gBrowser.addTabGroup([], {
+-      allowEmpty: true,
+-      label,
+-      color,
+-    });
+-  } catch (error) {
+-    console.error("PersonalSync: cannot create cloud group", error);
+-    return null;
+-  }
+-  if (!group) {
+-    return null;
+-  }
+-  group.setAttribute(ATTR_CLOUD, "true");
+-  group.setAttribute(ATTR_CLOUD_ID, cloudId);
+-  group.setAttribute(
+-    ATTR_PINNED_TO_PANEL,
+-    groupRecord.pinnedToPanel === false ? "false" : "true"
+-  );
+-  if (groupRecord.noSuspend) {
+-    group.setAttribute(ATTR_GROUP_NO_SUSPEND, "true");
+-  }
+-  const downloadDir = normalizeGroupDownloadDir(groupRecord.downloadDir);
+-  if (downloadDir) {
+-    group.setAttribute(ATTR_GROUP_DOWNLOAD_DIR, downloadDir);
+-  }
+-  const bookmarksFolder = normalizeBookmarksFolderGuid(
+-    groupRecord.bookmarksToolbarFolder
+-  );
+-  if (bookmarksFolder) {
+-    group.setAttribute(ATTR_GROUP_BOOKMARKS_FOLDER, bookmarksFolder);
+-  }
+-  if (cloudId === "main") {
+-    group.setAttribute(ATTR_MAIN_GROUP, "true");
+-  }
+-  const icon = normalizeGroupIcon(groupRecord.icon);
+-  if (icon) {
+-    group.setAttribute(ATTR_GROUP_ICON, icon);
+-  }
+-  if (groupRecord.defaultLabel) {
+-    group.setAttribute(ATTR_DEFAULT_LABEL, "true");
+-  }
+-  setGroupContainerId(group, localContainerId);
+-  return group;
+-}
+-
+-function updateCloudGroup(manager, group, record, cloudId) {
+-  const groupRecord = record.group;
+-  const containerSyncId = String(groupRecord.containerId || "");
+-  const localContainerId = containerSyncId
+-    ? resolveLocalContainerId(containerSyncId)
+-    : 0;
+-  if (containerSyncId && !localContainerId) {
+-    return false;
+-  }
+-  if (!group.hasAttribute(ATTR_CLOUD)) {
+-    group.setAttribute(ATTR_CLOUD, "true");
+-  }
+-  if (group.getAttribute(ATTR_CLOUD_ID) !== cloudId) {
+-    group.setAttribute(ATTR_CLOUD_ID, cloudId);
+-  }
+-  if (group.hasAttribute(ATTR_LOCAL_ONLY)) {
+-    group.removeAttribute(ATTR_LOCAL_ONLY);
+-  }
+-  if (cloudId === "main" && !group.hasAttribute(ATTR_MAIN_GROUP)) {
+-    group.setAttribute(ATTR_MAIN_GROUP, "true");
+-  }
+-  const pinnedValue = groupRecord.pinnedToPanel === false ? "false" : "true";
+-  if (group.getAttribute(ATTR_PINNED_TO_PANEL) !== pinnedValue) {
+-    group.setAttribute(ATTR_PINNED_TO_PANEL, pinnedValue);
+-  }
+-  if (groupRecord.noSuspend) {
+-    if (!group.hasAttribute(ATTR_GROUP_NO_SUSPEND)) {
+-      group.setAttribute(ATTR_GROUP_NO_SUSPEND, "true");
+-    }
+-  } else if (group.hasAttribute(ATTR_GROUP_NO_SUSPEND)) {
+-    group.removeAttribute(ATTR_GROUP_NO_SUSPEND);
+-  }
+-  const downloadDir = normalizeGroupDownloadDir(groupRecord.downloadDir);
+-  if (setGroupDownloadDirAttr(group, downloadDir)) {
+-    manager.downloads?.applyGroup?.(group);
+-  }
+-  const bookmarksFolder = normalizeBookmarksFolderGuid(
+-    groupRecord.bookmarksToolbarFolder
+-  );
+-  if (setGroupBookmarksFolderAttr(group, bookmarksFolder)) {
+-    manager.bookmarks?.onGroupSettingsChanged?.(group);
+-  }
+-  const wantDefaultLabel = Boolean(groupRecord.defaultLabel);
+-  if (wantDefaultLabel) {
+-    if (!group.hasAttribute(ATTR_DEFAULT_LABEL)) {
+-      group.setAttribute(ATTR_DEFAULT_LABEL, "true");
+-    }
+-  } else if (group.hasAttribute(ATTR_DEFAULT_LABEL)) {
+-    group.removeAttribute(ATTR_DEFAULT_LABEL);
+-  }
+-  const label = wantDefaultLabel
+-    ? manager.defaultGroupLabel || "Main"
+-    : String(groupRecord.label || "");
+-  if (group.label !== label) {
+-    try {
+-      group.label = label;
+-    } catch (error) {
+-      // Ignore invalid group label update.
+-    }
+-  }
+-  const color = VALID_COLORS.has(groupRecord.color)
+-    ? groupRecord.color
+-    : "blue";
+-  if (group.color !== color) {
+-    try {
+-      group.color = color;
+-    } catch (error) {
+-      // Ignore invalid color.
+-    }
+-  }
+-  const icon = normalizeGroupIcon(groupRecord.icon);
+-  if (icon) {
+-    if (group.getAttribute(ATTR_GROUP_ICON) !== icon) {
+-      group.setAttribute(ATTR_GROUP_ICON, icon);
+-    }
+-  } else if (group.hasAttribute(ATTR_GROUP_ICON)) {
+-    group.removeAttribute(ATTR_GROUP_ICON);
+-  }
+-  setGroupContainerId(group, localContainerId);
+-  return true;
+-}
+-
+-function findCloudGroupInWindow(manager, syncId, excludedGroup) {
+-  for (const group of Array.from(manager.groups || [])) {
+-    if (
+-      group === excludedGroup ||
+-      !group?.isConnected ||
+-      group.hasAttribute(ATTR_LOCAL_ONLY) ||
+-      !group.hasAttribute(ATTR_CLOUD)
+-    ) {
+-      continue;
+-    }
+-    for (const tab of group.tabs) {
+-      if (tab.getAttribute(ATTR_SYNC_ID) === syncId) {
+-        return tab;
+-      }
+-    }
+-  }
+-  return null;
+-}
+-
+-function removeTabQuietly(tab) {
+-  if (!tab?.isConnected) {
+-    return;
+-  }
+-  try {
+-    gBrowser.removeTab(tab, { animate: false, skipSessionStore: true });
+-  } catch (error) {
+-    console.error("PersonalSync: cannot remove remote-deleted tab", error);
+-  }
+-}
+-
+-function yieldToMainThread() {
+-  return new Promise(resolve => {
+-    const win = gBrowser?.ownerGlobal;
+-    if (win?.setTimeout) {
+-      win.setTimeout(resolve, 0);
+-    } else {
+-      resolve();
+-    }
+-  });
+-}
+-
+-function removeCloudGroup(manager, group) {
+-  if (!group?.isConnected) {
+-    return;
+-  }
+-  for (const tab of [...group.tabs]) {
+-    removeTabQuietly(tab);
+-  }
+-  if (group.isConnected) {
+-    manager.removeGroupNodeForSync(group);
+-  }
+-}
+-
+-function getGroupSplitWrappers(group) {
+-  return Array.from(group?.children || []).filter(
+-    node => node.localName === "tab-split-view-wrapper"
+-  );
+-}
+-
+-function applyRecordStacks(group, record) {
+-  const localStacks = readStacks(group);
+-  const recordStacks = record.stacks || {};
+-  const next = [];
+-  for (const [stackId, entry] of Object.entries(recordStacks)) {
+-    if (entry.deleted) {
+-      continue;
+-    }
+-    const stack = normalizeStack({
+-      id: stackId,
+-      label: entry.label,
+-      color: entry.color,
+-      icon: entry.icon,
+-      collapsed: Boolean(entry.collapsed),
+-      slot: entry.slot,
+-    });
+-    if (stack) {
+-      next.push(stack);
+-    }
+-  }
+-  for (const stack of localStacks) {
+-    if (
+-      !Object.prototype.hasOwnProperty.call(recordStacks, stack.id) &&
+-      !next.some(item => item.id === stack.id)
+-    ) {
+-      // A folder that only contains non-synced tabs stays local.
+-      next.push(stack);
+-    }
+-  }
+-  const before = group.getAttribute(ATTR_STACKS) || "";
+-  const written = writeStacks(group, next);
+-  const after = group.getAttribute(ATTR_STACKS) || "";
+-  return { stacks: written, changed: before !== after };
+-}
+-
+-async function reconcileGroupTabs(manager, group, record) {
+-  const appliedStacks = applyRecordStacks(group, record);
+-  const liveStackIds = new Set(appliedStacks.stacks.map(stack => stack.id));
+-  const desired = tabsInOrder(record);
+-  const desiredIds = new Set(desired.map(entry => entry.syncId));
+-  const localById = new Map();
+-  for (const tab of [...group.tabs]) {
+-    const syncId = tab.getAttribute(ATTR_SYNC_ID);
+-    if (syncId) {
+-      localById.set(syncId, tab);
+-    }
+-  }
+-  const orderedEntries = [];
+-  let processedSinceYield = 0;
+-  for (const entry of desired) {
+-    const { syncId, pinned } = entry;
+-    const url = sanitizeSyncedTabUrl(entry.url);
+-    const containerSyncId = String(
+-      entry.containerId || record.group?.containerId || ""
+-    );
+-    let desiredContainerId = containerSyncId
+-      ? resolveLocalContainerId(containerSyncId)
+-      : 0;
+-    if (containerSyncId && !desiredContainerId) {
+-      desiredContainerId = record.group?.containerId
+-        ? resolveLocalContainerId(record.group.containerId)
+-        : 0;
+-    }
+-    let tab = localById.get(syncId) || null;
+-    if (tab && tab.group !== group) {
+-      tab = null;
+-    }
+-    if (!tab) {
+-      const other = findCloudGroupInWindow(manager, syncId, group);
+-      if (other?.group && !other.group.hasAttribute(ATTR_LOCAL_ONLY)) {
+-        try {
+-          group.addTabs([other]);
+-          if (other.group === group) {
+-            tab = other;
+-            localById.set(syncId, tab);
+-          }
+-        } catch (error) {
+-          console.error("PersonalSync: cannot move tab between groups", error);
+-        }
+-      }
+-    }
+-    if (!tab) {
+-      let created = null;
+-      const wantSuspended = Boolean(entry.suspended) && Boolean(url);
+-      // Cloud restore of large groups must not eagerly load thousands of
+-      // pages: unsuspended tabs are restored as normal lazy/pending tabs
+-      // (they load when selected), suspended ones keep the personal
+-      // placeholder. The cloud `suspended` flag itself stays intact.
+-      const lazyRestore =
+-        Boolean(url) && url !== "about:blank" && url !== "about:opentabs";
+-      try {
+-        const options = {
+-          inBackground: true,
+-          tabGroup: group,
+-          userContextId: desiredContainerId || 0,
+-        };
+-        if (lazyRestore) {
+-          options.createLazyBrowser = true;
+-          options.lazyTabTitle = entry.suspendedTitle || url;
+-        }
+-        created = gBrowser.addTrustedTab(url || "about:blank", options);
+-      } catch (error) {
+-        try {
+-          created = gBrowser.addTrustedTab("about:blank", {
+-            inBackground: true,
+-            tabGroup: group,
+-            userContextId: desiredContainerId || 0,
+-          });
+-        } catch (fallbackError) {
+-          created = null;
+-        }
+-      }
+-      if (!created) {
+-        continue;
+-      }
+-      created.setAttribute(ATTR_SYNC_ID, syncId);
+-      if (pinned) {
+-        created.setAttribute(ATTR_PINNED, "true");
+-      }
+-      try {
+-        if (created.group !== group) {
+-          group.addTabs([created]);
+-        }
+-      } catch (error) {
+-        removeTabQuietly(created);
+-        continue;
+-      }
+-      if (
+-        wantSuspended &&
+-        created.hasAttribute("pending") &&
+-        !created.hasAttribute(ATTR_TAB_SUSPENDED)
+-      ) {
+-        setSuspendedTabData(created, url, entry.suspendedTitle || url);
+-        applySuspendedCustomValues(created, entry);
+-      }
+-      tab = created;
+-      localById.set(syncId, tab);
+-    }
+-    if (
+-      tab?.isConnected &&
+-      tab.group === group &&
+-      getTabContainerId(tab) !== desiredContainerId
+-    ) {
+-      let recreated = null;
+-      try {
+-        recreated = await manager.recreateTabInContext(
+-          tab,
+-          desiredContainerId,
+-          { targetGroup: group }
+-        );
+-      } catch (error) {
+-        recreated = null;
+-      }
+-      if (!recreated?.isConnected) {
+-        continue;
+-      }
+-      if (recreated.group !== group) {
+-        try {
+-          group.addTabs([recreated]);
+-        } catch (error) {
+-          removeTabQuietly(recreated);
+-          continue;
+-        }
+-      }
+-      recreated.setAttribute(ATTR_SYNC_ID, syncId);
+-      localById.set(syncId, recreated);
+-      tab = recreated;
+-    }
+-    if (!tab?.isConnected || tab.group !== group) {
+-      continue;
+-    }
+-    if (tab.getAttribute(ATTR_SYNC_ID) !== syncId) {
+-      tab.setAttribute(ATTR_SYNC_ID, syncId);
+-    }
+-    if (pinned) {
+-      if (!tab.hasAttribute(ATTR_PINNED)) {
+-        tab.setAttribute(ATTR_PINNED, "true");
+-      }
+-    } else if (tab.hasAttribute(ATTR_PINNED)) {
+-      tab.removeAttribute(ATTR_PINNED);
+-    }
+-    const tabStackId =
+-      !pinned && entry.stackId && liveStackIds.has(entry.stackId)
+-        ? entry.stackId
+-        : "";
+-    if (getTabStackId(tab) !== tabStackId) {
+-      setTabStackId(tab, tabStackId);
+-    }
+-
+-    const suspension =
+-      gBrowser.ownerGlobal?.PersonalTabSuspension || null;
+-    const isSuspended = tab.hasAttribute(ATTR_TAB_SUSPENDED);
+-    const suspendedTitle = entry.suspendedTitle || url || "";
+-    if (entry.suspended && url) {
+-      if (!isSuspended) {
+-        let suspendedNow = false;
+-        if (suspension?.suspendTab) {
+-          try {
+-            suspendedNow = await suspension.suspendTab(tab, {
+-              manual: true,
+-            });
+-          } catch (error) {
+-            suspendedNow = false;
+-          }
+-        }
+-        if (suspendedNow) {
+-          setSuspendedTabData(tab, url, suspendedTitle);
+-          applySuspendedCustomValues(tab, entry);
+-        }
+-      } else {
+-        if (
+-          getSuspendedTabURL(tab) !== url ||
+-          getSuspendedTabTitle(tab) !== suspendedTitle
+-        ) {
+-          setSuspendedTabData(tab, url, suspendedTitle);
+-        }
+-        applySuspendedCustomValues(tab, entry);
+-      }
+-    } else if (!entry.suspended && isSuspended) {
+-      if (suspension?.restoreTab) {
+-        try {
+-          await suspension.restoreTab(tab);
+-        } catch (error) {
+-          // Keep the placeholder if restoring is not possible right now.
+-        }
+-      }
+-    }
+-
+-    const currentUrl = getTabSyncedUrl(tab);
+-    const keepSuspended =
+-      entry.suspended && tab.hasAttribute(ATTR_TAB_SUSPENDED);
+-    if (url && url !== currentUrl && !keepSuspended) {
+-      try {
+-        tab.linkedBrowser.loadURI(Services.io.newURI(url), {
+-          triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+-        });
+-      } catch (error) {
+-        // Keep the existing document when the remote URL cannot be loaded.
+-      }
+-    }
+-    orderedEntries.push({ entry, tab });
+-    if (++processedSinceYield >= 25) {
+-      processedSinceYield = 0;
+-      await yieldToMainThread();
+-    }
+-  }
+-
+-  for (const [syncId, tab] of [...localById.entries()]) {
+-    if (desiredIds.has(syncId)) {
+-      continue;
+-    }
+-    if (tab?.isConnected && tab.group === group && record.tabs[syncId]?.deleted) {
+-      removeTabQuietly(tab);
+-    }
+-  }
+-
+-  if (orderedEntries.length) {
+-    for (const tab of [...group.tabs]) {
+-      if (tab.hasAttribute(ATTR_CLOSE_PLACEHOLDER)) {
+-        removeTabQuietly(tab);
+-      }
+-    }
+-
+-    const blockEntries = new Map();
+-    for (const { entry, tab } of orderedEntries) {
+-      if (
+-        !entry.splitKey ||
+-        entry.pinned ||
+-        !tab?.isConnected ||
+-        tab.group !== group
+-      ) {
+-        continue;
+-      }
+-      if (!blockEntries.has(entry.splitKey)) {
+-        blockEntries.set(entry.splitKey, []);
+-      }
+-      blockEntries.get(entry.splitKey).push({ entry, tab });
+-    }
+-    for (const [key, items] of [...blockEntries.entries()]) {
+-      if (items.length < 2) {
+-        blockEntries.delete(key);
+-      }
+-    }
+-
+-    const units = [];
+-    const placedBlocks = new Set();
+-    for (const { entry, tab } of orderedEntries) {
+-      const key = entry.splitKey;
+-      if (key && blockEntries.has(key)) {
+-        if (placedBlocks.has(key)) {
+-          continue;
+-        }
+-        placedBlocks.add(key);
+-        const tabs = blockEntries
+-          .get(key)
+-          .map(item => item.tab)
+-          .filter(tabItem => tabItem?.isConnected && tabItem.group === group);
+-        if (tabs.length >= 2) {
+-          units.push({ splitKey: key, tabs });
+-        }
+-      } else if (tab?.isConnected && tab.group === group) {
+-        units.push({ splitKey: "", tabs: [tab] });
+-      }
+-    }
+-
+-    const desiredTabs = units.flatMap(unit => unit.tabs);
+-    const desiredBlocks = new Map();
+-    for (const unit of units) {
+-      if (unit.splitKey && unit.tabs.length >= 2) {
+-        desiredBlocks.set(unit.splitKey, unit.tabs);
+-      }
+-    }
+-    const desiredTabBlockKey = new Map();
+-    for (const [key, tabs] of desiredBlocks) {
+-      for (const tab of tabs) {
+-        desiredTabBlockKey.set(tab, key);
+-      }
+-    }
+-
+-    const currentSynced = [...group.tabs].filter(tab =>
+-      desiredIds.has(tab.getAttribute(ATTR_SYNC_ID))
+-    );
+-    const alreadyOrdered =
+-      currentSynced.length === desiredTabs.length &&
+-      currentSynced.every((tab, index) => tab === desiredTabs[index]);
+-
+-    const localWrappers = getGroupSplitWrappers(group).filter(wrapper =>
+-      wrapper.tabs.some(tab => tab.hasAttribute(ATTR_SYNC_ID))
+-    );
+-    let hasIncompatibleWrapper = false;
+-    for (const wrapper of localWrappers) {
+-      const tabs = wrapper.tabs.slice();
+-      const key = desiredTabBlockKey.get(tabs[0]);
+-      const expected = key ? desiredBlocks.get(key) || [] : [];
+-      if (
+-        !key ||
+-        expected.length !== tabs.length ||
+-        !expected.every((tab, index) => tab === tabs[index])
+-      ) {
+-        hasIncompatibleWrapper = true;
+-        break;
+-      }
+-    }
+-
+-    if (hasIncompatibleWrapper || (!alreadyOrdered && localWrappers.length)) {
+-      // Split View wrappers keep tabs out of the direct group child list;
+-      // detach them before reordering and rebuild the desired pairs below.
+-      for (const wrapper of localWrappers) {
+-        try {
+-          wrapper.unsplitTabs();
+-        } catch (error) {
+-          console.error("PersonalSync: cannot unsplit local split view", error);
+-        }
+-      }
+-    }
+-
+-    if (!alreadyOrdered) {
+-      // Reorder only the synced tabs, moving a tab right after its predecessor
+-      // when needed. Unsynced tabs (new tab page, blank tabs, container tabs,
+-      // closes in progress) stay in place instead of drifting to the front.
+-      let previous = null;
+-      for (const tab of desiredTabs) {
+-        if (!tab?.isConnected || tab.group !== group) {
+-          continue;
+-        }
+-        if (!previous) {
+-          previous = tab;
+-          continue;
+-        }
+-        const tabsNow = [...group.tabs];
+-        const previousIndex = tabsNow.indexOf(previous);
+-        const tabIndex = tabsNow.indexOf(tab);
+-        if (previousIndex === -1 || tabIndex === -1) {
+-          previous = tab;
+-          continue;
+-        }
+-        if (tabIndex < previousIndex) {
+-          try {
+-            group.insertBefore(tab, previous.nextSibling);
+-          } catch (error) {
+-            // Keep current order if the native group rejects the move.
+-          }
+-        }
+-        previous = tab;
+-      }
+-      for (const tabs of desiredBlocks.values()) {
+-        for (let index = 1; index < tabs.length; index++) {
+-          const previousTab = tabs[index - 1];
+-          const tab = tabs[index];
+-          if (
+-            !previousTab?.isConnected ||
+-            !tab?.isConnected ||
+-            previousTab.group !== group ||
+-            tab.group !== group
+-          ) {
+-            continue;
+-          }
+-          if (tab.previousElementSibling !== previousTab) {
+-            try {
+-              group.insertBefore(tab, previousTab.nextSibling);
+-            } catch (error) {
+-              // Keep current order if the native group rejects the move.
+-            }
+-          }
+-        }
+-      }
+-    }
+-
+-    for (const tabs of desiredBlocks.values()) {
+-      const liveTabs = tabs.filter(
+-        tab => tab?.isConnected && tab.group === group
+-      );
+-      if (liveTabs.length < 2) {
+-        continue;
+-      }
+-      const firstWrapper = liveTabs[0].splitview;
+-      if (
+-        firstWrapper &&
+-        firstWrapper.tabs.length === liveTabs.length &&
+-        liveTabs.every((tab, index) => firstWrapper.tabs[index] === tab)
+-      ) {
+-        continue;
+-      }
+-      const wrappersToSplit = new Set(
+-        liveTabs.map(tab => tab.splitview).filter(Boolean)
+-      );
+-      for (const wrapper of wrappersToSplit) {
+-        try {
+-          wrapper.unsplitTabs();
+-        } catch (error) {
+-          console.error("PersonalSync: cannot replace split view pair", error);
+-        }
+-      }
+-      const readyTabs = liveTabs.filter(
+-        tab => tab?.isConnected && tab.group === group && !tab.splitview
+-      );
+-      if (readyTabs.length < 2) {
+-        continue;
+-      }
+-      try {
+-        gBrowser.addTabSplitView(readyTabs, { insertBefore: readyTabs[0] });
+-      } catch (error) {
+-        console.error("PersonalSync: cannot create split view", error);
+-      }
+-    }
+-  }
+-  manager.normalizeStacksAfterSync?.(group);
+-}
+-
+-/**
+- * Apply the merged cloud world to the primary window DOM while suppressing
+- * local change events.
+- *
+- * @param {object} options
+- * @param {object} options.manager
+- * @param {Record<string, object>} options.mergedGroups
+- */
+-export async function applyMergedWorld({ manager, mergedGroups }) {
+-  manager.suppressEvents++;
+-  let finished = false;
+-  try {
+-    const domGroups = new Map();
+-    for (const group of Array.from(manager.groups || [])) {
+-      if (!group?.isConnected || group.hasAttribute(ATTR_LOCAL_ONLY)) {
+-        continue;
+-      }
+-      if (!group.hasAttribute(ATTR_CLOUD)) {
+-        continue;
+-      }
+-      let cloudId = group.getAttribute(ATTR_CLOUD_ID);
+-      if (manager.isDefaultGroup(group)) {
+-        cloudId = "main";
+-      }
+-      if (cloudId) {
+-        domGroups.set(cloudId, group);
+-      }
+-    }
+-    const mainGroup =
+-      Array.from(manager.groups || []).find(
+-        item => item?.isConnected && manager.isDefaultGroup(item)
+-      ) || null;
+-    const mainLocalOnly = Boolean(mainGroup?.hasAttribute(ATTR_LOCAL_ONLY));
+-
+-    const recordOrder = record => {
+-      const value = record?.group?.order;
+-      if (value === null || value === undefined) {
+-        return null;
+-      }
+-      const order = Number(value);
+-      return Number.isFinite(order) && order >= 0 ? Math.floor(order) : null;
+-    };
+-    const entries = Object.entries(mergedGroups || {}).sort(([aId, a], [bId, b]) => {
+-      const aOrder = recordOrder(a);
+-      const bOrder = recordOrder(b);
+-      if (aOrder != null && bOrder != null && aOrder !== bOrder) {
+-        return aOrder - bOrder;
+-      }
+-      if ((aOrder != null) !== (bOrder != null)) {
+-        return aOrder != null ? -1 : 1;
+-      }
+-      if (aId === "main") {
+-        return -1;
+-      }
+-      if (bId === "main") {
+-        return 1;
+-      }
+-      return aId.localeCompare(bId);
+-    });
+-
+-    for (const [cloudId, record] of entries) {
+-      if (cloudId === "main" && mainLocalOnly) {
+-        // The main group is local-only on this device; keep the remote main
+-        // record for other devices without applying it here.
+-        continue;
+-      }
+-      let group = domGroups.get(cloudId) || null;
+-      if (record.group.deleted) {
+-        if (group?.isConnected) {
+-          removeCloudGroup(manager, group);
+-          domGroups.delete(cloudId);
+-        }
+-        continue;
+-      }
+-      if (!group?.isConnected) {
+-        if (cloudId === "main") {
+-          group = mainGroup;
+-        }
+-        if (!group?.isConnected) {
+-          group = createCloudGroup(manager, cloudId, record.group);
+-          if (group) {
+-            domGroups.set(cloudId, group);
+-          }
+-        }
+-      }
+-      if (!group?.isConnected) {
+-        continue;
+-      }
+-      if (!updateCloudGroup(manager, group, record, cloudId)) {
+-        continue;
+-      }
+-      await reconcileGroupTabs(manager, group, record);
+-      await yieldToMainThread();
+-    }
+-    const orderedGroups = entries
+-      .filter(
+-        ([cloudId, record]) =>
+-          !(cloudId === "main" && mainLocalOnly) && !record.group.deleted
+-      )
+-      .map(([cloudId]) => domGroups.get(cloudId))
+-      .filter(
+-        group =>
+-          group?.isConnected &&
+-          group.hasAttribute(ATTR_CLOUD) &&
+-          !group.hasAttribute(ATTR_LOCAL_ONLY)
+-      );
+-    if (orderedGroups.length > 1) {
+-      manager.applyGroupOrder(orderedGroups, { notify: false });
+-    }
+-    // Let the manager's queued TabGroupCreate microtasks observe suppression
+-    // while event suppression is still active.
+-    await Promise.resolve();
+-    finished = true;
+-  } finally {
+-    manager.suppressEvents--;
+-    if (finished) {
+-      manager.normalizePinnedTabOrder?.();
+-      manager.ensureValidActiveGroupAfterSync();
+-      manager.downloads?.applyAll?.();
+-      manager.bookmarks?.applyActiveGroup?.({ animate: false });
+-      manager.ui?.scheduleUpdate?.();
+-    }
+-  }
+-}
+-
+-export function stripCloudAttributes(manager) {
+-  for (const group of Array.from(manager.groups || [])) {
+-    if (!group?.isConnected) {
+-      continue;
+-    }
+-    group.removeAttribute(ATTR_CLOUD);
+-    group.removeAttribute(ATTR_CLOUD_ID);
+-    group.removeAttribute(ATTR_LOCAL_ONLY);
+-    for (const tab of group.tabs || []) {
+-      tab.removeAttribute(ATTR_SYNC_ID);
+-    }
+-  }
+-  manager.ui?.scheduleUpdate();
+-}
++export {
++  ATTR_CLOSE_PLACEHOLDER,
++  ATTR_CLOUD,
++  ATTR_CLOUD_ID,
++  ATTR_DEFAULT_LABEL,
++  ATTR_LOCAL_ONLY,
++  ATTR_MAIN_GROUP,
++  ATTR_PINNED,
++  ATTR_PINNED_TO_PANEL,
++  ATTR_SYNC_ID,
++  collectLocalSnapshot,
++  ensureGroupCloud,
++  ensureTabSyncIds,
++  getGroupCloudId,
++  getTabSyncedUrl,
++  isMainGroupLocalOnly,
++  isSyncableTab,
++  markAllGroupsCloudByDefault,
++} from "chrome://browser/content/personal/personal-sync-groups-records.mjs";
++export {
++  applyMergedWorld,
++  stripCloudAttributes,
++} from "chrome://browser/content/personal/personal-sync-groups-apply.mjs";
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 655073e8f830..82bcd40e6667 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -67,7 +67,10 @@ browser.jar:
+   content/browser/personal/personal-sync-oauth-loopback.mjs (content/personal-sync-oauth-loopback.mjs)
+   content/browser/personal/personal-sync-providers.mjs   (content/personal-sync-providers.mjs)
+   content/browser/personal/personal-sync-engine.mjs      (content/personal-sync-engine.mjs)
++  content/browser/personal/personal-sync-engine-records.mjs (content/personal-sync-engine-records.mjs)
+   content/browser/personal/personal-sync-groups.mjs      (content/personal-sync-groups.mjs)
++  content/browser/personal/personal-sync-groups-records.mjs (content/personal-sync-groups-records.mjs)
++  content/browser/personal/personal-sync-groups-apply.mjs (content/personal-sync-groups-apply.mjs)
+   content/browser/personal/personal-sync-containers.mjs  (content/personal-sync-containers.mjs)
+   content/browser/personal/personal-sync-records.mjs     (content/personal-sync-records.mjs)
+   content/browser/personal/personal-sync-multi.mjs       (content/personal-sync-multi.mjs)

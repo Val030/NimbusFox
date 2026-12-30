@@ -176,3 +176,5 @@
 0176-Round-73-extract-stacks-dialogs-menus-and-sync-provi.patch
 0177-Round-74-split-groups-UI-rail-animation-drag-and-tab.patch
 0178-Round-75-extract-tab-groups-lifecycle-and-event-hand.patch
+0179-Round-76-split-sync-groups-snapshot-apply-and-sync-e.patch
+0180-Round-77-split-tab-suspension-lifecycle-state-placeh.patch
