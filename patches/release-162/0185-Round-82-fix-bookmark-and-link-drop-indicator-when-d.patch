@@ -1,0 +1,24 @@
+From a0acbf4e72347d4fe5d49bb24c7e3c7ee1cfaab8 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 20:09:15 +0300
+Subject: [PATCH 185/185] Round 82: fix bookmark and link drop indicator when
+ dragging over tabs
+
+Guard the added own-tab drag preview check against null draggedTab for external link/bookmark drags, so handle_dragover reaches the drop indicator rendering instead of throwing TypeError.
+---
+ browser/components/tabbrowser/content/drag-and-drop.mjs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index 0baa74b50174..072572efcca1 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -214,7 +214,7 @@ export class TabDragAndDrop {
+     }
+ 
+     let draggedTab = event.dataTransfer.mozGetDataAt(TAB_DROP_TYPE, 0);
+-    if (document == draggedTab.ownerDocument) {
++    if (draggedTab && document == draggedTab.ownerDocument) {
+       this.#setOwnDragPreviewOutside(event, false);
+     }
+     if (

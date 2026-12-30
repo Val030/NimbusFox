@@ -1,0 +1,2005 @@
+From 1321653988cd7283b62043c74fd19244387aa4f5 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 20:01:59 +0300
+Subject: [PATCH 184/185] Round 81: split sync pipeline categories and target
+ sync bases
+
+---
+ .../personal-sync-pipeline-categories.mjs     | 473 +++++++++
+ .../personal-sync-pipeline-targets.mjs        | 496 ++++++++++
+ .../content/personal-sync-pipeline.mjs        | 929 +-----------------
+ .../content/personal-sync-provider-base.mjs   |   4 +-
+ browser/components/personal/jar.mn            |   2 +
+ 5 files changed, 974 insertions(+), 930 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-sync-pipeline-categories.mjs
+ create mode 100644 browser/components/personal/content/personal-sync-pipeline-targets.mjs
+
+diff --git a/browser/components/personal/content/personal-sync-pipeline-categories.mjs b/browser/components/personal/content/personal-sync-pipeline-categories.mjs
+new file mode 100644
+index 000000000000..89527a6b5285
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-pipeline-categories.mjs
+@@ -0,0 +1,473 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import {
++  decryptJson,
++  encryptJson,
++} from "chrome://browser/content/personal/personal-sync-crypto.mjs";
++import {
++  categoryFileName,
++  categoryNeedsApply,
++  collectLocalIntoShadow as collectCategoryLocalIntoShadow,
++  createCategoryDocument,
++  mergeCategoryRecords,
++  normalizeCategoryDocument,
++  parseCategoryFileName,
++  recordsForShard,
++  sameRecordMap,
++  shardForId,
++  splitRecordsByShard,
++} from "chrome://browser/content/personal/personal-sync-records.mjs";
++import { mergeRemoteCategoryRecords } from "chrome://browser/content/personal/personal-sync-multi.mjs";
++import {
++  makeError,
++  md5Hex,
++  normalizeError,
++  runWithConcurrency,
++  utf8ByteLength,
++} from "chrome://browser/content/personal/personal-sync-utils.mjs";
++import {
++  CATEGORY_AAD_PREFIX,
++  DATA_DIR,
++  SYNC_NETWORK_CONCURRENCY,
++} from "chrome://browser/content/personal/personal-sync-constants.mjs";
++import { PersonalSyncPipelineBase } from "chrome://browser/content/personal/personal-sync-pipeline.mjs";
++
++export class PersonalSyncPipelineCategoriesBase extends PersonalSyncPipelineBase {
++  async _collectCategoryLocal(
++    adapter,
++    catState,
++    { remoteIds = null, dirtySet = null, collectContext = {} } = {}
++  ) {
++    const category = adapter.category;
++    const entries = await adapter.collect(collectContext);
++    const changedIds = [];
++    collectCategoryLocalIntoShadow(catState.records, entries, {
++      deviceId: this.state.deviceId,
++      remoteIds,
++      preserveIds:
++        category === "addons" ? new Set(catState.missing || []) : null,
++      changedIds,
++    });
++    if (dirtySet) {
++      for (const id of changedIds) {
++        dirtySet.add(shardForId(id, category));
++      }
++    }
++    return changedIds.length > 0;
++  }
++
++  async _syncCategory(adapter, targets, dirtySet, timings = null) {
++    const category = adapter.category;
++    const catState = this._ensureCategoryState(category);
++    const startedAt = Date.now();
++    const timing = timings ? (timings[category] ||= {}) : null;
++    try {
++      const categoryKey = await this._getCategoryKey(category);
++      const mergeLiveFields = adapter.mergeLiveFields
++        ? adapter.mergeLiveFields.bind(adapter)
++        : undefined;
++      const mergeOptions = { mergeLiveFields };
++      const activeTargets = (targets || []).filter(target => !target.failed);
++      if (!activeTargets.length) {
++        throw makeError("provider-not-connected");
++      }
++      const targetStates = [];
++      for (const target of activeTargets) {
++        const remoteEntries = new Map();
++        for (const entry of target.dataEntries || []) {
++          if (!entry || entry.isDir || typeof entry.name !== "string") {
++            continue;
++          }
++          const parsed = parseCategoryFileName(entry.name);
++          if (parsed?.category === category) {
++            remoteEntries.set(parsed.shard, entry);
++          }
++        }
++        const cache = (target.cache.files ||= {});
++        for (const key of Object.keys(cache)) {
++          const parsed = parseCategoryFileName(key);
++          if (
++            parsed?.category === category &&
++            !remoteEntries.has(parsed.shard)
++          ) {
++            delete cache[key];
++          }
++        }
++        const needDownload = [];
++        for (const [shard, entry] of remoteEntries) {
++          const key = categoryFileName(category, shard);
++          const cached = cache[key];
++          const md5 = entry.md5 || null;
++          if (catState.initialized && cached && md5 && cached.md5 === md5) {
++            continue;
++          }
++          needDownload.push({ shard, entry, key });
++        }
++        targetStates.push({
++          target,
++          remoteEntries,
++          needDownload,
++          downloaded: new Map(),
++        });
++      }
++
++      const downloadStartedAt = Date.now();
++      await Promise.all(
++        targetStates.map(async state => {
++          if (!state.needDownload.length) {
++            return;
++          }
++          try {
++            const results = await runWithConcurrency(
++              state.needDownload,
++              SYNC_NETWORK_CONCURRENCY,
++              async item => {
++                let text;
++                try {
++                  text = await state.target.provider.getText(
++                    `${DATA_DIR}/${item.key}`
++                  );
++                } catch (error) {
++                  throw normalizeError(error, "remote-read-failed");
++                }
++                if (text === null) {
++                  return null;
++                }
++                let decrypted;
++                try {
++                  decrypted = await decryptJson(
++                    text,
++                    categoryKey,
++                    `${CATEGORY_AAD_PREFIX}${category}/v1/${item.shard}`
++                  );
++                } catch (error) {
++                  throw makeError("decrypt-failed", error);
++                }
++                let doc;
++                try {
++                  doc = normalizeCategoryDocument(
++                    decrypted,
++                    category,
++                    item.shard
++                  );
++                } catch (error) {
++                  throw makeError("invalid-remote-record", error);
++                }
++                return {
++                  item,
++                  records: doc.records,
++                  md5: item.entry.md5 || md5Hex(text),
++                  modified: item.entry.modified || 0,
++                  size: item.entry.size || 0,
++                };
++              }
++            );
++            for (const result of results) {
++              if (!result) {
++                continue;
++              }
++              state.downloaded.set(result.item.shard, result);
++              state.target.cache.files[result.item.key] = {
++                md5: result.md5,
++                modified: result.modified,
++                size: result.size,
++              };
++            }
++          } catch (error) {
++            this._markTargetFailed(
++              state.target,
++              normalizeError(error, "category-sync-failed")
++            );
++          }
++        })
++      );
++      if (timing) {
++        timing.downloadMs = Date.now() - downloadStartedAt;
++        timing.downloadedShards = targetStates.reduce(
++          (sum, state) => sum + (state.target.failed ? 0 : state.downloaded.size),
++          0
++        );
++      }
++      const usableStates = targetStates.filter(state => !state.target.failed);
++      if (!usableStates.length) {
++        const failedState = targetStates.find(state => state.target.error);
++        throw normalizeError(
++          failedState?.target.error || makeError("category-sync-failed")
++        );
++      }
++
++      const remoteMerged = mergeRemoteCategoryRecords(
++        category,
++        usableStates.map(state => {
++          const combined = {};
++          for (const result of state.downloaded.values()) {
++            Object.assign(combined, result.records);
++          }
++          return combined;
++        }),
++        mergeOptions
++      );
++      if (typeof adapter.normalizeRemoteRecords === "function") {
++        const normalizedIds = adapter.normalizeRemoteRecords(remoteMerged) || [];
++        for (const id of normalizedIds || []) {
++          dirtySet.add(shardForId(id, category));
++        }
++      }
++
++      const collectStartedAt = Date.now();
++      let localEntries;
++      try {
++        localEntries = await adapter.collect(
++          catState.initialized
++            ? {}
++            : { initialJoin: true, remoteRecords: remoteMerged }
++        );
++      } catch (error) {
++        throw normalizeError(error, "category-collect-failed");
++      }
++      if (timing) {
++        timing.collectMs = Date.now() - collectStartedAt;
++        timing.localEntries = localEntries.length;
++      }
++      const changedIds = [];
++      if (!catState.initialized) {
++        const remoteIds = new Set(Object.keys(remoteMerged));
++        collectCategoryLocalIntoShadow(catState.records, localEntries, {
++          deviceId: this.state.deviceId,
++          remoteIds,
++          changedIds,
++        });
++        for (const id of changedIds) {
++          dirtySet.add(shardForId(id, category));
++        }
++        catState.initialized = true;
++      } else {
++        collectCategoryLocalIntoShadow(catState.records, localEntries, {
++          deviceId: this.state.deviceId,
++          preserveIds:
++            category === "addons" ? new Set(catState.missing || []) : null,
++          changedIds,
++        });
++        for (const id of changedIds) {
++          dirtySet.add(shardForId(id, category));
++        }
++      }
++      const localRecordsBeforeMerge = catState.records;
++      const merged = mergeCategoryRecords(
++        category,
++        localRecordsBeforeMerge,
++        remoteMerged,
++        mergeOptions
++      );
++
++      const applyStartedAt = Date.now();
++      let applyResult = null;
++      let needsApply = categoryNeedsApply(merged, localEntries);
++      if (
++        !needsApply &&
++        typeof adapter.hasLocalCleanup === "function" &&
++        adapter.hasLocalCleanup()
++      ) {
++        needsApply = true;
++      }
++      if (needsApply) {
++        if (timing) {
++          timing.applied = true;
++        }
++        this._applying = true;
++        try {
++          applyResult = await adapter.apply(merged, localEntries);
++        } catch (error) {
++          throw normalizeError(error, "category-apply-failed");
++        } finally {
++          this._applying = false;
++        }
++      }
++      if (timing) {
++        timing.applyMs = Date.now() - applyStartedAt;
++        if (adapter.lastApplyTimings) {
++          timing.applyBreakdown = adapter.lastApplyTimings;
++        }
++      }
++      if (category === "addons") {
++        catState.missing = applyResult
++          ? [...new Set(applyResult.missingIds || [])]
++          : [...new Set(catState.missing || [])];
++      }
++      catState.records = merged;
++
++      const mergedByShard = splitRecordsByShard(category, merged);
++      const mergedChangedShards = new Set();
++      for (const shard of mergedByShard.keys()) {
++        const before = recordsForShard(
++          category,
++          localRecordsBeforeMerge,
++          shard
++        );
++        const after = mergedByShard.get(shard) || {};
++        if (!sameRecordMap(after, before)) {
++          mergedChangedShards.add(shard);
++        }
++      }
++
++      const plans = [];
++      for (const state of usableStates) {
++        const target = state.target;
++        const pendingShards = [];
++        const shards = new Set([
++          ...mergedByShard.keys(),
++          ...dirtySet,
++          ...state.remoteEntries.keys(),
++          ...state.downloaded.keys(),
++        ]);
++        for (const shard of shards) {
++          const records = mergedByShard.get(shard) || {};
++          const remoteEntry = state.remoteEntries.get(shard) || null;
++          const downloaded = state.downloaded.get(shard)?.records || null;
++          let mustUpload = false;
++          if (dirtySet.has(shard)) {
++            mustUpload = true;
++          } else if (mergedChangedShards.has(shard)) {
++            mustUpload = true;
++          } else if (downloaded && !sameRecordMap(records, downloaded)) {
++            mustUpload = true;
++          } else if (!remoteEntry && Object.keys(records).length) {
++            mustUpload = true;
++          }
++          if (mustUpload && downloaded && sameRecordMap(records, downloaded)) {
++            mustUpload = false;
++          }
++          if (!mustUpload) {
++            continue;
++          }
++          if (!Object.keys(records).length && !remoteEntry) {
++            dirtySet.delete(shard);
++            continue;
++          }
++          pendingShards.push({
++            shard,
++            key: categoryFileName(category, shard),
++            records,
++          });
++        }
++        plans.push({ target, pendingShards });
++      }
++
++      const shardsToEncrypt = new Map();
++      for (const plan of plans) {
++        for (const item of plan.pendingShards) {
++          if (!shardsToEncrypt.has(item.shard)) {
++            shardsToEncrypt.set(item.shard, item.records);
++          }
++        }
++      }
++      const encryptedByShard = new Map();
++      await runWithConcurrency(
++        [...shardsToEncrypt.entries()],
++        SYNC_NETWORK_CONCURRENCY,
++        async ([shard, records]) => {
++          let encrypted;
++          try {
++            encrypted = await encryptJson(
++              createCategoryDocument(category, shard, records),
++              categoryKey,
++              `${CATEGORY_AAD_PREFIX}${category}/v1/${shard}`
++            );
++          } catch (error) {
++            throw makeError("encrypt-failed", error);
++          }
++          encryptedByShard.set(shard, {
++            encrypted,
++            size: utf8ByteLength(encrypted),
++          });
++        }
++      );
++      const uploadStartedAt = Date.now();
++      const neededByShard = new Map();
++      const succeededByShard = new Map();
++      for (const plan of plans) {
++        for (const item of plan.pendingShards) {
++          if (!neededByShard.has(item.shard)) {
++            neededByShard.set(item.shard, new Set());
++          }
++          neededByShard.get(item.shard).add(plan.target.accountId);
++        }
++      }
++      await Promise.all(
++        plans.map(async plan => {
++          if (!plan.pendingShards.length) {
++            return;
++          }
++          try {
++            await runWithConcurrency(
++              plan.pendingShards,
++              SYNC_NETWORK_CONCURRENCY,
++              async item => {
++                const pack = encryptedByShard.get(item.shard);
++                try {
++                  await plan.target.provider.putText(
++                    `${DATA_DIR}/${item.key}`,
++                    pack.encrypted
++                  );
++                } catch (error) {
++                  throw normalizeError(error, "remote-write-failed");
++                }
++                plan.target.cache.files[item.key] = {
++                  md5: await this._providerCacheToken(
++                    plan.target.provider,
++                    pack.encrypted
++                  ),
++                  modified: Date.now(),
++                  size: pack.size,
++                };
++                if (!succeededByShard.has(item.shard)) {
++                  succeededByShard.set(item.shard, new Set());
++                }
++                succeededByShard.get(item.shard).add(plan.target.accountId);
++              }
++            );
++          } catch (error) {
++            this._markTargetFailed(
++              plan.target,
++              normalizeError(error, "category-sync-failed")
++            );
++          }
++        })
++      );
++      for (const [shard, needed] of neededByShard) {
++        const succeeded = succeededByShard.get(shard) || new Set();
++        let allDone = true;
++        for (const accountId of needed) {
++          if (!succeeded.has(accountId)) {
++            allDone = false;
++            break;
++          }
++        }
++        if (allDone) {
++          dirtySet.delete(shard);
++        }
++      }
++      if (timing) {
++        timing.uploadMs = Date.now() - uploadStartedAt;
++        timing.uploadedShards = plans.reduce(
++          (sum, plan) => sum + plan.pendingShards.length,
++          0
++        );
++      }
++      if (usableStates.every(state => state.target.failed)) {
++        const failedPlan = plans.find(plan => plan.target.error);
++        throw normalizeError(
++          failedPlan?.target.error || makeError("category-sync-failed")
++        );
++      }
++      delete this._categoryErrors[category];
++    } finally {
++      catState.dirtyShards = [...dirtySet];
++      if (timing) {
++        timing.totalMs = Date.now() - startedAt;
++      }
++    }
++  }
++}
+diff --git a/browser/components/personal/content/personal-sync-pipeline-targets.mjs b/browser/components/personal/content/personal-sync-pipeline-targets.mjs
+new file mode 100644
+index 000000000000..e471ebf4f451
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-pipeline-targets.mjs
+@@ -0,0 +1,496 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import {
++  decryptJson,
++  encryptJson,
++} from "chrome://browser/content/personal/personal-sync-crypto.mjs";
++import {
++  normalizeRemoteRecord,
++  sameGroupRecord,
++} from "chrome://browser/content/personal/personal-sync-engine.mjs";
++import { isMainGroupLocalOnly } from "chrome://browser/content/personal/personal-sync-groups.mjs";
++import {
++  isValidContainerSyncId,
++  normalizeContainerRecord,
++  sameContainerRecord,
++} from "chrome://browser/content/personal/personal-sync-containers.mjs";
++import {
++  isValidRemoteVault,
++  makeError,
++  md5Hex,
++  normalizeError,
++  runWithConcurrency,
++  utf8ByteLength,
++} from "chrome://browser/content/personal/personal-sync-utils.mjs";
++import {
++  CONTAINERS_DIR,
++  CONTAINER_AAD_PREFIX,
++  DATA_DIR,
++  GROUPS_DIR,
++  GROUP_AAD_PREFIX,
++  GROUP_FILE_SUFFIX,
++  SYNC_NETWORK_CONCURRENCY,
++  VALID_CLOUD_IDS,
++  VAULT_FILE,
++} from "chrome://browser/content/personal/personal-sync-constants.mjs";
++import { PersonalSyncPipelineCategoriesBase } from "chrome://browser/content/personal/personal-sync-pipeline-categories.mjs";
++
++export class PersonalSyncPipelineTargetsBase extends PersonalSyncPipelineCategoriesBase {
++  _markTargetFailed(target, error, { lagging = true } = {}) {
++    const normalized = normalizeError(error, "sync-error");
++    target.failed = true;
++    target.error = normalized;
++    this._providerErrors.set(target.accountId, {
++      code: normalized.code,
++      message: normalized.details || normalized.message || "",
++      at: Date.now(),
++    });
++    target.cache.initialized = false;
++    target.cache.files = {};
++    target.cache.groups = {};
++    target.cache.containers = {};
++    target.cache.vault = null;
++    if (lagging) {
++      target.cache.lagging = true;
++    }
++    return normalized;
++  }
++
++  async _pullTarget(target, { groupsKey, containersEnabled }) {
++    const provider = target.provider;
++    const cache = target.cache;
++    try {
++      let rootEntries;
++      try {
++        rootEntries = await provider.list("");
++      } catch (error) {
++        throw normalizeError(error, "remote-list-failed");
++      }
++      const vaultEntry =
++        (rootEntries || []).find(
++          entry => entry && !entry.isDir && entry.name === VAULT_FILE
++        ) || null;
++      if (!vaultEntry) {
++        target.status = "empty";
++        target.remoteVault = null;
++        cache.vault = null;
++        cache.files = {};
++        cache.groups = {};
++        cache.containers = {};
++        cache.initialized = false;
++        cache.lagging = false;
++        target.remoteGroups = new Map();
++        target.remoteContainers = new Map();
++        target.dataEntries = [];
++        return;
++      }
++      provider.markExistingDirectory?.("");
++      let remoteVault;
++      const cachedVault = cache.vault || null;
++      if (
++        cachedVault?.md5 &&
++        vaultEntry.md5 &&
++        cachedVault.md5 === vaultEntry.md5 &&
++        isValidRemoteVault(this.state.vault)
++      ) {
++        remoteVault = this.state.vault;
++        cache.vault = {
++          md5: vaultEntry.md5,
++          modified: vaultEntry.modified || 0,
++          size: Number(vaultEntry.size) || 0,
++        };
++      } else {
++        let remoteVaultText;
++        try {
++          remoteVaultText = await provider.getText(VAULT_FILE);
++        } catch (error) {
++          throw normalizeError(error, "remote-read-failed");
++        }
++        if (remoteVaultText === null) {
++          target.status = "empty";
++          target.remoteVault = null;
++          cache.vault = null;
++          cache.files = {};
++          cache.groups = {};
++          cache.containers = {};
++          cache.initialized = false;
++          cache.lagging = false;
++          target.remoteGroups = new Map();
++          target.remoteContainers = new Map();
++          target.dataEntries = [];
++          return;
++        }
++        try {
++          remoteVault = JSON.parse(remoteVaultText);
++        } catch (error) {
++          throw makeError("invalid-remote-vault");
++        }
++        if (!isValidRemoteVault(remoteVault)) {
++          throw makeError("invalid-remote-vault");
++        }
++        if (remoteVault.vaultId !== this.state.vault.vaultId) {
++          target.status = "mismatch";
++          this._markTargetFailed(target, makeError("vault-mismatch"), {
++            lagging: false,
++          });
++          target.cache.lagging = false;
++          return;
++        }
++        cache.vault = {
++          md5: vaultEntry.md5 || md5Hex(remoteVaultText),
++          modified: vaultEntry.modified || 0,
++          size: vaultEntry.size || utf8ByteLength(remoteVaultText),
++        };
++      }
++      target.remoteVault = remoteVault;
++
++      const listDir = dir =>
++        provider.list(dir).then(
++          entries => ({ entries: entries || [] }),
++          error => ({ error })
++        );
++      const [containerListResult, groupListResult, dataListResult] =
++        await Promise.all([
++          containersEnabled
++            ? listDir(CONTAINERS_DIR)
++            : Promise.resolve({ entries: [] }),
++          listDir(GROUPS_DIR),
++          listDir(DATA_DIR),
++        ]);
++      if (containersEnabled && containerListResult.error) {
++        throw normalizeError(containerListResult.error, "remote-list-failed");
++      }
++      if (groupListResult.error) {
++        throw normalizeError(groupListResult.error, "remote-list-failed");
++      }
++      if (dataListResult.error) {
++        throw normalizeError(dataListResult.error, "remote-list-failed");
++      }
++      const dataEntries = dataListResult.entries;
++      if (dataEntries.length) {
++        provider.markExistingDirectory?.(DATA_DIR);
++      }
++      target.dataEntries = dataEntries;
++
++      const remoteContainers = new Map();
++      if (containersEnabled) {
++        const containerEntries = containerListResult.entries;
++        if (containerEntries.length) {
++          provider.markExistingDirectory?.(CONTAINERS_DIR);
++        }
++        const containerCache = cache.containers;
++        const validContainerEntries = new Map();
++        for (const entry of containerEntries) {
++          if (!entry || entry.isDir || typeof entry.name !== "string") {
++            continue;
++          }
++          if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
++            continue;
++          }
++          const syncId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
++          if (!isValidContainerSyncId(syncId)) {
++            continue;
++          }
++          validContainerEntries.set(syncId, entry);
++        }
++        for (const syncId of Object.keys(containerCache)) {
++          if (!validContainerEntries.has(syncId)) {
++            delete containerCache[syncId];
++          }
++        }
++        const needDownload = [];
++        for (const [syncId, entry] of validContainerEntries) {
++          const cached = containerCache[syncId];
++          const md5 = entry.md5 || null;
++          if (cached?.record && md5 && cached.md5 === md5) {
++            try {
++              remoteContainers.set(
++                syncId,
++                normalizeContainerRecord(cached.record, syncId)
++              );
++              continue;
++            } catch (error) {
++              delete containerCache[syncId];
++            }
++          }
++          needDownload.push({ syncId, entry });
++        }
++        const downloadedContainers = await runWithConcurrency(
++          needDownload,
++          SYNC_NETWORK_CONCURRENCY,
++          async ({ syncId, entry }) => {
++            let text;
++            try {
++              text = await provider.getText(`${CONTAINERS_DIR}/${entry.name}`);
++            } catch (error) {
++              throw normalizeError(error, "remote-read-failed");
++            }
++            if (text === null) {
++              return { syncId, record: null };
++            }
++            let decrypted;
++            try {
++              decrypted = await decryptJson(
++                text,
++                groupsKey,
++                `${CONTAINER_AAD_PREFIX}${syncId}`
++              );
++            } catch (error) {
++              const decryptError = makeError("decrypt-failed", error);
++              decryptError.containerId = syncId;
++              throw decryptError;
++            }
++            let record;
++            try {
++              record = normalizeContainerRecord(decrypted, syncId);
++            } catch (error) {
++              throw makeError("invalid-container-record", error);
++            }
++            return {
++              syncId,
++              record,
++              md5: entry.md5 || md5Hex(text),
++              modified: entry.modified || 0,
++              size: entry.size || 0,
++            };
++          }
++        );
++        for (const result of downloadedContainers) {
++          if (!result.record) {
++            delete containerCache[result.syncId];
++            continue;
++          }
++          remoteContainers.set(result.syncId, result.record);
++          containerCache[result.syncId] = {
++            md5: result.md5,
++            modified: result.modified,
++            size: result.size,
++            record: normalizeContainerRecord(result.record, result.syncId),
++          };
++        }
++      }
++      target.remoteContainers = remoteContainers;
++
++      const remoteRecords = new Map();
++      const groupEntries = groupListResult.entries;
++      if (groupEntries.length) {
++        provider.markExistingDirectory?.(GROUPS_DIR);
++      }
++      const groupCache = cache.groups;
++      const validGroupEntries = new Map();
++      for (const entry of groupEntries) {
++        if (!entry || entry.isDir || typeof entry.name !== "string") {
++          continue;
++        }
++        if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
++          continue;
++        }
++        const cloudId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
++        if (!cloudId || !VALID_CLOUD_IDS.test(cloudId)) {
++          continue;
++        }
++        validGroupEntries.set(cloudId, entry);
++      }
++      for (const cloudId of Object.keys(groupCache)) {
++        if (!validGroupEntries.has(cloudId)) {
++          delete groupCache[cloudId];
++        }
++      }
++      const needDownloadGroups = [];
++      for (const [cloudId, entry] of validGroupEntries) {
++        const cached = groupCache[cloudId];
++        const md5 = entry.md5 || null;
++        if (cached?.record && md5 && cached.md5 === md5) {
++          try {
++            const record = normalizeRemoteRecord(cached.record, cloudId);
++            if (cloudId === "main" && record.group.deleted) {
++              delete groupCache[cloudId];
++              continue;
++            }
++            remoteRecords.set(cloudId, record);
++            continue;
++          } catch (error) {
++            delete groupCache[cloudId];
++          }
++        }
++        needDownloadGroups.push({ cloudId, entry });
++      }
++      const downloadedGroups = await runWithConcurrency(
++        needDownloadGroups,
++        SYNC_NETWORK_CONCURRENCY,
++        async ({ cloudId, entry }) => {
++          let text;
++          try {
++            text = await provider.getText(`${GROUPS_DIR}/${entry.name}`);
++          } catch (error) {
++            throw normalizeError(error, "remote-read-failed");
++          }
++          if (text === null) {
++            return { cloudId, record: null };
++          }
++          let decrypted;
++          try {
++            decrypted = await decryptJson(
++              text,
++              groupsKey,
++              `${GROUP_AAD_PREFIX}${cloudId}`
++            );
++          } catch (error) {
++            const decryptError = makeError("decrypt-failed", error);
++            decryptError.cloudId = cloudId;
++            throw decryptError;
++          }
++          let record;
++          try {
++            record = normalizeRemoteRecord(decrypted, cloudId);
++          } catch (error) {
++            throw makeError("invalid-remote-record", error);
++          }
++          if (cloudId === "main" && record.group.deleted) {
++            return { cloudId, record: null };
++          }
++          return {
++            cloudId,
++            record,
++            md5: entry.md5 || md5Hex(text),
++            modified: entry.modified || 0,
++            size: entry.size || 0,
++          };
++        }
++      );
++      for (const result of downloadedGroups) {
++        if (!result.record) {
++          delete groupCache[result.cloudId];
++          continue;
++        }
++        remoteRecords.set(result.cloudId, result.record);
++        groupCache[result.cloudId] = {
++          md5: result.md5,
++          modified: result.modified,
++          size: result.size,
++          record: normalizeRemoteRecord(result.record, result.cloudId),
++        };
++      }
++      target.remoteGroups = remoteRecords;
++    } catch (error) {
++      this._markTargetFailed(target, normalizeError(error, "provider-sync-failed"));
++    }
++  }
++
++  async _pushGroupsToTarget(target, merged, groupsKey) {
++    if (target.failed) {
++      return;
++    }
++    const pendingGroupUploads = [];
++    for (const [cloudId, record] of Object.entries(merged)) {
++      if (cloudId === "main" && isMainGroupLocalOnly(this.manager)) {
++        continue;
++      }
++      const remote = target.remoteGroups.get(cloudId) || null;
++      if (remote && sameGroupRecord(record, remote)) {
++        continue;
++      }
++      pendingGroupUploads.push({ cloudId, record });
++    }
++    if (!pendingGroupUploads.length) {
++      return;
++    }
++    try {
++      await runWithConcurrency(
++        pendingGroupUploads,
++        SYNC_NETWORK_CONCURRENCY,
++        async ({ cloudId, record }) => {
++          let encrypted;
++          try {
++            encrypted = await encryptJson(
++              record,
++              groupsKey,
++              `${GROUP_AAD_PREFIX}${cloudId}`
++            );
++          } catch (error) {
++            throw makeError("encrypt-failed", error);
++          }
++          try {
++            await target.provider.putText(
++              `${GROUPS_DIR}/${cloudId}.json`,
++              encrypted
++            );
++          } catch (error) {
++            throw normalizeError(error, "remote-write-failed");
++          }
++          const normalized = normalizeRemoteRecord(record, cloudId);
++          target.remoteGroups.set(cloudId, normalized);
++          target.cache.groups[cloudId] = {
++            md5: await this._providerCacheToken(target.provider, encrypted),
++            modified: Date.now(),
++            size: utf8ByteLength(encrypted),
++            record: normalizeRemoteRecord(normalized, cloudId),
++          };
++        }
++      );
++    } catch (error) {
++      this._markTargetFailed(target, normalizeError(error, "group-sync-failed"));
++    }
++  }
++
++  async _pushContainersToTarget(target, mergedContainers, groupsKey) {
++    if (target.failed) {
++      return;
++    }
++    const pendingContainerUploads = [];
++    for (const [syncId, record] of Object.entries(mergedContainers)) {
++      if (!isValidContainerSyncId(syncId)) {
++        continue;
++      }
++      const remote = target.remoteContainers.get(syncId) || null;
++      if (remote && sameContainerRecord(record, remote)) {
++        continue;
++      }
++      pendingContainerUploads.push({ syncId, record });
++    }
++    if (!pendingContainerUploads.length) {
++      return;
++    }
++    try {
++      await runWithConcurrency(
++        pendingContainerUploads,
++        SYNC_NETWORK_CONCURRENCY,
++        async ({ syncId, record }) => {
++          let encrypted;
++          try {
++            encrypted = await encryptJson(
++              record,
++              groupsKey,
++              `${CONTAINER_AAD_PREFIX}${syncId}`
++            );
++          } catch (error) {
++            throw makeError("encrypt-failed", error);
++          }
++          try {
++            await target.provider.putText(
++              `${CONTAINERS_DIR}/${syncId}.json`,
++              encrypted
++            );
++          } catch (error) {
++            throw normalizeError(error, "remote-write-failed");
++          }
++          const normalized = normalizeContainerRecord(record, syncId);
++          target.remoteContainers.set(syncId, normalized);
++          target.cache.containers[syncId] = {
++            md5: await this._providerCacheToken(target.provider, encrypted),
++            modified: Date.now(),
++            size: utf8ByteLength(encrypted),
++            record: normalizeContainerRecord(normalized, syncId),
++          };
++        }
++      );
++    } catch (error) {
++      this._markTargetFailed(
++        target,
++        normalizeError(error, "container-sync-failed")
++      );
++    }
++  }
++}
+diff --git a/browser/components/personal/content/personal-sync-pipeline.mjs b/browser/components/personal/content/personal-sync-pipeline.mjs
+index 87086f520c44..aadb8676dd80 100644
+--- a/browser/components/personal/content/personal-sync-pipeline.mjs
++++ b/browser/components/personal/content/personal-sync-pipeline.mjs
+@@ -2,74 +2,39 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+-import {
+-  decryptJson,
+-  deriveGroupsKey,
+-  encryptJson,
+-} from "chrome://browser/content/personal/personal-sync-crypto.mjs";
++import { deriveGroupsKey } from "chrome://browser/content/personal/personal-sync-crypto.mjs";
+ import {
+   collectLocalIntoShadow,
+   mergeWorld,
+-  normalizeRemoteRecord,
+-  sameGroupRecord,
+ } from "chrome://browser/content/personal/personal-sync-engine.mjs";
+ import {
+   applyMergedWorld,
+   collectLocalSnapshot,
+-  isMainGroupLocalOnly,
+ } from "chrome://browser/content/personal/personal-sync-groups.mjs";
+ import { isContainersEnabled } from "chrome://browser/content/personal/personal-containers.mjs";
+ import {
+   applyMergedContainers,
+   collectLocalContainers,
+   collectLocalContainersIntoShadow,
+-  isValidContainerSyncId,
+   mergeContainerWorld,
+-  normalizeContainerRecord,
+-  sameContainerRecord,
+ } from "chrome://browser/content/personal/personal-sync-containers.mjs";
+ import {
+   getSyncCategoryEnabled,
+   getSyncPrefs,
+ } from "chrome://browser/content/personal/personal-sync-store.mjs";
+-import {
+-  categoryFileName,
+-  categoryNeedsApply,
+-  collectLocalIntoShadow as collectCategoryLocalIntoShadow,
+-  createCategoryDocument,
+-  mergeCategoryRecords,
+-  normalizeCategoryDocument,
+-  parseCategoryFileName,
+-  recordsForShard,
+-  sameRecordMap,
+-  shardForId,
+-  splitRecordsByShard,
+-} from "chrome://browser/content/personal/personal-sync-records.mjs";
+ import {
+   chooseCanonicalVault,
+-  mergeRemoteCategoryRecords,
+   mergeRemoteContainerMaps,
+   mergeRemoteGroupMaps,
+ } from "chrome://browser/content/personal/personal-sync-multi.mjs";
+ import {
+-  isValidRemoteVault,
+   makeError,
+   md5Hex,
+   normalizeError,
+-  runWithConcurrency,
+   utf8ByteLength,
+ } from "chrome://browser/content/personal/personal-sync-utils.mjs";
+ import {
+-  CATEGORY_AAD_PREFIX,
+-  CONTAINERS_DIR,
+-  CONTAINER_AAD_PREFIX,
+-  DATA_DIR,
+   FULL_LOCAL_SCAN_INTERVAL_MS,
+-  GROUPS_DIR,
+-  GROUP_AAD_PREFIX,
+-  GROUP_FILE_SUFFIX,
+-  SYNC_NETWORK_CONCURRENCY,
+-  VALID_CLOUD_IDS,
+   VAULT_FILE,
+ } from "chrome://browser/content/personal/personal-sync-constants.mjs";
+ import { PersonalSyncVaultBase } from "chrome://browser/content/personal/personal-sync-vault.mjs";
+@@ -126,898 +91,6 @@ export class PersonalSyncPipelineBase extends PersonalSyncVaultBase {
+     return this._syncPromise;
+   }
+ 
+-  async _collectCategoryLocal(
+-    adapter,
+-    catState,
+-    { remoteIds = null, dirtySet = null, collectContext = {} } = {}
+-  ) {
+-    const category = adapter.category;
+-    const entries = await adapter.collect(collectContext);
+-    const changedIds = [];
+-    collectCategoryLocalIntoShadow(catState.records, entries, {
+-      deviceId: this.state.deviceId,
+-      remoteIds,
+-      preserveIds:
+-        category === "addons" ? new Set(catState.missing || []) : null,
+-      changedIds,
+-    });
+-    if (dirtySet) {
+-      for (const id of changedIds) {
+-        dirtySet.add(shardForId(id, category));
+-      }
+-    }
+-    return changedIds.length > 0;
+-  }
+-
+-  _markTargetFailed(target, error, { lagging = true } = {}) {
+-    const normalized = normalizeError(error, "sync-error");
+-    target.failed = true;
+-    target.error = normalized;
+-    this._providerErrors.set(target.accountId, {
+-      code: normalized.code,
+-      message: normalized.details || normalized.message || "",
+-      at: Date.now(),
+-    });
+-    target.cache.initialized = false;
+-    target.cache.files = {};
+-    target.cache.groups = {};
+-    target.cache.containers = {};
+-    target.cache.vault = null;
+-    if (lagging) {
+-      target.cache.lagging = true;
+-    }
+-    return normalized;
+-  }
+-
+-  async _pullTarget(target, { groupsKey, containersEnabled }) {
+-    const provider = target.provider;
+-    const cache = target.cache;
+-    try {
+-      let rootEntries;
+-      try {
+-        rootEntries = await provider.list("");
+-      } catch (error) {
+-        throw normalizeError(error, "remote-list-failed");
+-      }
+-      const vaultEntry =
+-        (rootEntries || []).find(
+-          entry => entry && !entry.isDir && entry.name === VAULT_FILE
+-        ) || null;
+-      if (!vaultEntry) {
+-        target.status = "empty";
+-        target.remoteVault = null;
+-        cache.vault = null;
+-        cache.files = {};
+-        cache.groups = {};
+-        cache.containers = {};
+-        cache.initialized = false;
+-        cache.lagging = false;
+-        target.remoteGroups = new Map();
+-        target.remoteContainers = new Map();
+-        target.dataEntries = [];
+-        return;
+-      }
+-      provider.markExistingDirectory?.("");
+-      let remoteVault;
+-      const cachedVault = cache.vault || null;
+-      if (
+-        cachedVault?.md5 &&
+-        vaultEntry.md5 &&
+-        cachedVault.md5 === vaultEntry.md5 &&
+-        isValidRemoteVault(this.state.vault)
+-      ) {
+-        remoteVault = this.state.vault;
+-        cache.vault = {
+-          md5: vaultEntry.md5,
+-          modified: vaultEntry.modified || 0,
+-          size: Number(vaultEntry.size) || 0,
+-        };
+-      } else {
+-        let remoteVaultText;
+-        try {
+-          remoteVaultText = await provider.getText(VAULT_FILE);
+-        } catch (error) {
+-          throw normalizeError(error, "remote-read-failed");
+-        }
+-        if (remoteVaultText === null) {
+-          target.status = "empty";
+-          target.remoteVault = null;
+-          cache.vault = null;
+-          cache.files = {};
+-          cache.groups = {};
+-          cache.containers = {};
+-          cache.initialized = false;
+-          cache.lagging = false;
+-          target.remoteGroups = new Map();
+-          target.remoteContainers = new Map();
+-          target.dataEntries = [];
+-          return;
+-        }
+-        try {
+-          remoteVault = JSON.parse(remoteVaultText);
+-        } catch (error) {
+-          throw makeError("invalid-remote-vault");
+-        }
+-        if (!isValidRemoteVault(remoteVault)) {
+-          throw makeError("invalid-remote-vault");
+-        }
+-        if (remoteVault.vaultId !== this.state.vault.vaultId) {
+-          target.status = "mismatch";
+-          this._markTargetFailed(target, makeError("vault-mismatch"), {
+-            lagging: false,
+-          });
+-          target.cache.lagging = false;
+-          return;
+-        }
+-        cache.vault = {
+-          md5: vaultEntry.md5 || md5Hex(remoteVaultText),
+-          modified: vaultEntry.modified || 0,
+-          size: vaultEntry.size || utf8ByteLength(remoteVaultText),
+-        };
+-      }
+-      target.remoteVault = remoteVault;
+-
+-      const listDir = dir =>
+-        provider.list(dir).then(
+-          entries => ({ entries: entries || [] }),
+-          error => ({ error })
+-        );
+-      const [containerListResult, groupListResult, dataListResult] =
+-        await Promise.all([
+-          containersEnabled
+-            ? listDir(CONTAINERS_DIR)
+-            : Promise.resolve({ entries: [] }),
+-          listDir(GROUPS_DIR),
+-          listDir(DATA_DIR),
+-        ]);
+-      if (containersEnabled && containerListResult.error) {
+-        throw normalizeError(containerListResult.error, "remote-list-failed");
+-      }
+-      if (groupListResult.error) {
+-        throw normalizeError(groupListResult.error, "remote-list-failed");
+-      }
+-      if (dataListResult.error) {
+-        throw normalizeError(dataListResult.error, "remote-list-failed");
+-      }
+-      const dataEntries = dataListResult.entries;
+-      if (dataEntries.length) {
+-        provider.markExistingDirectory?.(DATA_DIR);
+-      }
+-      target.dataEntries = dataEntries;
+-
+-      const remoteContainers = new Map();
+-      if (containersEnabled) {
+-        const containerEntries = containerListResult.entries;
+-        if (containerEntries.length) {
+-          provider.markExistingDirectory?.(CONTAINERS_DIR);
+-        }
+-        const containerCache = cache.containers;
+-        const validContainerEntries = new Map();
+-        for (const entry of containerEntries) {
+-          if (!entry || entry.isDir || typeof entry.name !== "string") {
+-            continue;
+-          }
+-          if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
+-            continue;
+-          }
+-          const syncId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
+-          if (!isValidContainerSyncId(syncId)) {
+-            continue;
+-          }
+-          validContainerEntries.set(syncId, entry);
+-        }
+-        for (const syncId of Object.keys(containerCache)) {
+-          if (!validContainerEntries.has(syncId)) {
+-            delete containerCache[syncId];
+-          }
+-        }
+-        const needDownload = [];
+-        for (const [syncId, entry] of validContainerEntries) {
+-          const cached = containerCache[syncId];
+-          const md5 = entry.md5 || null;
+-          if (cached?.record && md5 && cached.md5 === md5) {
+-            try {
+-              remoteContainers.set(
+-                syncId,
+-                normalizeContainerRecord(cached.record, syncId)
+-              );
+-              continue;
+-            } catch (error) {
+-              delete containerCache[syncId];
+-            }
+-          }
+-          needDownload.push({ syncId, entry });
+-        }
+-        const downloadedContainers = await runWithConcurrency(
+-          needDownload,
+-          SYNC_NETWORK_CONCURRENCY,
+-          async ({ syncId, entry }) => {
+-            let text;
+-            try {
+-              text = await provider.getText(`${CONTAINERS_DIR}/${entry.name}`);
+-            } catch (error) {
+-              throw normalizeError(error, "remote-read-failed");
+-            }
+-            if (text === null) {
+-              return { syncId, record: null };
+-            }
+-            let decrypted;
+-            try {
+-              decrypted = await decryptJson(
+-                text,
+-                groupsKey,
+-                `${CONTAINER_AAD_PREFIX}${syncId}`
+-              );
+-            } catch (error) {
+-              const decryptError = makeError("decrypt-failed", error);
+-              decryptError.containerId = syncId;
+-              throw decryptError;
+-            }
+-            let record;
+-            try {
+-              record = normalizeContainerRecord(decrypted, syncId);
+-            } catch (error) {
+-              throw makeError("invalid-container-record", error);
+-            }
+-            return {
+-              syncId,
+-              record,
+-              md5: entry.md5 || md5Hex(text),
+-              modified: entry.modified || 0,
+-              size: entry.size || 0,
+-            };
+-          }
+-        );
+-        for (const result of downloadedContainers) {
+-          if (!result.record) {
+-            delete containerCache[result.syncId];
+-            continue;
+-          }
+-          remoteContainers.set(result.syncId, result.record);
+-          containerCache[result.syncId] = {
+-            md5: result.md5,
+-            modified: result.modified,
+-            size: result.size,
+-            record: normalizeContainerRecord(result.record, result.syncId),
+-          };
+-        }
+-      }
+-      target.remoteContainers = remoteContainers;
+-
+-      const remoteRecords = new Map();
+-      const groupEntries = groupListResult.entries;
+-      if (groupEntries.length) {
+-        provider.markExistingDirectory?.(GROUPS_DIR);
+-      }
+-      const groupCache = cache.groups;
+-      const validGroupEntries = new Map();
+-      for (const entry of groupEntries) {
+-        if (!entry || entry.isDir || typeof entry.name !== "string") {
+-          continue;
+-        }
+-        if (!entry.name.endsWith(GROUP_FILE_SUFFIX)) {
+-          continue;
+-        }
+-        const cloudId = entry.name.slice(0, -GROUP_FILE_SUFFIX.length);
+-        if (!cloudId || !VALID_CLOUD_IDS.test(cloudId)) {
+-          continue;
+-        }
+-        validGroupEntries.set(cloudId, entry);
+-      }
+-      for (const cloudId of Object.keys(groupCache)) {
+-        if (!validGroupEntries.has(cloudId)) {
+-          delete groupCache[cloudId];
+-        }
+-      }
+-      const needDownloadGroups = [];
+-      for (const [cloudId, entry] of validGroupEntries) {
+-        const cached = groupCache[cloudId];
+-        const md5 = entry.md5 || null;
+-        if (cached?.record && md5 && cached.md5 === md5) {
+-          try {
+-            const record = normalizeRemoteRecord(cached.record, cloudId);
+-            if (cloudId === "main" && record.group.deleted) {
+-              delete groupCache[cloudId];
+-              continue;
+-            }
+-            remoteRecords.set(cloudId, record);
+-            continue;
+-          } catch (error) {
+-            delete groupCache[cloudId];
+-          }
+-        }
+-        needDownloadGroups.push({ cloudId, entry });
+-      }
+-      const downloadedGroups = await runWithConcurrency(
+-        needDownloadGroups,
+-        SYNC_NETWORK_CONCURRENCY,
+-        async ({ cloudId, entry }) => {
+-          let text;
+-          try {
+-            text = await provider.getText(`${GROUPS_DIR}/${entry.name}`);
+-          } catch (error) {
+-            throw normalizeError(error, "remote-read-failed");
+-          }
+-          if (text === null) {
+-            return { cloudId, record: null };
+-          }
+-          let decrypted;
+-          try {
+-            decrypted = await decryptJson(
+-              text,
+-              groupsKey,
+-              `${GROUP_AAD_PREFIX}${cloudId}`
+-            );
+-          } catch (error) {
+-            const decryptError = makeError("decrypt-failed", error);
+-            decryptError.cloudId = cloudId;
+-            throw decryptError;
+-          }
+-          let record;
+-          try {
+-            record = normalizeRemoteRecord(decrypted, cloudId);
+-          } catch (error) {
+-            throw makeError("invalid-remote-record", error);
+-          }
+-          if (cloudId === "main" && record.group.deleted) {
+-            return { cloudId, record: null };
+-          }
+-          return {
+-            cloudId,
+-            record,
+-            md5: entry.md5 || md5Hex(text),
+-            modified: entry.modified || 0,
+-            size: entry.size || 0,
+-          };
+-        }
+-      );
+-      for (const result of downloadedGroups) {
+-        if (!result.record) {
+-          delete groupCache[result.cloudId];
+-          continue;
+-        }
+-        remoteRecords.set(result.cloudId, result.record);
+-        groupCache[result.cloudId] = {
+-          md5: result.md5,
+-          modified: result.modified,
+-          size: result.size,
+-          record: normalizeRemoteRecord(result.record, result.cloudId),
+-        };
+-      }
+-      target.remoteGroups = remoteRecords;
+-    } catch (error) {
+-      this._markTargetFailed(target, normalizeError(error, "provider-sync-failed"));
+-    }
+-  }
+-
+-  async _pushGroupsToTarget(target, merged, groupsKey) {
+-    if (target.failed) {
+-      return;
+-    }
+-    const pendingGroupUploads = [];
+-    for (const [cloudId, record] of Object.entries(merged)) {
+-      if (cloudId === "main" && isMainGroupLocalOnly(this.manager)) {
+-        continue;
+-      }
+-      const remote = target.remoteGroups.get(cloudId) || null;
+-      if (remote && sameGroupRecord(record, remote)) {
+-        continue;
+-      }
+-      pendingGroupUploads.push({ cloudId, record });
+-    }
+-    if (!pendingGroupUploads.length) {
+-      return;
+-    }
+-    try {
+-      await runWithConcurrency(
+-        pendingGroupUploads,
+-        SYNC_NETWORK_CONCURRENCY,
+-        async ({ cloudId, record }) => {
+-          let encrypted;
+-          try {
+-            encrypted = await encryptJson(
+-              record,
+-              groupsKey,
+-              `${GROUP_AAD_PREFIX}${cloudId}`
+-            );
+-          } catch (error) {
+-            throw makeError("encrypt-failed", error);
+-          }
+-          try {
+-            await target.provider.putText(
+-              `${GROUPS_DIR}/${cloudId}.json`,
+-              encrypted
+-            );
+-          } catch (error) {
+-            throw normalizeError(error, "remote-write-failed");
+-          }
+-          const normalized = normalizeRemoteRecord(record, cloudId);
+-          target.remoteGroups.set(cloudId, normalized);
+-          target.cache.groups[cloudId] = {
+-            md5: await this._providerCacheToken(target.provider, encrypted),
+-            modified: Date.now(),
+-            size: utf8ByteLength(encrypted),
+-            record: normalizeRemoteRecord(normalized, cloudId),
+-          };
+-        }
+-      );
+-    } catch (error) {
+-      this._markTargetFailed(target, normalizeError(error, "group-sync-failed"));
+-    }
+-  }
+-
+-  async _pushContainersToTarget(target, mergedContainers, groupsKey) {
+-    if (target.failed) {
+-      return;
+-    }
+-    const pendingContainerUploads = [];
+-    for (const [syncId, record] of Object.entries(mergedContainers)) {
+-      if (!isValidContainerSyncId(syncId)) {
+-        continue;
+-      }
+-      const remote = target.remoteContainers.get(syncId) || null;
+-      if (remote && sameContainerRecord(record, remote)) {
+-        continue;
+-      }
+-      pendingContainerUploads.push({ syncId, record });
+-    }
+-    if (!pendingContainerUploads.length) {
+-      return;
+-    }
+-    try {
+-      await runWithConcurrency(
+-        pendingContainerUploads,
+-        SYNC_NETWORK_CONCURRENCY,
+-        async ({ syncId, record }) => {
+-          let encrypted;
+-          try {
+-            encrypted = await encryptJson(
+-              record,
+-              groupsKey,
+-              `${CONTAINER_AAD_PREFIX}${syncId}`
+-            );
+-          } catch (error) {
+-            throw makeError("encrypt-failed", error);
+-          }
+-          try {
+-            await target.provider.putText(
+-              `${CONTAINERS_DIR}/${syncId}.json`,
+-              encrypted
+-            );
+-          } catch (error) {
+-            throw normalizeError(error, "remote-write-failed");
+-          }
+-          const normalized = normalizeContainerRecord(record, syncId);
+-          target.remoteContainers.set(syncId, normalized);
+-          target.cache.containers[syncId] = {
+-            md5: await this._providerCacheToken(target.provider, encrypted),
+-            modified: Date.now(),
+-            size: utf8ByteLength(encrypted),
+-            record: normalizeContainerRecord(normalized, syncId),
+-          };
+-        }
+-      );
+-    } catch (error) {
+-      this._markTargetFailed(
+-        target,
+-        normalizeError(error, "container-sync-failed")
+-      );
+-    }
+-  }
+-
+-  async _syncCategory(adapter, targets, dirtySet, timings = null) {
+-    const category = adapter.category;
+-    const catState = this._ensureCategoryState(category);
+-    const startedAt = Date.now();
+-    const timing = timings ? (timings[category] ||= {}) : null;
+-    try {
+-      const categoryKey = await this._getCategoryKey(category);
+-      const mergeLiveFields = adapter.mergeLiveFields
+-        ? adapter.mergeLiveFields.bind(adapter)
+-        : undefined;
+-      const mergeOptions = { mergeLiveFields };
+-      const activeTargets = (targets || []).filter(target => !target.failed);
+-      if (!activeTargets.length) {
+-        throw makeError("provider-not-connected");
+-      }
+-      const targetStates = [];
+-      for (const target of activeTargets) {
+-        const remoteEntries = new Map();
+-        for (const entry of target.dataEntries || []) {
+-          if (!entry || entry.isDir || typeof entry.name !== "string") {
+-            continue;
+-          }
+-          const parsed = parseCategoryFileName(entry.name);
+-          if (parsed?.category === category) {
+-            remoteEntries.set(parsed.shard, entry);
+-          }
+-        }
+-        const cache = (target.cache.files ||= {});
+-        for (const key of Object.keys(cache)) {
+-          const parsed = parseCategoryFileName(key);
+-          if (
+-            parsed?.category === category &&
+-            !remoteEntries.has(parsed.shard)
+-          ) {
+-            delete cache[key];
+-          }
+-        }
+-        const needDownload = [];
+-        for (const [shard, entry] of remoteEntries) {
+-          const key = categoryFileName(category, shard);
+-          const cached = cache[key];
+-          const md5 = entry.md5 || null;
+-          if (catState.initialized && cached && md5 && cached.md5 === md5) {
+-            continue;
+-          }
+-          needDownload.push({ shard, entry, key });
+-        }
+-        targetStates.push({
+-          target,
+-          remoteEntries,
+-          needDownload,
+-          downloaded: new Map(),
+-        });
+-      }
+-
+-      const downloadStartedAt = Date.now();
+-      await Promise.all(
+-        targetStates.map(async state => {
+-          if (!state.needDownload.length) {
+-            return;
+-          }
+-          try {
+-            const results = await runWithConcurrency(
+-              state.needDownload,
+-              SYNC_NETWORK_CONCURRENCY,
+-              async item => {
+-                let text;
+-                try {
+-                  text = await state.target.provider.getText(
+-                    `${DATA_DIR}/${item.key}`
+-                  );
+-                } catch (error) {
+-                  throw normalizeError(error, "remote-read-failed");
+-                }
+-                if (text === null) {
+-                  return null;
+-                }
+-                let decrypted;
+-                try {
+-                  decrypted = await decryptJson(
+-                    text,
+-                    categoryKey,
+-                    `${CATEGORY_AAD_PREFIX}${category}/v1/${item.shard}`
+-                  );
+-                } catch (error) {
+-                  throw makeError("decrypt-failed", error);
+-                }
+-                let doc;
+-                try {
+-                  doc = normalizeCategoryDocument(
+-                    decrypted,
+-                    category,
+-                    item.shard
+-                  );
+-                } catch (error) {
+-                  throw makeError("invalid-remote-record", error);
+-                }
+-                return {
+-                  item,
+-                  records: doc.records,
+-                  md5: item.entry.md5 || md5Hex(text),
+-                  modified: item.entry.modified || 0,
+-                  size: item.entry.size || 0,
+-                };
+-              }
+-            );
+-            for (const result of results) {
+-              if (!result) {
+-                continue;
+-              }
+-              state.downloaded.set(result.item.shard, result);
+-              state.target.cache.files[result.item.key] = {
+-                md5: result.md5,
+-                modified: result.modified,
+-                size: result.size,
+-              };
+-            }
+-          } catch (error) {
+-            this._markTargetFailed(
+-              state.target,
+-              normalizeError(error, "category-sync-failed")
+-            );
+-          }
+-        })
+-      );
+-      if (timing) {
+-        timing.downloadMs = Date.now() - downloadStartedAt;
+-        timing.downloadedShards = targetStates.reduce(
+-          (sum, state) => sum + (state.target.failed ? 0 : state.downloaded.size),
+-          0
+-        );
+-      }
+-      const usableStates = targetStates.filter(state => !state.target.failed);
+-      if (!usableStates.length) {
+-        const failedState = targetStates.find(state => state.target.error);
+-        throw normalizeError(
+-          failedState?.target.error || makeError("category-sync-failed")
+-        );
+-      }
+-
+-      const remoteMerged = mergeRemoteCategoryRecords(
+-        category,
+-        usableStates.map(state => {
+-          const combined = {};
+-          for (const result of state.downloaded.values()) {
+-            Object.assign(combined, result.records);
+-          }
+-          return combined;
+-        }),
+-        mergeOptions
+-      );
+-      if (typeof adapter.normalizeRemoteRecords === "function") {
+-        const normalizedIds = adapter.normalizeRemoteRecords(remoteMerged) || [];
+-        for (const id of normalizedIds || []) {
+-          dirtySet.add(shardForId(id, category));
+-        }
+-      }
+-
+-      const collectStartedAt = Date.now();
+-      let localEntries;
+-      try {
+-        localEntries = await adapter.collect(
+-          catState.initialized
+-            ? {}
+-            : { initialJoin: true, remoteRecords: remoteMerged }
+-        );
+-      } catch (error) {
+-        throw normalizeError(error, "category-collect-failed");
+-      }
+-      if (timing) {
+-        timing.collectMs = Date.now() - collectStartedAt;
+-        timing.localEntries = localEntries.length;
+-      }
+-      const changedIds = [];
+-      if (!catState.initialized) {
+-        const remoteIds = new Set(Object.keys(remoteMerged));
+-        collectCategoryLocalIntoShadow(catState.records, localEntries, {
+-          deviceId: this.state.deviceId,
+-          remoteIds,
+-          changedIds,
+-        });
+-        for (const id of changedIds) {
+-          dirtySet.add(shardForId(id, category));
+-        }
+-        catState.initialized = true;
+-      } else {
+-        collectCategoryLocalIntoShadow(catState.records, localEntries, {
+-          deviceId: this.state.deviceId,
+-          preserveIds:
+-            category === "addons" ? new Set(catState.missing || []) : null,
+-          changedIds,
+-        });
+-        for (const id of changedIds) {
+-          dirtySet.add(shardForId(id, category));
+-        }
+-      }
+-      const localRecordsBeforeMerge = catState.records;
+-      const merged = mergeCategoryRecords(
+-        category,
+-        localRecordsBeforeMerge,
+-        remoteMerged,
+-        mergeOptions
+-      );
+-
+-      const applyStartedAt = Date.now();
+-      let applyResult = null;
+-      let needsApply = categoryNeedsApply(merged, localEntries);
+-      if (
+-        !needsApply &&
+-        typeof adapter.hasLocalCleanup === "function" &&
+-        adapter.hasLocalCleanup()
+-      ) {
+-        needsApply = true;
+-      }
+-      if (needsApply) {
+-        if (timing) {
+-          timing.applied = true;
+-        }
+-        this._applying = true;
+-        try {
+-          applyResult = await adapter.apply(merged, localEntries);
+-        } catch (error) {
+-          throw normalizeError(error, "category-apply-failed");
+-        } finally {
+-          this._applying = false;
+-        }
+-      }
+-      if (timing) {
+-        timing.applyMs = Date.now() - applyStartedAt;
+-        if (adapter.lastApplyTimings) {
+-          timing.applyBreakdown = adapter.lastApplyTimings;
+-        }
+-      }
+-      if (category === "addons") {
+-        catState.missing = applyResult
+-          ? [...new Set(applyResult.missingIds || [])]
+-          : [...new Set(catState.missing || [])];
+-      }
+-      catState.records = merged;
+-
+-      const mergedByShard = splitRecordsByShard(category, merged);
+-      const mergedChangedShards = new Set();
+-      for (const shard of mergedByShard.keys()) {
+-        const before = recordsForShard(
+-          category,
+-          localRecordsBeforeMerge,
+-          shard
+-        );
+-        const after = mergedByShard.get(shard) || {};
+-        if (!sameRecordMap(after, before)) {
+-          mergedChangedShards.add(shard);
+-        }
+-      }
+-
+-      const plans = [];
+-      for (const state of usableStates) {
+-        const target = state.target;
+-        const pendingShards = [];
+-        const shards = new Set([
+-          ...mergedByShard.keys(),
+-          ...dirtySet,
+-          ...state.remoteEntries.keys(),
+-          ...state.downloaded.keys(),
+-        ]);
+-        for (const shard of shards) {
+-          const records = mergedByShard.get(shard) || {};
+-          const remoteEntry = state.remoteEntries.get(shard) || null;
+-          const downloaded = state.downloaded.get(shard)?.records || null;
+-          let mustUpload = false;
+-          if (dirtySet.has(shard)) {
+-            mustUpload = true;
+-          } else if (mergedChangedShards.has(shard)) {
+-            mustUpload = true;
+-          } else if (downloaded && !sameRecordMap(records, downloaded)) {
+-            mustUpload = true;
+-          } else if (!remoteEntry && Object.keys(records).length) {
+-            mustUpload = true;
+-          }
+-          if (mustUpload && downloaded && sameRecordMap(records, downloaded)) {
+-            mustUpload = false;
+-          }
+-          if (!mustUpload) {
+-            continue;
+-          }
+-          if (!Object.keys(records).length && !remoteEntry) {
+-            dirtySet.delete(shard);
+-            continue;
+-          }
+-          pendingShards.push({
+-            shard,
+-            key: categoryFileName(category, shard),
+-            records,
+-          });
+-        }
+-        plans.push({ target, pendingShards });
+-      }
+-
+-      const shardsToEncrypt = new Map();
+-      for (const plan of plans) {
+-        for (const item of plan.pendingShards) {
+-          if (!shardsToEncrypt.has(item.shard)) {
+-            shardsToEncrypt.set(item.shard, item.records);
+-          }
+-        }
+-      }
+-      const encryptedByShard = new Map();
+-      await runWithConcurrency(
+-        [...shardsToEncrypt.entries()],
+-        SYNC_NETWORK_CONCURRENCY,
+-        async ([shard, records]) => {
+-          let encrypted;
+-          try {
+-            encrypted = await encryptJson(
+-              createCategoryDocument(category, shard, records),
+-              categoryKey,
+-              `${CATEGORY_AAD_PREFIX}${category}/v1/${shard}`
+-            );
+-          } catch (error) {
+-            throw makeError("encrypt-failed", error);
+-          }
+-          encryptedByShard.set(shard, {
+-            encrypted,
+-            size: utf8ByteLength(encrypted),
+-          });
+-        }
+-      );
+-      const uploadStartedAt = Date.now();
+-      const neededByShard = new Map();
+-      const succeededByShard = new Map();
+-      for (const plan of plans) {
+-        for (const item of plan.pendingShards) {
+-          if (!neededByShard.has(item.shard)) {
+-            neededByShard.set(item.shard, new Set());
+-          }
+-          neededByShard.get(item.shard).add(plan.target.accountId);
+-        }
+-      }
+-      await Promise.all(
+-        plans.map(async plan => {
+-          if (!plan.pendingShards.length) {
+-            return;
+-          }
+-          try {
+-            await runWithConcurrency(
+-              plan.pendingShards,
+-              SYNC_NETWORK_CONCURRENCY,
+-              async item => {
+-                const pack = encryptedByShard.get(item.shard);
+-                try {
+-                  await plan.target.provider.putText(
+-                    `${DATA_DIR}/${item.key}`,
+-                    pack.encrypted
+-                  );
+-                } catch (error) {
+-                  throw normalizeError(error, "remote-write-failed");
+-                }
+-                plan.target.cache.files[item.key] = {
+-                  md5: await this._providerCacheToken(
+-                    plan.target.provider,
+-                    pack.encrypted
+-                  ),
+-                  modified: Date.now(),
+-                  size: pack.size,
+-                };
+-                if (!succeededByShard.has(item.shard)) {
+-                  succeededByShard.set(item.shard, new Set());
+-                }
+-                succeededByShard.get(item.shard).add(plan.target.accountId);
+-              }
+-            );
+-          } catch (error) {
+-            this._markTargetFailed(
+-              plan.target,
+-              normalizeError(error, "category-sync-failed")
+-            );
+-          }
+-        })
+-      );
+-      for (const [shard, needed] of neededByShard) {
+-        const succeeded = succeededByShard.get(shard) || new Set();
+-        let allDone = true;
+-        for (const accountId of needed) {
+-          if (!succeeded.has(accountId)) {
+-            allDone = false;
+-            break;
+-          }
+-        }
+-        if (allDone) {
+-          dirtySet.delete(shard);
+-        }
+-      }
+-      if (timing) {
+-        timing.uploadMs = Date.now() - uploadStartedAt;
+-        timing.uploadedShards = plans.reduce(
+-          (sum, plan) => sum + plan.pendingShards.length,
+-          0
+-        );
+-      }
+-      if (usableStates.every(state => state.target.failed)) {
+-        const failedPlan = plans.find(plan => plan.target.error);
+-        throw normalizeError(
+-          failedPlan?.target.error || makeError("category-sync-failed")
+-        );
+-      }
+-      delete this._categoryErrors[category];
+-    } finally {
+-      catState.dirtyShards = [...dirtySet];
+-      if (timing) {
+-        timing.totalMs = Date.now() - startedAt;
+-      }
+-    }
+-  }
+-
+   async _doSync({ onlyIfLocalChanges = false } = {}) {
+     if (this._destroyed || !this.active) {
+       return { ok: false, code: "inactive" };
+diff --git a/browser/components/personal/content/personal-sync-provider-base.mjs b/browser/components/personal/content/personal-sync-provider-base.mjs
+index 6887c866c3a1..35cfe5ab82c5 100644
+--- a/browser/components/personal/content/personal-sync-provider-base.mjs
++++ b/browser/components/personal/content/personal-sync-provider-base.mjs
+@@ -17,9 +17,9 @@ import {
+   normalizeError,
+ } from "chrome://browser/content/personal/personal-sync-utils.mjs";
+ import { VAULT_FILE } from "chrome://browser/content/personal/personal-sync-constants.mjs";
+-import { PersonalSyncPipelineBase } from "chrome://browser/content/personal/personal-sync-pipeline.mjs";
++import { PersonalSyncPipelineTargetsBase } from "chrome://browser/content/personal/personal-sync-pipeline-targets.mjs";
+ 
+-export class PersonalSyncProviderBase extends PersonalSyncPipelineBase {
++export class PersonalSyncProviderBase extends PersonalSyncPipelineTargetsBase {
+   _getProviderDefinitionByKind(kind) {
+     return getSyncProviderByKind(kind);
+   }
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 74095b38d7dd..69b98c4bed03 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -93,6 +93,8 @@ browser.jar:
+   content/browser/personal/personal-sync-constants.mjs   (content/personal-sync-constants.mjs)
+   content/browser/personal/personal-sync-vault.mjs       (content/personal-sync-vault.mjs)
+   content/browser/personal/personal-sync-pipeline.mjs    (content/personal-sync-pipeline.mjs)
++  content/browser/personal/personal-sync-pipeline-categories.mjs (content/personal-sync-pipeline-categories.mjs)
++  content/browser/personal/personal-sync-pipeline-targets.mjs (content/personal-sync-pipeline-targets.mjs)
+   content/browser/personal/personal-sync-provider-base.mjs (content/personal-sync-provider-base.mjs)
+   content/browser/personal/personal-sync-categories-base.mjs (content/personal-sync-categories-base.mjs)
+   content/browser/personal/personal-sync.mjs             (content/personal-sync.mjs)

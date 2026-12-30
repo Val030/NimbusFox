@@ -1,0 +1,3453 @@
+From 3352c014095b190d7e668b9747a82696d25ee202 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 19:53:15 +0300
+Subject: [PATCH 183/185] Round 80: split groups freeze base and tab-groups
+ stack slots base
+
+---
+ .../content/personal-groups-animations.mjs    | 837 +----------------
+ .../content/personal-groups-freeze.mjs        | 845 +++++++++++++++++
+ .../personal-tab-groups-stack-slots.mjs       | 850 ++++++++++++++++++
+ .../content/personal-tab-groups-stacks.mjs    | 832 +----------------
+ browser/components/personal/jar.mn            |   2 +
+ 5 files changed, 1701 insertions(+), 1665 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-groups-freeze.mjs
+ create mode 100644 browser/components/personal/content/personal-tab-groups-stack-slots.mjs
+
+diff --git a/browser/components/personal/content/personal-groups-animations.mjs b/browser/components/personal/content/personal-groups-animations.mjs
+index 359a6c0a47f1..11ec002615ae 100644
+--- a/browser/components/personal/content/personal-groups-animations.mjs
++++ b/browser/components/personal/content/personal-groups-animations.mjs
+@@ -7,844 +7,11 @@ import {
+   getTabStackId,
+   isStackableTab,
+ } from "chrome://browser/content/personal/personal-tab-stacks.mjs";
+-import {
+-  freezeIsConsistent,
+-  freezeItemForElement,
+-  getHeldTabSize,
+-  getStackHoldRect,
+-  getVisibleTabFreezeItems,
+-  isPointInStackHoldRegion,
+-} from "chrome://browser/content/personal/personal-groups-stack-freeze.mjs";
+-import { PersonalGroupsRailBase } from "chrome://browser/content/personal/personal-groups-rail.mjs";
++import { PersonalGroupsFreezeBase } from "chrome://browser/content/personal/personal-groups-freeze.mjs";
+ 
+ const STACK_COLLAPSE_DURATION_MS = 260;
+-const STACK_ANIMATION_PROPS = [
+-  "width",
+-  "minWidth",
+-  "maxWidth",
+-  "height",
+-  "minHeight",
+-  "maxHeight",
+-  "flex",
+-  "flexGrow",
+-  "flexShrink",
+-  "flexBasis",
+-  "opacity",
+-  "transition",
+-];
+-
+-export class PersonalGroupsAnimationsBase extends PersonalGroupsRailBase {
+-  _prefersReducedMotion() {
+-    return Boolean(
+-      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+-    );
+-  }
+-
+-  _flushInlineTransition(element) {
+-    const pending = this._pendingTransitionRestores?.get(element);
+-    if (!pending) {
+-      return;
+-    }
+-    this._pendingTransitionRestores.delete(element);
+-    if (element.style.transition === "none") {
+-      element.style.transition = pending.transition;
+-    }
+-  }
+-
+-  _flushAllInlineTransitions() {
+-    if (!this._pendingTransitionRestores?.size) {
+-      return;
+-    }
+-    for (const element of [...this._pendingTransitionRestores.keys()]) {
+-      this._flushInlineTransition(element);
+-    }
+-  }
+-
+-  _captureInlineStyle(element) {
+-    this._flushInlineTransition(element);
+-    const snapshot = {};
+-    for (const property of STACK_ANIMATION_PROPS) {
+-      snapshot[property] = element.style[property];
+-    }
+-    return snapshot;
+-  }
+-
+-  _restoreInlineStyle(element, snapshot) {
+-    this._flushInlineTransition(element);
+-    for (const property of STACK_ANIMATION_PROPS) {
+-      element.style[property] = snapshot[property] ?? "";
+-    }
+-  }
+-
+-  _attachTabStripHoverTracking() {
+-    const tabs = gBrowser.tabContainer;
+-    if (!tabs || this._tabStripHoverHandlers) {
+-      return;
+-    }
+-    const onEnter = event => {
+-      if (event.currentTarget === tabs) {
+-        this._tabStripHover = true;
+-      }
+-    };
+-    const onLeave = event => {
+-      if (event.currentTarget === tabs) {
+-        this._tabStripHover = false;
+-      }
+-    };
+-    const onDocLeave = () => {
+-      this._tabStripHover = false;
+-    };
+-    tabs.addEventListener("pointerenter", onEnter);
+-    tabs.addEventListener("pointerleave", onLeave);
+-    document.documentElement?.addEventListener("pointerleave", onDocLeave);
+-    this._tabStripHoverHandlers = { tabs, onEnter, onLeave, onDocLeave };
+-    this._attachStackHoldTracker();
+-  }
+-
+-  _attachStackHoldTracker() {
+-    if (this._stackHoldListener) {
+-      return;
+-    }
+-    const listener = {
+-      getMouseTargetRect: () => this._getStackHoldRect(),
+-      onMouseEnter: () => {
+-        this._cancelStackWidthFreezeLeave();
+-      },
+-      onMouseLeave: () => {
+-        this._scheduleStackWidthFreezeRelease();
+-      },
+-    };
+-    this._stackHoldListener = listener;
+-    const tracker = window.MousePosTracker;
+-    if (tracker?.addListener) {
+-      this._stackHoldTracker = tracker;
+-    }
+-  }
+-
+-  _startStackWidthFreezeHold() {
+-    this._cancelStackWidthFreezeLeave();
+-    if (this._stackWidthFreezeHoldActive) {
+-      return;
+-    }
+-    this._stackWidthFreezeHoldActive = true;
+-    const tracker = this._stackHoldTracker;
+-    const listener = this._stackHoldListener;
+-    if (tracker?.addListener && listener) {
+-      tracker.addListener(listener);
+-    }
+-  }
+-
+-  _stopStackWidthFreezeHold() {
+-    this._cancelStackWidthFreezeLeave();
+-    if (!this._stackWidthFreezeHoldActive) {
+-      return;
+-    }
+-    this._stackWidthFreezeHoldActive = false;
+-    const tracker = this._stackHoldTracker;
+-    const listener = this._stackHoldListener;
+-    if (tracker?.removeListener && listener) {
+-      tracker.removeListener(listener);
+-    }
+-  }
+-
+-  _cancelStackWidthFreezeLeave() {
+-    if (this._stackHoldLeaveTimer) {
+-      window.clearTimeout(this._stackHoldLeaveTimer);
+-      this._stackHoldLeaveTimer = 0;
+-    }
+-  }
+-
+-  _scheduleStackWidthFreezeRelease() {
+-    if (!this._stackWidthFreeze || this._stackHoldLeaveTimer) {
+-      return;
+-    }
+-    // Chrome's tab closing mode uses a 300 ms MouseWatcher grace period so a
+-    // quick excursion outside the zone and back cancels the resize.
+-    this._stackHoldLeaveTimer = window.setTimeout(() => {
+-      this._stackHoldLeaveTimer = 0;
+-      if (!this._stackWidthFreeze) {
+-        return;
+-      }
+-      this._releaseStackWidthFreeze();
+-    }, 300);
+-  }
+-
+-  _noteStackHoldPointer(clientX, clientY) {
+-    if (
+-      !this._stackWidthFreeze ||
+-      this._stackWidthFreeze.releaseRequested ||
+-      !Number.isFinite(clientX) ||
+-      !Number.isFinite(clientY)
+-    ) {
+-      return;
+-    }
+-    if (this._isPointInStackHoldRegion(clientX, clientY)) {
+-      this._cancelStackWidthFreezeLeave();
+-    } else {
+-      this._scheduleStackWidthFreezeRelease();
+-    }
+-  }
+-
+-  _getStackHoldRect() {
+-    return getStackHoldRect();
+-  }
+-
+-  _isPointInStackHoldRegion(clientX, clientY) {
+-    return isPointInStackHoldRegion(clientX, clientY);
+-  }
+-
+-  _freezeItemForElement(element, freeze = this._stackWidthFreeze) {
+-    return freezeItemForElement(element, freeze);
+-  }
+-
+-  _freezeIsConsistent(freeze = this._stackWidthFreeze) {
+-    return freezeIsConsistent(freeze, this.manager);
+-  }
+-
+-  _getVisibleTabFreezeItems(group, vertical) {
+-    return getVisibleTabFreezeItems(group, vertical);
+-  }
+-
+-  _getHeldTabSize(freeze) {
+-    return getHeldTabSize(freeze);
+-  }
+-
+-  _measureNaturalExpandWidth(group, stack, vertical, freeze) {
+-    const memberTabs = this._getTempStackMemberTabs(group, stack.id).filter(
+-      tab => tab?.isConnected
+-    );
+-    if (!memberTabs.length) {
+-      return null;
+-    }
+-    const memberSet = new Set(memberTabs);
+-    const hiddenMembers = memberTabs.filter(tab =>
+-      tab.hasAttribute(ATTR_STACK_HIDDEN)
+-    );
+-    const saved = new Map();
+-    for (const item of freeze?.items || []) {
+-      const element = item.element;
+-      if (
+-        element?.isConnected &&
+-        element.localName === "tab" &&
+-        !element.closing &&
+-        (memberSet.has(element) ||
+-          !element.hasAttribute(ATTR_STACK_HIDDEN))
+-      ) {
+-        if (!saved.has(element)) {
+-          saved.set(element, this._captureInlineStyle(element));
+-        }
+-        this._restoreInlineStyle(element, item.snapshot);
+-      }
+-    }
+-    for (const tab of memberTabs) {
+-      if (!saved.has(tab)) {
+-        saved.set(tab, this._captureInlineStyle(tab));
+-      }
+-    }
+-    for (const tab of hiddenMembers) {
+-      tab.removeAttribute(ATTR_STACK_HIDDEN);
+-    }
+-    const rect = memberTabs[0].getBoundingClientRect();
+-    const natural = vertical ? rect.height : rect.width;
+-    for (const [element, snapshot] of saved) {
+-      this._restoreInlineStyle(element, snapshot);
+-    }
+-    for (const tab of hiddenMembers) {
+-      tab.setAttribute(ATTR_STACK_HIDDEN, "true");
+-    }
+-    gBrowser.tabContainer._invalidateCachedTabs?.();
+-    return Number.isFinite(natural) && natural > 0.5 ? natural : null;
+-  }
+-
+-  _getVisibleUnpinnedTabs(group) {
+-    const tabs = [];
+-    for (const child of group?.children || []) {
+-      if (child.localName !== "tab") {
+-        continue;
+-      }
+-      if (
+-        child.closing ||
+-        child.hidden ||
+-        child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
+-        child.pinned ||
+-        child.hasAttribute("personal-pinned")
+-      ) {
+-        continue;
+-      }
+-      tabs.push(child);
+-    }
+-    return tabs;
+-  }
+-
+-  _hasExpandableTabs(group, vertical) {
+-    for (const child of group?.children || []) {
+-      if (child.localName !== "tab") {
+-        continue;
+-      }
+-      if (
+-        child.closing ||
+-        child.hidden ||
+-        child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
+-        child.pinned ||
+-        child.hasAttribute("personal-pinned")
+-      ) {
+-        continue;
+-      }
+-      const rect = child.getBoundingClientRect();
+-      const size = vertical ? rect.height : rect.width;
+-      if (size <= 0.5) {
+-        continue;
+-      }
+-      const style = getComputedStyle(child);
+-      const rawMax = vertical ? style.maxHeight : style.maxWidth;
+-      const max =
+-        rawMax?.endsWith("px") ? parseFloat(rawMax) : NaN;
+-      if (!Number.isFinite(max) || max <= 0.5 || size < max - 0.5) {
+-        return true;
+-      }
+-    }
+-    return false;
+-  }
+-
+-  _isPointerInHoldZone() {
+-    const tracker = this._stackHoldTracker || window.MousePosTracker;
+-    const x = tracker?._x;
+-    const y = tracker?._y;
+-    if (Number.isFinite(x) && Number.isFinite(y) && (x !== 0 || y !== 0)) {
+-      return this._isPointInStackHoldRegion(x, y);
+-    }
+-    if (this._tabStripHover) {
+-      return true;
+-    }
+-    try {
+-      return Boolean(gBrowser.tabContainer?.matches?.(":hover"));
+-    } catch (error) {
+-      return false;
+-    }
+-  }
+-
+-  _installTabCloseWidthFreeze(group, vertical, items) {
+-    const next = {
+-      reason: "tab-close",
+-      group,
+-      stackId: null,
+-      header: null,
+-      vertical,
+-      mode: "all",
+-      expanding: false,
+-      items: [],
+-      releaseRequested: false,
+-      releaseNoAnimate: false,
+-      windowWidth: window.outerWidth,
+-      windowHeight: window.outerHeight,
+-      scrollLeft:
+-        gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
+-    };
+-    for (const item of items) {
+-      this._freezeWidthItem(next, item);
+-      next.items.push(item);
+-    }
+-    this._stackWidthFreeze = next;
+-    this._startStackWidthFreezeHold();
+-    return next;
+-  }
+-
+-  _removeFreezeItemForElement(freeze, element) {
+-    if (!freeze?.items?.length || !element) {
+-      return;
+-    }
+-    const index = freeze.items.findIndex(item => item.element === element);
+-    if (index === -1) {
+-      return;
+-    }
+-    const [item] = freeze.items.splice(index, 1);
+-    if (item.element?.isConnected && !item.element.closing) {
+-      this._restoreInlineStyleSmooth(item.element, item.snapshot);
+-    }
+-  }
+-
+-  _scheduleHoldReleaseAfterTabClose(freeze, { animate = true } = {}) {
+-    if (!freeze) {
+-      return;
+-    }
+-    freeze.releaseRequested = true;
+-    freeze.releaseNoAnimate = !animate;
+-    queueMicrotask(() => {
+-      if (this._stackWidthFreeze !== freeze) {
+-        return;
+-      }
+-      if (this._stackAnimations?.size) {
+-        this._maybeReleaseDeferredStackWidthFreeze();
+-        return;
+-      }
+-      this._releaseStackWidthFreeze({ animate });
+-    });
+-  }
+-
+-  _getStackFreezeItems(group, stackId, header, mode, vertical) {
+-    const items = [];
+-    for (const child of group.children) {
+-      if (child === header) {
+-        if (mode === "left") {
+-          break;
+-        }
+-        continue;
+-      }
+-      if (child.classList?.contains("personal-stack-header")) {
+-        continue;
+-      }
+-      const isTab = child.localName === "tab";
+-      const isSplit = child.localName === "tab-split-view-wrapper";
+-      if (!isTab && !isSplit) {
+-        continue;
+-      }
+-      if (isTab) {
+-        if (
+-          getTabStackId(child) === stackId ||
+-          child.pinned ||
+-          child.hasAttribute("personal-pinned") ||
+-          child.hasAttribute(ATTR_STACK_HIDDEN) ||
+-          child.hidden ||
+-          child.closing
+-        ) {
+-          continue;
+-        }
+-      } else if (child.hidden || child.hasAttribute(ATTR_STACK_HIDDEN)) {
+-        continue;
+-      }
+-      const rect = child.getBoundingClientRect();
+-      const size = vertical ? rect.height : rect.width;
+-      if (size > 0.5) {
+-        items.push({ element: child, size, snapshot: null });
+-      }
+-    }
+-    return items;
+-  }
+-
+-  _freezeWidthItem(freeze, item) {
+-    const element = item.element;
+-    if (!element?.isConnected) {
+-      return;
+-    }
+-    item.snapshot = this._captureInlineStyle(element);
+-    const style = element.style;
+-    style.transition = "none";
+-    style.flex = "0 0 auto";
+-    style.flexGrow = "0";
+-    style.flexShrink = "0";
+-    style.flexBasis = "auto";
+-    if (freeze.vertical) {
+-      style.height = `${item.size}px`;
+-      style.minHeight = `${item.size}px`;
+-      style.maxHeight = `${item.size}px`;
+-    } else {
+-      style.width = `${item.size}px`;
+-      style.minWidth = `${item.size}px`;
+-      style.maxWidth = `${item.size}px`;
+-    }
+-  }
+-
+-  _restoreInlineStyleSmooth(element, snapshot) {
+-    const transition = snapshot?.transition ?? "";
+-    this._restoreInlineStyle(element, snapshot);
+-    if (!element?.isConnected) {
+-      return;
+-    }
+-    const token = {};
+-    this._pendingTransitionRestores.set(element, { token, transition });
+-    element.style.transition = "none";
+-    window.requestAnimationFrame(() => {
+-      if (this._pendingTransitionRestores?.get(element)?.token !== token) {
+-        return;
+-      }
+-      this._pendingTransitionRestores.delete(element);
+-      if (element.style.transition === "none") {
+-        element.style.transition = transition;
+-      }
+-    });
+-  }
+-
+-  _finishTabSettleAnimations() {
+-    const records = this._tabSettleAnimations;
+-    this._tabSettleAnimations = null;
+-    if (!records?.length) {
+-      return;
+-    }
+-    for (const record of records) {
+-      try {
+-        record.animation?.cancel();
+-      } catch (error) {
+-        // The animation may already be finished.
+-      }
+-      if (record.element?.isConnected) {
+-        this._restoreInlineStyleSmooth(record.element, record.snapshot);
+-      }
+-    }
+-  }
+-
+-  _maybeReleaseStackWidthFreezeForResize() {
+-    const freeze = this._stackWidthFreeze;
+-    if (!freeze) {
+-      return;
+-    }
+-    if (
+-      freeze.windowWidth !== window.outerWidth ||
+-      freeze.windowHeight !== window.outerHeight
+-    ) {
+-      this._releaseStackWidthFreeze({ immediate: true });
+-    }
+-  }
+-
+-  _prepareStackWidthFreeze(group, stack, header) {
+-    if (!group?.isConnected || !stack?.id || !header?.isConnected) {
+-      return;
+-    }
+-    this._attachFreezeScrollGuard();
+-    this._finishTabSettleAnimations();
+-    this._finishAllStackAnimations();
+-    const vertical = this._isVerticalMode();
+-    const expanding = Boolean(stack.collapsed);
+-    let freeze = this._stackWidthFreeze;
+-    if (freeze && freeze.group !== group) {
+-      this._releaseStackWidthFreeze({ immediate: true, force: true });
+-      freeze = null;
+-    }
+-    if (expanding) {
+-      if (
+-        freeze &&
+-        freeze.group === group &&
+-        !freeze.releaseRequested &&
+-        this._freezeIsConsistent(freeze)
+-      ) {
+-        const heldSize = this._getHeldTabSize(freeze);
+-        if (!heldSize) {
+-          this._releaseStackWidthFreeze({ immediate: true, force: true });
+-          return;
+-        }
+-        const naturalWidth = this._measureNaturalExpandWidth(
+-          group,
+-          stack,
+-          vertical,
+-          freeze
+-        );
+-        if (naturalWidth && heldSize > naturalWidth + 0.5) {
+-          // The held width cannot fit the newly visible tabs; release the
+-          // hold and let the folder expand to its natural flex width.
+-          this._releaseStackWidthFreeze({ immediate: true, force: true });
+-          return;
+-        }
+-        // Keep the active hold while opening a folder so widths stay stable
+-        // across folder toggles; members animate from 0 to the held width.
+-        freeze.header = header;
+-        freeze.reason = "stack";
+-        freeze.stackId = stack.id;
+-        freeze.releaseRequested = false;
+-        freeze.releaseNoAnimate = false;
+-        freeze.expanding = true;
+-        for (const tab of this._getTempStackMemberTabs(group, stack.id)) {
+-          if (
+-            !tab?.isConnected ||
+-            tab.closing ||
+-            tab.pinned ||
+-            tab.hasAttribute("personal-pinned") ||
+-            freeze.items.some(item => item.element === tab)
+-          ) {
+-            continue;
+-          }
+-          const item = { element: tab, size: heldSize, snapshot: null };
+-          this._freezeWidthItem(freeze, item);
+-          freeze.items.push(item);
+-        }
+-        this._startStackWidthFreezeHold();
+-        return;
+-      }
+-      if (freeze) {
+-        this._releaseStackWidthFreeze({ immediate: true, force: true });
+-      }
+-      return;
+-    }
+-    if (
+-      freeze &&
+-      freeze.group === group &&
+-      this._freezeIsConsistent(freeze)
+-    ) {
+-      freeze.header = header;
+-      freeze.reason = "stack";
+-      freeze.stackId = stack.id;
+-      freeze.releaseRequested = false;
+-      freeze.releaseNoAnimate = false;
+-      freeze.expanding = false;
+-      this._startStackWidthFreezeHold();
+-      return;
+-    }
+-    if (freeze) {
+-      this._releaseStackWidthFreeze({ immediate: true, force: true });
+-      freeze = null;
+-    }
+-    const mode = "all";
+-    const items = this._getStackFreezeItems(
+-      group,
+-      stack.id,
+-      header,
+-      mode,
+-      vertical
+-    );
+-    const next = {
+-      reason: "stack",
+-      group,
+-      stackId: stack.id,
+-      header,
+-      vertical,
+-      mode,
+-      expanding: false,
+-      items: [],
+-      releaseRequested: false,
+-      releaseNoAnimate: false,
+-      windowWidth: window.outerWidth,
+-      windowHeight: window.outerHeight,
+-      scrollLeft:
+-        gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
+-    };
+-    for (const item of items) {
+-      this._freezeWidthItem(next, item);
+-      next.items.push(item);
+-    }
+-    this._stackWidthFreeze = next;
+-    this._startStackWidthFreezeHold();
+-  }
+-
+-  _getSettleTabElements(group, vertical) {
+-    const elements = [];
+-    for (const child of group?.children || []) {
+-      const isTab = child.localName === "tab";
+-      const isSplit = child.localName === "tab-split-view-wrapper";
+-      if (!isTab && !isSplit) {
+-        continue;
+-      }
+-      if (isTab) {
+-        if (
+-          child.parentNode !== group ||
+-          child.pinned ||
+-          child.hasAttribute("personal-pinned") ||
+-          child.hasAttribute(ATTR_STACK_HIDDEN) ||
+-          child.hidden ||
+-          child.closing
+-        ) {
+-          continue;
+-        }
+-      } else if (
+-        child.hidden ||
+-        child.hasAttribute(ATTR_STACK_HIDDEN) ||
+-        child.closing
+-      ) {
+-        continue;
+-      }
+-      const rect = child.getBoundingClientRect();
+-      const size = vertical ? rect.height : rect.width;
+-      if (size > 0.5) {
+-        elements.push(child);
+-      }
+-    }
+-    return elements;
+-  }
+-
+-  _releaseStackWidthFreeze({
+-    animate = true,
+-    immediate = false,
+-    force = false,
+-  } = {}) {
+-    const freeze = this._stackWidthFreeze;
+-    if (!freeze) {
+-      this._stopStackWidthFreezeHold();
+-      this._finishTabSettleAnimations();
+-      return;
+-    }
+-    this._stopStackWidthFreezeHold();
+-    if (!force && !immediate && this._stackAnimations?.size) {
+-      freeze.releaseRequested = true;
+-      freeze.releaseNoAnimate = freeze.releaseNoAnimate || !animate;
+-      return;
+-    }
+-    this._stackWidthFreeze = null;
+-    this._finishTabSettleAnimations();
+-    const vertical = freeze.vertical;
+-    const freezeItems = new Map(
+-      freeze.items
+-        .filter(item => item.element?.isConnected)
+-        .map(item => [item.element, item])
+-    );
+-    const elements = this._getSettleTabElements(freeze.group, vertical);
+-    for (const [element] of freezeItems) {
+-      if (!elements.includes(element)) {
+-        const rect = element.getBoundingClientRect();
+-        const size = vertical ? rect.height : rect.width;
+-        if (
+-          element.isConnected &&
+-          size > 0.5 &&
+-          !element.hasAttribute(ATTR_STACK_HIDDEN) &&
+-          !element.hidden
+-        ) {
+-          elements.push(element);
+-        }
+-      }
+-    }
+-    for (const [element, frozen] of freezeItems) {
+-      if (!elements.includes(element)) {
+-        // Hidden members (for example a folder being dragged while another
+-        // folder holds a width freeze) still need their clean snapshot back,
+-        // otherwise the frozen inline width would reappear when revealed.
+-        this._restoreInlineStyleSmooth(element, frozen.snapshot);
+-      }
+-    }
+-    if (!elements.length) {
+-      gBrowser.tabContainer._invalidateCachedTabs?.();
+-      return;
+-    }
+-    const items = elements.map(element => {
+-      const frozen = freezeItems.get(element) || null;
+-      const snapshot = frozen
+-        ? frozen.snapshot
+-        : this._captureInlineStyle(element);
+-      const rect = element.getBoundingClientRect();
+-      return {
+-        element,
+-        snapshot,
+-        before: vertical ? rect.height : rect.width,
+-        after: 0,
+-      };
+-    });
+-    const shouldAnimate =
+-      animate &&
+-      !immediate &&
+-      !freeze.releaseNoAnimate &&
+-      !this._prefersReducedMotion();
+-    if (!shouldAnimate) {
+-      for (const item of items) {
+-        if (freezeItems.has(item.element)) {
+-          this._restoreInlineStyleSmooth(item.element, item.snapshot);
+-        }
+-      }
+-      gBrowser.tabContainer._invalidateCachedTabs?.();
+-      return;
+-    }
+-    for (const item of items) {
+-      if (freezeItems.has(item.element)) {
+-        this._restoreInlineStyle(item.element, item.snapshot);
+-      }
+-      // Measure the final flex layout with transitions disabled; otherwise
+-      // the native min/max-width transition starts from the frozen width and
+-      // the synchronous measurement still reports the old width.
+-      item.element.style.transition = "none";
+-    }
+-    for (const item of items) {
+-      const rect = item.element.getBoundingClientRect();
+-      item.after = vertical ? rect.height : rect.width;
+-    }
+-    const changed = items.some(
+-      item => item.after > 0.5 && Math.abs(item.after - item.before) >= 0.5
+-    );
+-    if (!changed) {
+-      for (const item of items) {
+-        this._restoreInlineStyleSmooth(item.element, item.snapshot);
+-      }
+-      gBrowser.tabContainer._invalidateCachedTabs?.();
+-      return;
+-    }
+-    const duration = 320;
+-    const easing = "cubic-bezier(0.4, 0, 0.2, 1)";
+-    const records = [];
+-    const animations = [];
+-    for (const item of items) {
+-      const element = item.element;
+-      if (!element?.isConnected) {
+-        continue;
+-      }
+-      if (item.after <= 0.5) {
+-        this._restoreInlineStyleSmooth(element, item.snapshot);
+-        continue;
+-      }
+-      const style = element.style;
+-      style.transition = "none";
+-      style.flex = "0 0 auto";
+-      style.flexGrow = "0";
+-      style.flexShrink = "0";
+-      style.flexBasis = "auto";
+-      if (vertical) {
+-        style.height = `${item.after}px`;
+-        style.minHeight = `${item.after}px`;
+-        style.maxHeight = `${item.after}px`;
+-      } else {
+-        style.width = `${item.after}px`;
+-        style.minWidth = `${item.after}px`;
+-        style.maxWidth = `${item.after}px`;
+-      }
+-      const record = { element, snapshot: item.snapshot, animation: null };
+-      records.push(record);
+-      if (Math.abs(item.after - item.before) < 0.5) {
+-        continue;
+-      }
+-      const from = vertical
+-        ? {
+-            height: `${item.before}px`,
+-            minHeight: `${item.before}px`,
+-            maxHeight: `${item.before}px`,
+-          }
+-        : {
+-            width: `${item.before}px`,
+-            minWidth: `${item.before}px`,
+-            maxWidth: `${item.before}px`,
+-          };
+-      const to = vertical
+-        ? {
+-            height: `${item.after}px`,
+-            minHeight: `${item.after}px`,
+-            maxHeight: `${item.after}px`,
+-          }
+-        : {
+-            width: `${item.after}px`,
+-            minWidth: `${item.after}px`,
+-            maxWidth: `${item.after}px`,
+-          };
+-      let animation = null;
+-      try {
+-        animation = element.animate([from, to], {
+-          duration,
+-          easing,
+-          fill: "both",
+-        });
+-        animation.pause();
+-        animation.currentTime = 0;
+-      } catch (error) {
+-        animation = null;
+-      }
+-      if (animation) {
+-        record.animation = animation;
+-        animations.push(animation);
+-      }
+-    }
+-    if (!records.length) {
+-      gBrowser.tabContainer._invalidateCachedTabs?.();
+-      return;
+-    }
+-    this._tabSettleAnimations = records;
+-    for (const animation of animations) {
+-      animation.play();
+-    }
+-    const finished = records
+-      .map(record =>
+-        record.animation
+-          ? record.animation.finished.catch(() => null)
+-          : Promise.resolve(null)
+-      );
+-    Promise.all(finished).then(() => {
+-      if (this._tabSettleAnimations !== records) {
+-        return;
+-      }
+-      this._finishTabSettleAnimations();
+-      gBrowser.tabContainer._invalidateCachedTabs?.();
+-    });
+-  }
+ 
++export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+   _finishStackAnimation(key, { applyHidden = null } = {}) {
+     const record = this._stackAnimations?.get(key);
+     if (!record) {
+diff --git a/browser/components/personal/content/personal-groups-freeze.mjs b/browser/components/personal/content/personal-groups-freeze.mjs
+new file mode 100644
+index 000000000000..cff30c2b9e70
+--- /dev/null
++++ b/browser/components/personal/content/personal-groups-freeze.mjs
+@@ -0,0 +1,845 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import {
++  ATTR_STACK_HIDDEN,
++  getTabStackId,
++} from "chrome://browser/content/personal/personal-tab-stacks.mjs";
++import {
++  freezeIsConsistent,
++  freezeItemForElement,
++  getHeldTabSize,
++  getStackHoldRect,
++  getVisibleTabFreezeItems,
++  isPointInStackHoldRegion,
++} from "chrome://browser/content/personal/personal-groups-stack-freeze.mjs";
++import { PersonalGroupsRailBase } from "chrome://browser/content/personal/personal-groups-rail.mjs";
++
++const STACK_ANIMATION_PROPS = [
++  "width",
++  "minWidth",
++  "maxWidth",
++  "height",
++  "minHeight",
++  "maxHeight",
++  "flex",
++  "flexGrow",
++  "flexShrink",
++  "flexBasis",
++  "opacity",
++  "transition",
++];
++
++export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
++  _prefersReducedMotion() {
++    return Boolean(
++      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
++    );
++  }
++
++  _flushInlineTransition(element) {
++    const pending = this._pendingTransitionRestores?.get(element);
++    if (!pending) {
++      return;
++    }
++    this._pendingTransitionRestores.delete(element);
++    if (element.style.transition === "none") {
++      element.style.transition = pending.transition;
++    }
++  }
++
++  _flushAllInlineTransitions() {
++    if (!this._pendingTransitionRestores?.size) {
++      return;
++    }
++    for (const element of [...this._pendingTransitionRestores.keys()]) {
++      this._flushInlineTransition(element);
++    }
++  }
++
++  _captureInlineStyle(element) {
++    this._flushInlineTransition(element);
++    const snapshot = {};
++    for (const property of STACK_ANIMATION_PROPS) {
++      snapshot[property] = element.style[property];
++    }
++    return snapshot;
++  }
++
++  _restoreInlineStyle(element, snapshot) {
++    this._flushInlineTransition(element);
++    for (const property of STACK_ANIMATION_PROPS) {
++      element.style[property] = snapshot[property] ?? "";
++    }
++  }
++
++  _attachTabStripHoverTracking() {
++    const tabs = gBrowser.tabContainer;
++    if (!tabs || this._tabStripHoverHandlers) {
++      return;
++    }
++    const onEnter = event => {
++      if (event.currentTarget === tabs) {
++        this._tabStripHover = true;
++      }
++    };
++    const onLeave = event => {
++      if (event.currentTarget === tabs) {
++        this._tabStripHover = false;
++      }
++    };
++    const onDocLeave = () => {
++      this._tabStripHover = false;
++    };
++    tabs.addEventListener("pointerenter", onEnter);
++    tabs.addEventListener("pointerleave", onLeave);
++    document.documentElement?.addEventListener("pointerleave", onDocLeave);
++    this._tabStripHoverHandlers = { tabs, onEnter, onLeave, onDocLeave };
++    this._attachStackHoldTracker();
++  }
++
++  _attachStackHoldTracker() {
++    if (this._stackHoldListener) {
++      return;
++    }
++    const listener = {
++      getMouseTargetRect: () => this._getStackHoldRect(),
++      onMouseEnter: () => {
++        this._cancelStackWidthFreezeLeave();
++      },
++      onMouseLeave: () => {
++        this._scheduleStackWidthFreezeRelease();
++      },
++    };
++    this._stackHoldListener = listener;
++    const tracker = window.MousePosTracker;
++    if (tracker?.addListener) {
++      this._stackHoldTracker = tracker;
++    }
++  }
++
++  _startStackWidthFreezeHold() {
++    this._cancelStackWidthFreezeLeave();
++    if (this._stackWidthFreezeHoldActive) {
++      return;
++    }
++    this._stackWidthFreezeHoldActive = true;
++    const tracker = this._stackHoldTracker;
++    const listener = this._stackHoldListener;
++    if (tracker?.addListener && listener) {
++      tracker.addListener(listener);
++    }
++  }
++
++  _stopStackWidthFreezeHold() {
++    this._cancelStackWidthFreezeLeave();
++    if (!this._stackWidthFreezeHoldActive) {
++      return;
++    }
++    this._stackWidthFreezeHoldActive = false;
++    const tracker = this._stackHoldTracker;
++    const listener = this._stackHoldListener;
++    if (tracker?.removeListener && listener) {
++      tracker.removeListener(listener);
++    }
++  }
++
++  _cancelStackWidthFreezeLeave() {
++    if (this._stackHoldLeaveTimer) {
++      window.clearTimeout(this._stackHoldLeaveTimer);
++      this._stackHoldLeaveTimer = 0;
++    }
++  }
++
++  _scheduleStackWidthFreezeRelease() {
++    if (!this._stackWidthFreeze || this._stackHoldLeaveTimer) {
++      return;
++    }
++    // Chrome's tab closing mode uses a 300 ms MouseWatcher grace period so a
++    // quick excursion outside the zone and back cancels the resize.
++    this._stackHoldLeaveTimer = window.setTimeout(() => {
++      this._stackHoldLeaveTimer = 0;
++      if (!this._stackWidthFreeze) {
++        return;
++      }
++      this._releaseStackWidthFreeze();
++    }, 300);
++  }
++
++  _noteStackHoldPointer(clientX, clientY) {
++    if (
++      !this._stackWidthFreeze ||
++      this._stackWidthFreeze.releaseRequested ||
++      !Number.isFinite(clientX) ||
++      !Number.isFinite(clientY)
++    ) {
++      return;
++    }
++    if (this._isPointInStackHoldRegion(clientX, clientY)) {
++      this._cancelStackWidthFreezeLeave();
++    } else {
++      this._scheduleStackWidthFreezeRelease();
++    }
++  }
++
++  _getStackHoldRect() {
++    return getStackHoldRect();
++  }
++
++  _isPointInStackHoldRegion(clientX, clientY) {
++    return isPointInStackHoldRegion(clientX, clientY);
++  }
++
++  _freezeItemForElement(element, freeze = this._stackWidthFreeze) {
++    return freezeItemForElement(element, freeze);
++  }
++
++  _freezeIsConsistent(freeze = this._stackWidthFreeze) {
++    return freezeIsConsistent(freeze, this.manager);
++  }
++
++  _getVisibleTabFreezeItems(group, vertical) {
++    return getVisibleTabFreezeItems(group, vertical);
++  }
++
++  _getHeldTabSize(freeze) {
++    return getHeldTabSize(freeze);
++  }
++
++  _measureNaturalExpandWidth(group, stack, vertical, freeze) {
++    const memberTabs = this._getTempStackMemberTabs(group, stack.id).filter(
++      tab => tab?.isConnected
++    );
++    if (!memberTabs.length) {
++      return null;
++    }
++    const memberSet = new Set(memberTabs);
++    const hiddenMembers = memberTabs.filter(tab =>
++      tab.hasAttribute(ATTR_STACK_HIDDEN)
++    );
++    const saved = new Map();
++    for (const item of freeze?.items || []) {
++      const element = item.element;
++      if (
++        element?.isConnected &&
++        element.localName === "tab" &&
++        !element.closing &&
++        (memberSet.has(element) ||
++          !element.hasAttribute(ATTR_STACK_HIDDEN))
++      ) {
++        if (!saved.has(element)) {
++          saved.set(element, this._captureInlineStyle(element));
++        }
++        this._restoreInlineStyle(element, item.snapshot);
++      }
++    }
++    for (const tab of memberTabs) {
++      if (!saved.has(tab)) {
++        saved.set(tab, this._captureInlineStyle(tab));
++      }
++    }
++    for (const tab of hiddenMembers) {
++      tab.removeAttribute(ATTR_STACK_HIDDEN);
++    }
++    const rect = memberTabs[0].getBoundingClientRect();
++    const natural = vertical ? rect.height : rect.width;
++    for (const [element, snapshot] of saved) {
++      this._restoreInlineStyle(element, snapshot);
++    }
++    for (const tab of hiddenMembers) {
++      tab.setAttribute(ATTR_STACK_HIDDEN, "true");
++    }
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++    return Number.isFinite(natural) && natural > 0.5 ? natural : null;
++  }
++
++  _getVisibleUnpinnedTabs(group) {
++    const tabs = [];
++    for (const child of group?.children || []) {
++      if (child.localName !== "tab") {
++        continue;
++      }
++      if (
++        child.closing ||
++        child.hidden ||
++        child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
++        child.pinned ||
++        child.hasAttribute("personal-pinned")
++      ) {
++        continue;
++      }
++      tabs.push(child);
++    }
++    return tabs;
++  }
++
++  _hasExpandableTabs(group, vertical) {
++    for (const child of group?.children || []) {
++      if (child.localName !== "tab") {
++        continue;
++      }
++      if (
++        child.closing ||
++        child.hidden ||
++        child.hasAttribute?.(ATTR_STACK_HIDDEN) ||
++        child.pinned ||
++        child.hasAttribute("personal-pinned")
++      ) {
++        continue;
++      }
++      const rect = child.getBoundingClientRect();
++      const size = vertical ? rect.height : rect.width;
++      if (size <= 0.5) {
++        continue;
++      }
++      const style = getComputedStyle(child);
++      const rawMax = vertical ? style.maxHeight : style.maxWidth;
++      const max =
++        rawMax?.endsWith("px") ? parseFloat(rawMax) : NaN;
++      if (!Number.isFinite(max) || max <= 0.5 || size < max - 0.5) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  _isPointerInHoldZone() {
++    const tracker = this._stackHoldTracker || window.MousePosTracker;
++    const x = tracker?._x;
++    const y = tracker?._y;
++    if (Number.isFinite(x) && Number.isFinite(y) && (x !== 0 || y !== 0)) {
++      return this._isPointInStackHoldRegion(x, y);
++    }
++    if (this._tabStripHover) {
++      return true;
++    }
++    try {
++      return Boolean(gBrowser.tabContainer?.matches?.(":hover"));
++    } catch (error) {
++      return false;
++    }
++  }
++
++  _installTabCloseWidthFreeze(group, vertical, items) {
++    const next = {
++      reason: "tab-close",
++      group,
++      stackId: null,
++      header: null,
++      vertical,
++      mode: "all",
++      expanding: false,
++      items: [],
++      releaseRequested: false,
++      releaseNoAnimate: false,
++      windowWidth: window.outerWidth,
++      windowHeight: window.outerHeight,
++      scrollLeft:
++        gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
++    };
++    for (const item of items) {
++      this._freezeWidthItem(next, item);
++      next.items.push(item);
++    }
++    this._stackWidthFreeze = next;
++    this._startStackWidthFreezeHold();
++    return next;
++  }
++
++  _removeFreezeItemForElement(freeze, element) {
++    if (!freeze?.items?.length || !element) {
++      return;
++    }
++    const index = freeze.items.findIndex(item => item.element === element);
++    if (index === -1) {
++      return;
++    }
++    const [item] = freeze.items.splice(index, 1);
++    if (item.element?.isConnected && !item.element.closing) {
++      this._restoreInlineStyleSmooth(item.element, item.snapshot);
++    }
++  }
++
++  _scheduleHoldReleaseAfterTabClose(freeze, { animate = true } = {}) {
++    if (!freeze) {
++      return;
++    }
++    freeze.releaseRequested = true;
++    freeze.releaseNoAnimate = !animate;
++    queueMicrotask(() => {
++      if (this._stackWidthFreeze !== freeze) {
++        return;
++      }
++      if (this._stackAnimations?.size) {
++        this._maybeReleaseDeferredStackWidthFreeze();
++        return;
++      }
++      this._releaseStackWidthFreeze({ animate });
++    });
++  }
++
++  _getStackFreezeItems(group, stackId, header, mode, vertical) {
++    const items = [];
++    for (const child of group.children) {
++      if (child === header) {
++        if (mode === "left") {
++          break;
++        }
++        continue;
++      }
++      if (child.classList?.contains("personal-stack-header")) {
++        continue;
++      }
++      const isTab = child.localName === "tab";
++      const isSplit = child.localName === "tab-split-view-wrapper";
++      if (!isTab && !isSplit) {
++        continue;
++      }
++      if (isTab) {
++        if (
++          getTabStackId(child) === stackId ||
++          child.pinned ||
++          child.hasAttribute("personal-pinned") ||
++          child.hasAttribute(ATTR_STACK_HIDDEN) ||
++          child.hidden ||
++          child.closing
++        ) {
++          continue;
++        }
++      } else if (child.hidden || child.hasAttribute(ATTR_STACK_HIDDEN)) {
++        continue;
++      }
++      const rect = child.getBoundingClientRect();
++      const size = vertical ? rect.height : rect.width;
++      if (size > 0.5) {
++        items.push({ element: child, size, snapshot: null });
++      }
++    }
++    return items;
++  }
++
++  _freezeWidthItem(freeze, item) {
++    const element = item.element;
++    if (!element?.isConnected) {
++      return;
++    }
++    item.snapshot = this._captureInlineStyle(element);
++    const style = element.style;
++    style.transition = "none";
++    style.flex = "0 0 auto";
++    style.flexGrow = "0";
++    style.flexShrink = "0";
++    style.flexBasis = "auto";
++    if (freeze.vertical) {
++      style.height = `${item.size}px`;
++      style.minHeight = `${item.size}px`;
++      style.maxHeight = `${item.size}px`;
++    } else {
++      style.width = `${item.size}px`;
++      style.minWidth = `${item.size}px`;
++      style.maxWidth = `${item.size}px`;
++    }
++  }
++
++  _restoreInlineStyleSmooth(element, snapshot) {
++    const transition = snapshot?.transition ?? "";
++    this._restoreInlineStyle(element, snapshot);
++    if (!element?.isConnected) {
++      return;
++    }
++    const token = {};
++    this._pendingTransitionRestores.set(element, { token, transition });
++    element.style.transition = "none";
++    window.requestAnimationFrame(() => {
++      if (this._pendingTransitionRestores?.get(element)?.token !== token) {
++        return;
++      }
++      this._pendingTransitionRestores.delete(element);
++      if (element.style.transition === "none") {
++        element.style.transition = transition;
++      }
++    });
++  }
++
++  _finishTabSettleAnimations() {
++    const records = this._tabSettleAnimations;
++    this._tabSettleAnimations = null;
++    if (!records?.length) {
++      return;
++    }
++    for (const record of records) {
++      try {
++        record.animation?.cancel();
++      } catch (error) {
++        // The animation may already be finished.
++      }
++      if (record.element?.isConnected) {
++        this._restoreInlineStyleSmooth(record.element, record.snapshot);
++      }
++    }
++  }
++
++  _maybeReleaseStackWidthFreezeForResize() {
++    const freeze = this._stackWidthFreeze;
++    if (!freeze) {
++      return;
++    }
++    if (
++      freeze.windowWidth !== window.outerWidth ||
++      freeze.windowHeight !== window.outerHeight
++    ) {
++      this._releaseStackWidthFreeze({ immediate: true });
++    }
++  }
++
++  _prepareStackWidthFreeze(group, stack, header) {
++    if (!group?.isConnected || !stack?.id || !header?.isConnected) {
++      return;
++    }
++    this._attachFreezeScrollGuard();
++    this._finishTabSettleAnimations();
++    this._finishAllStackAnimations();
++    const vertical = this._isVerticalMode();
++    const expanding = Boolean(stack.collapsed);
++    let freeze = this._stackWidthFreeze;
++    if (freeze && freeze.group !== group) {
++      this._releaseStackWidthFreeze({ immediate: true, force: true });
++      freeze = null;
++    }
++    if (expanding) {
++      if (
++        freeze &&
++        freeze.group === group &&
++        !freeze.releaseRequested &&
++        this._freezeIsConsistent(freeze)
++      ) {
++        const heldSize = this._getHeldTabSize(freeze);
++        if (!heldSize) {
++          this._releaseStackWidthFreeze({ immediate: true, force: true });
++          return;
++        }
++        const naturalWidth = this._measureNaturalExpandWidth(
++          group,
++          stack,
++          vertical,
++          freeze
++        );
++        if (naturalWidth && heldSize > naturalWidth + 0.5) {
++          // The held width cannot fit the newly visible tabs; release the
++          // hold and let the folder expand to its natural flex width.
++          this._releaseStackWidthFreeze({ immediate: true, force: true });
++          return;
++        }
++        // Keep the active hold while opening a folder so widths stay stable
++        // across folder toggles; members animate from 0 to the held width.
++        freeze.header = header;
++        freeze.reason = "stack";
++        freeze.stackId = stack.id;
++        freeze.releaseRequested = false;
++        freeze.releaseNoAnimate = false;
++        freeze.expanding = true;
++        for (const tab of this._getTempStackMemberTabs(group, stack.id)) {
++          if (
++            !tab?.isConnected ||
++            tab.closing ||
++            tab.pinned ||
++            tab.hasAttribute("personal-pinned") ||
++            freeze.items.some(item => item.element === tab)
++          ) {
++            continue;
++          }
++          const item = { element: tab, size: heldSize, snapshot: null };
++          this._freezeWidthItem(freeze, item);
++          freeze.items.push(item);
++        }
++        this._startStackWidthFreezeHold();
++        return;
++      }
++      if (freeze) {
++        this._releaseStackWidthFreeze({ immediate: true, force: true });
++      }
++      return;
++    }
++    if (
++      freeze &&
++      freeze.group === group &&
++      this._freezeIsConsistent(freeze)
++    ) {
++      freeze.header = header;
++      freeze.reason = "stack";
++      freeze.stackId = stack.id;
++      freeze.releaseRequested = false;
++      freeze.releaseNoAnimate = false;
++      freeze.expanding = false;
++      this._startStackWidthFreezeHold();
++      return;
++    }
++    if (freeze) {
++      this._releaseStackWidthFreeze({ immediate: true, force: true });
++      freeze = null;
++    }
++    const mode = "all";
++    const items = this._getStackFreezeItems(
++      group,
++      stack.id,
++      header,
++      mode,
++      vertical
++    );
++    const next = {
++      reason: "stack",
++      group,
++      stackId: stack.id,
++      header,
++      vertical,
++      mode,
++      expanding: false,
++      items: [],
++      releaseRequested: false,
++      releaseNoAnimate: false,
++      windowWidth: window.outerWidth,
++      windowHeight: window.outerHeight,
++      scrollLeft:
++        gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
++    };
++    for (const item of items) {
++      this._freezeWidthItem(next, item);
++      next.items.push(item);
++    }
++    this._stackWidthFreeze = next;
++    this._startStackWidthFreezeHold();
++  }
++
++  _getSettleTabElements(group, vertical) {
++    const elements = [];
++    for (const child of group?.children || []) {
++      const isTab = child.localName === "tab";
++      const isSplit = child.localName === "tab-split-view-wrapper";
++      if (!isTab && !isSplit) {
++        continue;
++      }
++      if (isTab) {
++        if (
++          child.parentNode !== group ||
++          child.pinned ||
++          child.hasAttribute("personal-pinned") ||
++          child.hasAttribute(ATTR_STACK_HIDDEN) ||
++          child.hidden ||
++          child.closing
++        ) {
++          continue;
++        }
++      } else if (
++        child.hidden ||
++        child.hasAttribute(ATTR_STACK_HIDDEN) ||
++        child.closing
++      ) {
++        continue;
++      }
++      const rect = child.getBoundingClientRect();
++      const size = vertical ? rect.height : rect.width;
++      if (size > 0.5) {
++        elements.push(child);
++      }
++    }
++    return elements;
++  }
++
++  _releaseStackWidthFreeze({
++    animate = true,
++    immediate = false,
++    force = false,
++  } = {}) {
++    const freeze = this._stackWidthFreeze;
++    if (!freeze) {
++      this._stopStackWidthFreezeHold();
++      this._finishTabSettleAnimations();
++      return;
++    }
++    this._stopStackWidthFreezeHold();
++    if (!force && !immediate && this._stackAnimations?.size) {
++      freeze.releaseRequested = true;
++      freeze.releaseNoAnimate = freeze.releaseNoAnimate || !animate;
++      return;
++    }
++    this._stackWidthFreeze = null;
++    this._finishTabSettleAnimations();
++    const vertical = freeze.vertical;
++    const freezeItems = new Map(
++      freeze.items
++        .filter(item => item.element?.isConnected)
++        .map(item => [item.element, item])
++    );
++    const elements = this._getSettleTabElements(freeze.group, vertical);
++    for (const [element] of freezeItems) {
++      if (!elements.includes(element)) {
++        const rect = element.getBoundingClientRect();
++        const size = vertical ? rect.height : rect.width;
++        if (
++          element.isConnected &&
++          size > 0.5 &&
++          !element.hasAttribute(ATTR_STACK_HIDDEN) &&
++          !element.hidden
++        ) {
++          elements.push(element);
++        }
++      }
++    }
++    for (const [element, frozen] of freezeItems) {
++      if (!elements.includes(element)) {
++        // Hidden members (for example a folder being dragged while another
++        // folder holds a width freeze) still need their clean snapshot back,
++        // otherwise the frozen inline width would reappear when revealed.
++        this._restoreInlineStyleSmooth(element, frozen.snapshot);
++      }
++    }
++    if (!elements.length) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++      return;
++    }
++    const items = elements.map(element => {
++      const frozen = freezeItems.get(element) || null;
++      const snapshot = frozen
++        ? frozen.snapshot
++        : this._captureInlineStyle(element);
++      const rect = element.getBoundingClientRect();
++      return {
++        element,
++        snapshot,
++        before: vertical ? rect.height : rect.width,
++        after: 0,
++      };
++    });
++    const shouldAnimate =
++      animate &&
++      !immediate &&
++      !freeze.releaseNoAnimate &&
++      !this._prefersReducedMotion();
++    if (!shouldAnimate) {
++      for (const item of items) {
++        if (freezeItems.has(item.element)) {
++          this._restoreInlineStyleSmooth(item.element, item.snapshot);
++        }
++      }
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++      return;
++    }
++    for (const item of items) {
++      if (freezeItems.has(item.element)) {
++        this._restoreInlineStyle(item.element, item.snapshot);
++      }
++      // Measure the final flex layout with transitions disabled; otherwise
++      // the native min/max-width transition starts from the frozen width and
++      // the synchronous measurement still reports the old width.
++      item.element.style.transition = "none";
++    }
++    for (const item of items) {
++      const rect = item.element.getBoundingClientRect();
++      item.after = vertical ? rect.height : rect.width;
++    }
++    const changed = items.some(
++      item => item.after > 0.5 && Math.abs(item.after - item.before) >= 0.5
++    );
++    if (!changed) {
++      for (const item of items) {
++        this._restoreInlineStyleSmooth(item.element, item.snapshot);
++      }
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++      return;
++    }
++    const duration = 320;
++    const easing = "cubic-bezier(0.4, 0, 0.2, 1)";
++    const records = [];
++    const animations = [];
++    for (const item of items) {
++      const element = item.element;
++      if (!element?.isConnected) {
++        continue;
++      }
++      if (item.after <= 0.5) {
++        this._restoreInlineStyleSmooth(element, item.snapshot);
++        continue;
++      }
++      const style = element.style;
++      style.transition = "none";
++      style.flex = "0 0 auto";
++      style.flexGrow = "0";
++      style.flexShrink = "0";
++      style.flexBasis = "auto";
++      if (vertical) {
++        style.height = `${item.after}px`;
++        style.minHeight = `${item.after}px`;
++        style.maxHeight = `${item.after}px`;
++      } else {
++        style.width = `${item.after}px`;
++        style.minWidth = `${item.after}px`;
++        style.maxWidth = `${item.after}px`;
++      }
++      const record = { element, snapshot: item.snapshot, animation: null };
++      records.push(record);
++      if (Math.abs(item.after - item.before) < 0.5) {
++        continue;
++      }
++      const from = vertical
++        ? {
++            height: `${item.before}px`,
++            minHeight: `${item.before}px`,
++            maxHeight: `${item.before}px`,
++          }
++        : {
++            width: `${item.before}px`,
++            minWidth: `${item.before}px`,
++            maxWidth: `${item.before}px`,
++          };
++      const to = vertical
++        ? {
++            height: `${item.after}px`,
++            minHeight: `${item.after}px`,
++            maxHeight: `${item.after}px`,
++          }
++        : {
++            width: `${item.after}px`,
++            minWidth: `${item.after}px`,
++            maxWidth: `${item.after}px`,
++          };
++      let animation = null;
++      try {
++        animation = element.animate([from, to], {
++          duration,
++          easing,
++          fill: "both",
++        });
++        animation.pause();
++        animation.currentTime = 0;
++      } catch (error) {
++        animation = null;
++      }
++      if (animation) {
++        record.animation = animation;
++        animations.push(animation);
++      }
++    }
++    if (!records.length) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++      return;
++    }
++    this._tabSettleAnimations = records;
++    for (const animation of animations) {
++      animation.play();
++    }
++    const finished = records
++      .map(record =>
++        record.animation
++          ? record.animation.finished.catch(() => null)
++          : Promise.resolve(null)
++      );
++    Promise.all(finished).then(() => {
++      if (this._tabSettleAnimations !== records) {
++        return;
++      }
++      this._finishTabSettleAnimations();
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++    });
++  }
++}
+diff --git a/browser/components/personal/content/personal-tab-groups-stack-slots.mjs b/browser/components/personal/content/personal-tab-groups-stack-slots.mjs
+new file mode 100644
+index 000000000000..98b4a9a9a1ba
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-groups-stack-slots.mjs
+@@ -0,0 +1,850 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import {
++  STACK_SNAPSHOT_KEY,
++  cleanupGroupStacks,
++  getStackById as lookupStackById,
++  getStackForTab as findStackForTabRecord,
++  getStackTabs as getTabsForStack,
++  getTabStackId,
++  isStackableTab,
++  normalizeStack,
++  readStacks as readGroupStacks,
++  setTabStackId,
++  writeStacks as writeGroupStacks,
++} from "chrome://browser/content/personal/personal-tab-stacks.mjs";
++import {
++  getTabUserContextId,
++  isPrivateTab,
++} from "chrome://browser/content/personal/personal-containers.mjs";
++
++const PERSONAL_PINNED = "personal-pinned";
++const DEFAULT_STACK_LABEL = "Folder";
++const PREF_INSERT_AFTER_CURRENT = "browser.tabs.insertAfterCurrent";
++const STACK_POSITION_KEY = "personal-stack-position";
++
++export class PersonalTabGroupsStackSlotsBase {
++  getStacks(group) {
++    return readGroupStacks(group);
++  }
++
++  getStackForTab(tab) {
++    return findStackForTabRecord(tab);
++  }
++
++  getStackTabs(group, stackId) {
++    return getTabsForStack(group, stackId);
++  }
++
++  _notifyStacksChanged(group) {
++    if (group?.isConnected) {
++      cleanupGroupStacks(group);
++    }
++    this.sync?.notifyLocalChange();
++    this.ui?.scheduleUpdate();
++  }
++
++  _cleanupAllStacks() {
++    let changed = false;
++    for (const group of [...gBrowser.tabGroups]) {
++      if (group?.isConnected && cleanupGroupStacks(group)) {
++        changed = true;
++      }
++    }
++    if (changed) {
++      this.sync?.notifyLocalChange();
++      this.ui?.scheduleUpdate();
++    }
++    return changed;
++  }
++
++  _ensureStackContiguous(group, stackId) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const members = getTabsForStack(group, stackId);
++    if (members.length < 2) {
++      return;
++    }
++    let previous = members[0];
++    for (const tab of members.slice(1)) {
++      if (!tab?.isConnected || tab.group !== group) {
++        continue;
++      }
++      if (previous.nextElementSibling !== tab) {
++        try {
++          previous.after(tab);
++        } catch (error) {
++          try {
++            group.insertBefore(tab, previous.nextSibling);
++          } catch (nestedError) {
++            // Leave the native order if a tab cannot be moved directly.
++          }
++        }
++      }
++      previous = tab;
++    }
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++  }
++
++  normalizeStacksAfterSync(group) {
++    if (!group?.isConnected) {
++      return;
++    }
++    cleanupGroupStacks(group);
++    for (const stack of readGroupStacks(group)) {
++      this._ensureStackContiguous(group, stack.id);
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  _stackSnapshot(stack) {
++    if (!stack?.id) {
++      return null;
++    }
++    return normalizeStack({
++      id: stack.id,
++      label: stack.label,
++      color: stack.color,
++      icon: stack.icon,
++      collapsed: Boolean(stack.collapsed),
++      slot: stack.slot,
++    });
++  }
++
++  _nonPinnedTabs(group) {
++    return [...(group?.tabs || [])].filter(
++      tab => !tab.pinned && !tab.hasAttribute(PERSONAL_PINNED)
++    );
++  }
++
++  _topLevelGroupChild(group, element) {
++    if (!element?.isConnected || element.group !== group) {
++      return null;
++    }
++    let node = element;
++    while (node?.parentNode && node.parentNode !== group) {
++      node = node.parentNode;
++    }
++    return node?.parentNode === group ? node : null;
++  }
++
++  _setStackSlot(group, stackId, slot) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    const stacks = readGroupStacks(group);
++    const index = stacks.findIndex(stack => stack.id === stackId);
++    const normalizedSlot =
++      Number.isFinite(slot) && slot >= 0 ? Math.floor(slot) : null;
++    if (index === -1) {
++      return false;
++    }
++    const current = stacks[index];
++    const nextCollapsed = normalizedSlot === null ? current.collapsed : false;
++    if (current.slot === normalizedSlot && current.collapsed === nextCollapsed) {
++      return false;
++    }
++    stacks[index] = normalizeStack({
++      ...current,
++      slot: normalizedSlot,
++      collapsed: nextCollapsed,
++    });
++    writeGroupStacks(group, stacks);
++    return true;
++  }
++
++  _insertBlockAtSlot(group, members, slot) {
++    if (!group?.isConnected || !members?.length) {
++      return false;
++    }
++    const memberSet = new Set(members);
++    const others = this._nonPinnedTabs(group).filter(
++      tab => !memberSet.has(tab)
++    );
++    const index = Math.max(
++      0,
++      Math.min(others.length, Number.isFinite(slot) ? Math.floor(slot) : 0)
++    );
++    const reference = others[index] || null;
++    const referenceNode = reference
++      ? this._topLevelGroupChild(group, reference)
++      : null;
++    let moved = false;
++    this.suppressEvents++;
++    try {
++      for (const tab of members) {
++        if (
++          !tab?.isConnected ||
++          tab.group !== group ||
++          tab.parentNode !== group
++        ) {
++          continue;
++        }
++        if (referenceNode) {
++          group.insertBefore(tab, referenceNode);
++        } else {
++          group.appendChild(tab);
++        }
++        moved = true;
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot place folder at slot", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    if (moved) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++    }
++    return moved;
++  }
++
++  _appendTabsToStackBlock(group, tabs, existingMembers) {
++    if (!group?.isConnected || !tabs?.length || !existingMembers?.length) {
++      return false;
++    }
++    const last = existingMembers[existingMembers.length - 1];
++    if (last?.parentNode !== group) {
++      return false;
++    }
++    let moved = false;
++    this.suppressEvents++;
++    try {
++      const reference = last.nextSibling;
++      for (const tab of tabs) {
++        if (
++          !tab?.isConnected ||
++          tab.group !== group ||
++          tab.parentNode !== group ||
++          tab === last
++        ) {
++          continue;
++        }
++        group.insertBefore(tab, reference);
++        moved = true;
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot append folder tabs", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    if (moved) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++    }
++    return moved;
++  }
++
++  _stackSlotOnRemoval(group, stackId, removedSet = null) {
++    const groupTabs = [...(group?.tabs || [])];
++    const members = groupTabs.filter(tab => getTabStackId(tab) === stackId);
++    const first =
++      members.find(tab => !removedSet?.has(tab) && !tab.closing) ||
++      members[0] ||
++      null;
++    if (!first) {
++      return null;
++    }
++    let slot = 0;
++    for (const tab of groupTabs) {
++      if (tab === first) {
++        break;
++      }
++      if (tab.pinned || tab.hasAttribute(PERSONAL_PINNED)) {
++        continue;
++      }
++      if (removedSet?.has(tab) || tab.closing) {
++        continue;
++      }
++      slot++;
++    }
++    return slot;
++  }
++
++  _rememberStackSlotsBeforeRemoval(group, removeTabs) {
++    if (!group?.isConnected) {
++      return false;
++    }
++    const removeSet = new Set(removeTabs || []);
++    if (!removeSet.size) {
++      return false;
++    }
++    const stacks = readGroupStacks(group);
++    let changed = false;
++    for (const stack of stacks) {
++      const members = getTabsForStack(group, stack.id);
++      if (!members.length) {
++        continue;
++      }
++      const remaining = members.filter(tab => !removeSet.has(tab));
++      if (remaining.length) {
++        continue;
++      }
++      const slot = this._stackSlotOnRemoval(group, stack.id, removeSet);
++      if (slot !== null && (stack.slot !== slot || stack.collapsed)) {
++        stack.slot = slot;
++        stack.collapsed = false;
++        changed = true;
++      }
++    }
++    if (changed) {
++      writeGroupStacks(group, stacks);
++    }
++    return changed;
++  }
++
++  _rememberSlotForClosingTab(tab) {
++    const group = tab?.group;
++    if (!group?.isConnected) {
++      return false;
++    }
++    const stackId = getTabStackId(tab);
++    if (!stackId) {
++      return false;
++    }
++    const stack = lookupStackById(group, stackId);
++    if (!stack) {
++      return false;
++    }
++    const remaining = getTabsForStack(group, stack.id).filter(
++      member => member !== tab
++    );
++    if (remaining.length) {
++      return false;
++    }
++    const slot = this._stackSlotOnRemoval(group, stack.id);
++    return slot !== null && this._setStackSlot(group, stack.id, slot);
++  }
++
++  async moveStackToGroup(group, stackId, target) {
++    const stack = lookupStackById(group, stackId);
++    if (
++      !group?.isConnected ||
++      !target?.isConnected ||
++      target === group ||
++      !stack ||
++      !this.isGroupAllowedTarget(target)
++    ) {
++      return false;
++    }
++    const members = getTabsForStack(group, stack.id);
++    const snapshot = this._stackSnapshot(stack);
++    if (!snapshot) {
++      return false;
++    }
++    const targetContainer = this.getGroupContainerId(target);
++    const selectedBefore = gBrowser.selectedTab;
++    const selectedMoved = members.includes(selectedBefore);
++    const movedTabs = [];
++    this.suppressEvents++;
++    try {
++      for (const tab of members) {
++        if (!tab?.isConnected || tab.group !== group) {
++          continue;
++        }
++        let movedTab = tab;
++        if (!isPrivateTab(tab) && getTabUserContextId(tab) !== targetContainer) {
++          const created = await this.recreateTabInContext(tab, targetContainer, {
++            targetGroup: target,
++          });
++          if (!created?.isConnected) {
++            continue;
++          }
++          movedTab = created;
++        } else if (tab.group !== target) {
++          try {
++            target.addTabs([tab]);
++          } catch (error) {
++            console.error("PersonalTabGroups: cannot move folder tab", error);
++            continue;
++          }
++        }
++        if (movedTab.group !== target) {
++          try {
++            target.addTabs([movedTab]);
++          } catch (error) {
++            continue;
++          }
++        }
++        if (movedTab?.isConnected && movedTab.group === target) {
++          setTabStackId(movedTab, snapshot.id);
++          movedTabs.push(movedTab);
++        }
++      }
++      if (members.length === 0 || movedTabs.length) {
++        const sourceStacks = readGroupStacks(group).filter(
++          item => item.id !== snapshot.id
++        );
++        writeGroupStacks(group, sourceStacks);
++        const targetStacks = readGroupStacks(target).filter(
++          item => item.id !== snapshot.id
++        );
++        targetStacks.push(snapshot);
++        writeGroupStacks(target, targetStacks);
++      }
++      if (movedTabs.length) {
++        this._sortPinnedTabs(target);
++        this._ensureStackContiguous(target, snapshot.id);
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot move folder to group", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    cleanupGroupStacks(group);
++    cleanupGroupStacks(target);
++    if (selectedMoved) {
++      const selected = gBrowser.selectedTab;
++      if (this.activeGroup !== target) {
++        this.activateGroup(target, { skipSelect: true });
++      }
++      if (selected?.group === target) {
++        this.lastTabByGroup.set(target.id, selected);
++      }
++    }
++    this.sync?.notifyLocalChange();
++    this.ui?.scheduleUpdate();
++    return true;
++  }
++
++  prepareClosedTabData(tab) {
++    if (!tab?.isConnected) {
++      return;
++    }
++    const stack = findStackForTabRecord(tab);
++    const snapshot = this._stackSnapshot(stack);
++    if (!snapshot) {
++      return;
++    }
++    const group = tab.group;
++    const members = group
++      ? [...group.tabs].filter(
++          member =>
++            member.parentNode === group &&
++            getTabStackId(member) === stack.id
++        )
++      : [];
++    const stackIndex = Math.max(0, members.indexOf(tab));
++    const nonPinned = group ? this._nonPinnedTabs(group) : [];
++    const firstMember = members[0] || tab;
++    const blockSlot = Math.max(0, nonPinned.indexOf(firstMember));
++    try {
++      SessionStore.setCustomTabValue(
++        tab,
++        STACK_SNAPSHOT_KEY,
++        JSON.stringify(snapshot)
++      );
++      SessionStore.setCustomTabValue(
++        tab,
++        STACK_POSITION_KEY,
++        JSON.stringify({ index: stackIndex, blockSlot })
++      );
++    } catch (error) {
++      // The tab is already gone or SessionStore is unavailable.
++    }
++  }
++
++  _insertRestoredTabIntoStack(group, tab, members, index) {
++    if (!group?.isConnected || !members?.length) {
++      return false;
++    }
++    const clamped = Math.max(0, Math.min(members.length, index));
++    const parent = group;
++    let reference;
++    if (clamped < members.length && members[clamped]?.parentNode === parent) {
++      reference = members[clamped];
++    } else {
++      const last = members[members.length - 1];
++      reference = last?.parentNode === parent ? last.nextSibling : null;
++    }
++    if (tab.parentNode === parent && tab.nextSibling === reference) {
++      return false;
++    }
++    parent.insertBefore(tab, reference);
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++    return true;
++  }
++
++  restoreClosedTabFromState(tab) {
++    if (!tab?.isConnected) {
++      return;
++    }
++    let snapshot = null;
++    let position = null;
++    try {
++      const raw = SessionStore.getCustomTabValue(tab, STACK_SNAPSHOT_KEY);
++      if (raw) {
++        snapshot = normalizeStack(JSON.parse(raw));
++      }
++      const rawPosition = SessionStore.getCustomTabValue(
++        tab,
++        STACK_POSITION_KEY
++      );
++      if (rawPosition) {
++        const parsed = JSON.parse(rawPosition);
++        if (
++          parsed &&
++          Number.isFinite(parsed.index) &&
++          Number.isFinite(parsed.blockSlot)
++        ) {
++          position = {
++            index: Math.max(0, Math.floor(parsed.index)),
++            blockSlot: Math.max(0, Math.floor(parsed.blockSlot)),
++          };
++        }
++      }
++    } catch (error) {
++      snapshot = null;
++      position = null;
++    }
++    if (!snapshot) {
++      return;
++    }
++    let group = tab.group?.isConnected ? tab.group : null;
++    if (!group) {
++      group = this.activeGroup?.isConnected ? this.activeGroup : null;
++      if (group) {
++        this.suppressEvents++;
++        try {
++          group.addTabs([tab]);
++        } catch (error) {
++          group = null;
++        } finally {
++          this.suppressEvents--;
++        }
++      }
++    }
++    if (!group || tab.group !== group) {
++      return;
++    }
++    const stacks = readGroupStacks(group);
++    let existing = stacks.find(item => item.id === snapshot.id) || null;
++    if (!existing) {
++      existing = {
++        ...snapshot,
++        slot:
++          snapshot.slot !== null
++            ? snapshot.slot
++            : position
++              ? position.blockSlot
++              : null,
++      };
++      stacks.push(existing);
++      writeGroupStacks(group, stacks);
++    }
++    if (isStackableTab(tab)) {
++      const slot =
++        existing.slot !== null
++          ? existing.slot
++          : position && position.blockSlot !== undefined
++            ? position.blockSlot
++            : null;
++      const previousMembers = getTabsForStack(group, snapshot.id).filter(
++        member => member !== tab
++      );
++      setTabStackId(tab, snapshot.id);
++      if (!previousMembers.length && slot !== null) {
++        this._insertBlockAtSlot(group, [tab], slot);
++      } else if (previousMembers.length) {
++        this._insertRestoredTabIntoStack(
++          group,
++          tab,
++          previousMembers,
++          position ? position.index : previousMembers.length
++        );
++      }
++      this._setStackSlot(group, snapshot.id, null);
++      this._ensureStackContiguous(group, snapshot.id);
++      if (gBrowser.selectedTab === tab) {
++        this._expandStackForTab(tab);
++      }
++    }
++    this._notifyStacksChanged(group);
++  }
++
++  syncEmptyStackSlotsFromDom() {
++    let changed = false;
++    for (const group of gBrowser.tabGroups) {
++      if (!group?.isConnected) {
++        continue;
++      }
++      const headers = new Map();
++      for (const child of group.children) {
++        if (
++          child.classList?.contains("personal-stack-header") &&
++          child.dataset.stackId
++        ) {
++          headers.set(child.dataset.stackId, child);
++        }
++      }
++      if (!headers.size) {
++        continue;
++      }
++      const stacks = readGroupStacks(group);
++      let groupChanged = false;
++      for (let index = 0; index < stacks.length; index++) {
++        const stack = stacks[index];
++        const header = headers.get(stack.id);
++        if (!header || getTabsForStack(group, stack.id).length) {
++          continue;
++        }
++        let slot = 0;
++        for (const child of group.children) {
++          if (child === header) {
++            break;
++          }
++          if (child.matches?.(".tabbrowser-tab")) {
++            if (!child.pinned && !child.hasAttribute(PERSONAL_PINNED)) {
++              slot++;
++            }
++          } else if (child.localName === "tab-split-view-wrapper") {
++            slot += child.tabs.filter(
++              tab => !tab.pinned && !tab.hasAttribute(PERSONAL_PINNED)
++            ).length;
++          }
++        }
++        if (stack.slot === slot) {
++          continue;
++        }
++        stacks[index] = normalizeStack({ ...stack, slot });
++        groupChanged = true;
++      }
++      if (groupChanged) {
++        writeGroupStacks(group, stacks);
++        changed = true;
++      }
++    }
++    if (changed) {
++      this.sync?.notifyLocalChange();
++      this.ui?.scheduleUpdate();
++    }
++    return changed;
++  }
++
++  moveStackBeforeNode(group, stackId, referenceNode = null) {
++    const stack = lookupStackById(group, stackId);
++    if (!group?.isConnected || !stack) {
++      return false;
++    }
++    let ref = referenceNode;
++    if (ref && (!ref.isConnected || ref.parentNode !== group)) {
++      ref = null;
++    }
++    const members = getTabsForStack(group, stack.id);
++    if (!members.length) {
++      let slot = 0;
++      if (ref) {
++        for (const child of group.children) {
++          if (child === ref) {
++            break;
++          }
++          if (
++            child.matches?.(".tabbrowser-tab") &&
++            !child.pinned &&
++            !child.hasAttribute(PERSONAL_PINNED)
++          ) {
++            slot++;
++          }
++        }
++      } else {
++        slot = this._nonPinnedTabs(group).length;
++      }
++      if (!this._setStackSlot(group, stack.id, slot)) {
++        return false;
++      }
++      this._notifyStacksChanged(group);
++      return true;
++    }
++    if (ref && members.includes(ref)) {
++      return false;
++    }
++    let moved = false;
++    this.suppressEvents++;
++    try {
++      for (const tab of members) {
++        if (
++          !tab?.isConnected ||
++          tab.group !== group ||
++          tab.parentNode !== group ||
++          tab === ref
++        ) {
++          continue;
++        }
++        group.insertBefore(tab, ref);
++        moved = true;
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot move folder", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    if (!moved) {
++      return false;
++    }
++    gBrowser.tabContainer._invalidateCachedTabs?.();
++    this._ensureStackContiguous(group, stack.id);
++    this._notifyStacksChanged(group);
++    return true;
++  }
++
++  _previousOrderForMove(tab, detail) {
++    const previousState = detail?.previousTabState;
++    if (!previousState || !Number.isFinite(previousState.tabIndex)) {
++      return null;
++    }
++    let group = tab?.group;
++    if (
++      !group?.isConnected ||
++      group.id !== previousState.tabGroupId
++    ) {
++      group =
++        [...gBrowser.tabGroups].find(
++          item => item?.isConnected && item.id === previousState.tabGroupId
++        ) || null;
++    }
++    if (!group?.isConnected) {
++      return null;
++    }
++    const groupTabs = [...group.tabs];
++    if (!groupTabs.length) {
++      return null;
++    }
++    const groupStart = groupTabs[0].index;
++    const rest = groupTabs.filter(item => item !== tab);
++    let relative = previousState.tabIndex - groupStart;
++    if (!Number.isFinite(relative)) {
++      return null;
++    }
++    relative = Math.max(0, Math.min(rest.length, relative));
++    return [...rest.slice(0, relative), tab, ...rest.slice(relative)];
++  }
++
++  _restoreTabPositionFromOrder(group, tab, order) {
++    if (
++      !group?.isConnected ||
++      !tab?.isConnected ||
++      tab.group !== group ||
++      tab.parentNode !== group ||
++      !Array.isArray(order)
++    ) {
++      return false;
++    }
++    const index = order.indexOf(tab);
++    if (index === -1) {
++      return false;
++    }
++    const valid = item =>
++      item?.isConnected && item.group === group && item !== tab;
++    const before = [...order.slice(0, index)].reverse().find(valid) || null;
++    const after = order.slice(index + 1).find(valid) || null;
++    const beforeNode = before
++      ? this._topLevelGroupChild(group, before)
++      : null;
++    const afterNode = after ? this._topLevelGroupChild(group, after) : null;
++    let moved = false;
++    this.suppressEvents++;
++    try {
++      if (afterNode && afterNode !== tab && tab.nextSibling !== afterNode) {
++        group.insertBefore(tab, afterNode);
++        moved = true;
++      } else if (
++        !afterNode &&
++        beforeNode &&
++        beforeNode !== tab &&
++        beforeNode.nextSibling !== tab
++      ) {
++        group.insertBefore(tab, beforeNode.nextSibling);
++        moved = true;
++      }
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot restore folder tab position", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    if (moved) {
++      gBrowser.tabContainer._invalidateCachedTabs?.();
++    }
++    return moved;
++  }
++
++  _reconcileStackAfterMove(tab) {
++    const group = tab?.group;
++    if (!group?.isConnected || !tab?.isConnected) {
++      return;
++    }
++    for (const stack of readGroupStacks(group)) {
++      this._ensureStackContiguous(group, stack.id);
++    }
++    cleanupGroupStacks(group);
++    this._notifyStacksChanged(group);
++  }
++
++  _placeNewTabOutsideStack(newTab, previousSelectedTab, group) {
++    if (
++      this._suppressNewTabOutsideStack ||
++      !newTab?.isConnected ||
++      !group?.isConnected ||
++      newTab.group !== group ||
++      newTab.pinned ||
++      !isStackableTab(previousSelectedTab)
++    ) {
++      return;
++    }
++    const stackId = getTabStackId(previousSelectedTab);
++    const stack = stackId ? lookupStackById(group, stackId) : null;
++    if (!stack) {
++      return;
++    }
++    const members = getTabsForStack(group, stack.id).filter(
++      tab => tab !== newTab && tab.parentNode === group
++    );
++    if (!members.length) {
++      return;
++    }
++    let insertAfterCurrent = false;
++    try {
++      insertAfterCurrent = Services.prefs.getBoolPref(
++        PREF_INSERT_AFTER_CURRENT,
++        false
++      );
++    } catch (error) {
++      insertAfterCurrent = false;
++    }
++    const header = [...group.children].find(
++      child =>
++        child.classList?.contains("personal-stack-header") &&
++        child.dataset.stackId === stack.id
++    );
++    const last = members[members.length - 1];
++    let insideFolder = false;
++    if (
++      header?.parentNode === group &&
++      last?.parentNode === group &&
++      newTab.parentNode === group
++    ) {
++      insideFolder =
++        Boolean(
++          header.compareDocumentPosition(newTab) &
++            Node.DOCUMENT_POSITION_FOLLOWING
++        ) &&
++        Boolean(
++          newTab.compareDocumentPosition(last) &
++            Node.DOCUMENT_POSITION_FOLLOWING
++        );
++    }
++    if (!insertAfterCurrent && !insideFolder) {
++      return;
++    }
++    if (getTabStackId(newTab)) {
++      setTabStackId(newTab, "");
++    }
++    if (newTab.previousSibling === last) {
++      return;
++    }
++    const reference = last.nextSibling;
++    gBrowser.handleTabMove(newTab, () => {
++      group.insertBefore(newTab, reference);
++    });
++  }
++}
+diff --git a/browser/components/personal/content/personal-tab-groups-stacks.mjs b/browser/components/personal/content/personal-tab-groups-stacks.mjs
+index 96c15d419dbe..4162f3792484 100644
+--- a/browser/components/personal/content/personal-tab-groups-stacks.mjs
++++ b/browser/components/personal/content/personal-tab-groups-stacks.mjs
+@@ -5,7 +5,6 @@
+ import {
+   ATTR_STACK_HIDDEN,
+   STACK_COLORS,
+-  STACK_SNAPSHOT_KEY,
+   cleanupGroupStacks,
+   getStackById as lookupStackById,
+   getStackForTab as findStackForTabRecord,
+@@ -20,554 +19,12 @@ import {
+   setTabStackId,
+   writeStacks as writeGroupStacks,
+ } from "chrome://browser/content/personal/personal-tab-stacks.mjs";
+-import {
+-  getTabUserContextId,
+-  isPrivateTab,
+-} from "chrome://browser/content/personal/personal-containers.mjs";
++import { PersonalTabGroupsStackSlotsBase } from "chrome://browser/content/personal/personal-tab-groups-stack-slots.mjs";
+ 
+ const PERSONAL_PINNED = "personal-pinned";
+ const DEFAULT_STACK_LABEL = "Folder";
+-const PREF_INSERT_AFTER_CURRENT = "browser.tabs.insertAfterCurrent";
+-const STACK_POSITION_KEY = "personal-stack-position";
+-
+-export class PersonalTabGroupsStacksBase {
+-  getStacks(group) {
+-    return readGroupStacks(group);
+-  }
+-
+-  getStackForTab(tab) {
+-    return findStackForTabRecord(tab);
+-  }
+-
+-  getStackTabs(group, stackId) {
+-    return getTabsForStack(group, stackId);
+-  }
+-
+-  _notifyStacksChanged(group) {
+-    if (group?.isConnected) {
+-      cleanupGroupStacks(group);
+-    }
+-    this.sync?.notifyLocalChange();
+-    this.ui?.scheduleUpdate();
+-  }
+-
+-  _cleanupAllStacks() {
+-    let changed = false;
+-    for (const group of [...gBrowser.tabGroups]) {
+-      if (group?.isConnected && cleanupGroupStacks(group)) {
+-        changed = true;
+-      }
+-    }
+-    if (changed) {
+-      this.sync?.notifyLocalChange();
+-      this.ui?.scheduleUpdate();
+-    }
+-    return changed;
+-  }
+-
+-  _ensureStackContiguous(group, stackId) {
+-    if (!group?.isConnected) {
+-      return;
+-    }
+-    const members = getTabsForStack(group, stackId);
+-    if (members.length < 2) {
+-      return;
+-    }
+-    let previous = members[0];
+-    for (const tab of members.slice(1)) {
+-      if (!tab?.isConnected || tab.group !== group) {
+-        continue;
+-      }
+-      if (previous.nextElementSibling !== tab) {
+-        try {
+-          previous.after(tab);
+-        } catch (error) {
+-          try {
+-            group.insertBefore(tab, previous.nextSibling);
+-          } catch (nestedError) {
+-            // Leave the native order if a tab cannot be moved directly.
+-          }
+-        }
+-      }
+-      previous = tab;
+-    }
+-    gBrowser.tabContainer._invalidateCachedTabs?.();
+-  }
+-
+-  normalizeStacksAfterSync(group) {
+-    if (!group?.isConnected) {
+-      return;
+-    }
+-    cleanupGroupStacks(group);
+-    for (const stack of readGroupStacks(group)) {
+-      this._ensureStackContiguous(group, stack.id);
+-    }
+-    this.ui?.scheduleUpdate();
+-  }
+-
+-  _stackSnapshot(stack) {
+-    if (!stack?.id) {
+-      return null;
+-    }
+-    return normalizeStack({
+-      id: stack.id,
+-      label: stack.label,
+-      color: stack.color,
+-      icon: stack.icon,
+-      collapsed: Boolean(stack.collapsed),
+-      slot: stack.slot,
+-    });
+-  }
+-
+-  _nonPinnedTabs(group) {
+-    return [...(group?.tabs || [])].filter(
+-      tab => !tab.pinned && !tab.hasAttribute(PERSONAL_PINNED)
+-    );
+-  }
+-
+-  _topLevelGroupChild(group, element) {
+-    if (!element?.isConnected || element.group !== group) {
+-      return null;
+-    }
+-    let node = element;
+-    while (node?.parentNode && node.parentNode !== group) {
+-      node = node.parentNode;
+-    }
+-    return node?.parentNode === group ? node : null;
+-  }
+-
+-  _setStackSlot(group, stackId, slot) {
+-    if (!group?.isConnected) {
+-      return false;
+-    }
+-    const stacks = readGroupStacks(group);
+-    const index = stacks.findIndex(stack => stack.id === stackId);
+-    const normalizedSlot =
+-      Number.isFinite(slot) && slot >= 0 ? Math.floor(slot) : null;
+-    if (index === -1) {
+-      return false;
+-    }
+-    const current = stacks[index];
+-    const nextCollapsed = normalizedSlot === null ? current.collapsed : false;
+-    if (current.slot === normalizedSlot && current.collapsed === nextCollapsed) {
+-      return false;
+-    }
+-    stacks[index] = normalizeStack({
+-      ...current,
+-      slot: normalizedSlot,
+-      collapsed: nextCollapsed,
+-    });
+-    writeGroupStacks(group, stacks);
+-    return true;
+-  }
+-
+-  _insertBlockAtSlot(group, members, slot) {
+-    if (!group?.isConnected || !members?.length) {
+-      return false;
+-    }
+-    const memberSet = new Set(members);
+-    const others = this._nonPinnedTabs(group).filter(
+-      tab => !memberSet.has(tab)
+-    );
+-    const index = Math.max(
+-      0,
+-      Math.min(others.length, Number.isFinite(slot) ? Math.floor(slot) : 0)
+-    );
+-    const reference = others[index] || null;
+-    const referenceNode = reference
+-      ? this._topLevelGroupChild(group, reference)
+-      : null;
+-    let moved = false;
+-    this.suppressEvents++;
+-    try {
+-      for (const tab of members) {
+-        if (
+-          !tab?.isConnected ||
+-          tab.group !== group ||
+-          tab.parentNode !== group
+-        ) {
+-          continue;
+-        }
+-        if (referenceNode) {
+-          group.insertBefore(tab, referenceNode);
+-        } else {
+-          group.appendChild(tab);
+-        }
+-        moved = true;
+-      }
+-    } catch (error) {
+-      console.error("PersonalTabGroups: cannot place folder at slot", error);
+-    } finally {
+-      this.suppressEvents--;
+-    }
+-    if (moved) {
+-      gBrowser.tabContainer._invalidateCachedTabs?.();
+-    }
+-    return moved;
+-  }
+-
+-  _appendTabsToStackBlock(group, tabs, existingMembers) {
+-    if (!group?.isConnected || !tabs?.length || !existingMembers?.length) {
+-      return false;
+-    }
+-    const last = existingMembers[existingMembers.length - 1];
+-    if (last?.parentNode !== group) {
+-      return false;
+-    }
+-    let moved = false;
+-    this.suppressEvents++;
+-    try {
+-      const reference = last.nextSibling;
+-      for (const tab of tabs) {
+-        if (
+-          !tab?.isConnected ||
+-          tab.group !== group ||
+-          tab.parentNode !== group ||
+-          tab === last
+-        ) {
+-          continue;
+-        }
+-        group.insertBefore(tab, reference);
+-        moved = true;
+-      }
+-    } catch (error) {
+-      console.error("PersonalTabGroups: cannot append folder tabs", error);
+-    } finally {
+-      this.suppressEvents--;
+-    }
+-    if (moved) {
+-      gBrowser.tabContainer._invalidateCachedTabs?.();
+-    }
+-    return moved;
+-  }
+-
+-  _stackSlotOnRemoval(group, stackId, removedSet = null) {
+-    const groupTabs = [...(group?.tabs || [])];
+-    const members = groupTabs.filter(tab => getTabStackId(tab) === stackId);
+-    const first =
+-      members.find(tab => !removedSet?.has(tab) && !tab.closing) ||
+-      members[0] ||
+-      null;
+-    if (!first) {
+-      return null;
+-    }
+-    let slot = 0;
+-    for (const tab of groupTabs) {
+-      if (tab === first) {
+-        break;
+-      }
+-      if (tab.pinned || tab.hasAttribute(PERSONAL_PINNED)) {
+-        continue;
+-      }
+-      if (removedSet?.has(tab) || tab.closing) {
+-        continue;
+-      }
+-      slot++;
+-    }
+-    return slot;
+-  }
+-
+-  _rememberStackSlotsBeforeRemoval(group, removeTabs) {
+-    if (!group?.isConnected) {
+-      return false;
+-    }
+-    const removeSet = new Set(removeTabs || []);
+-    if (!removeSet.size) {
+-      return false;
+-    }
+-    const stacks = readGroupStacks(group);
+-    let changed = false;
+-    for (const stack of stacks) {
+-      const members = getTabsForStack(group, stack.id);
+-      if (!members.length) {
+-        continue;
+-      }
+-      const remaining = members.filter(tab => !removeSet.has(tab));
+-      if (remaining.length) {
+-        continue;
+-      }
+-      const slot = this._stackSlotOnRemoval(group, stack.id, removeSet);
+-      if (slot !== null && (stack.slot !== slot || stack.collapsed)) {
+-        stack.slot = slot;
+-        stack.collapsed = false;
+-        changed = true;
+-      }
+-    }
+-    if (changed) {
+-      writeGroupStacks(group, stacks);
+-    }
+-    return changed;
+-  }
+-
+-  _rememberSlotForClosingTab(tab) {
+-    const group = tab?.group;
+-    if (!group?.isConnected) {
+-      return false;
+-    }
+-    const stackId = getTabStackId(tab);
+-    if (!stackId) {
+-      return false;
+-    }
+-    const stack = lookupStackById(group, stackId);
+-    if (!stack) {
+-      return false;
+-    }
+-    const remaining = getTabsForStack(group, stack.id).filter(
+-      member => member !== tab
+-    );
+-    if (remaining.length) {
+-      return false;
+-    }
+-    const slot = this._stackSlotOnRemoval(group, stack.id);
+-    return slot !== null && this._setStackSlot(group, stack.id, slot);
+-  }
+-
+-  async moveStackToGroup(group, stackId, target) {
+-    const stack = lookupStackById(group, stackId);
+-    if (
+-      !group?.isConnected ||
+-      !target?.isConnected ||
+-      target === group ||
+-      !stack ||
+-      !this.isGroupAllowedTarget(target)
+-    ) {
+-      return false;
+-    }
+-    const members = getTabsForStack(group, stack.id);
+-    const snapshot = this._stackSnapshot(stack);
+-    if (!snapshot) {
+-      return false;
+-    }
+-    const targetContainer = this.getGroupContainerId(target);
+-    const selectedBefore = gBrowser.selectedTab;
+-    const selectedMoved = members.includes(selectedBefore);
+-    const movedTabs = [];
+-    this.suppressEvents++;
+-    try {
+-      for (const tab of members) {
+-        if (!tab?.isConnected || tab.group !== group) {
+-          continue;
+-        }
+-        let movedTab = tab;
+-        if (!isPrivateTab(tab) && getTabUserContextId(tab) !== targetContainer) {
+-          const created = await this.recreateTabInContext(tab, targetContainer, {
+-            targetGroup: target,
+-          });
+-          if (!created?.isConnected) {
+-            continue;
+-          }
+-          movedTab = created;
+-        } else if (tab.group !== target) {
+-          try {
+-            target.addTabs([tab]);
+-          } catch (error) {
+-            console.error("PersonalTabGroups: cannot move folder tab", error);
+-            continue;
+-          }
+-        }
+-        if (movedTab.group !== target) {
+-          try {
+-            target.addTabs([movedTab]);
+-          } catch (error) {
+-            continue;
+-          }
+-        }
+-        if (movedTab?.isConnected && movedTab.group === target) {
+-          setTabStackId(movedTab, snapshot.id);
+-          movedTabs.push(movedTab);
+-        }
+-      }
+-      if (members.length === 0 || movedTabs.length) {
+-        const sourceStacks = readGroupStacks(group).filter(
+-          item => item.id !== snapshot.id
+-        );
+-        writeGroupStacks(group, sourceStacks);
+-        const targetStacks = readGroupStacks(target).filter(
+-          item => item.id !== snapshot.id
+-        );
+-        targetStacks.push(snapshot);
+-        writeGroupStacks(target, targetStacks);
+-      }
+-      if (movedTabs.length) {
+-        this._sortPinnedTabs(target);
+-        this._ensureStackContiguous(target, snapshot.id);
+-      }
+-    } catch (error) {
+-      console.error("PersonalTabGroups: cannot move folder to group", error);
+-    } finally {
+-      this.suppressEvents--;
+-    }
+-    cleanupGroupStacks(group);
+-    cleanupGroupStacks(target);
+-    if (selectedMoved) {
+-      const selected = gBrowser.selectedTab;
+-      if (this.activeGroup !== target) {
+-        this.activateGroup(target, { skipSelect: true });
+-      }
+-      if (selected?.group === target) {
+-        this.lastTabByGroup.set(target.id, selected);
+-      }
+-    }
+-    this.sync?.notifyLocalChange();
+-    this.ui?.scheduleUpdate();
+-    return true;
+-  }
+-
+-  prepareClosedTabData(tab) {
+-    if (!tab?.isConnected) {
+-      return;
+-    }
+-    const stack = findStackForTabRecord(tab);
+-    const snapshot = this._stackSnapshot(stack);
+-    if (!snapshot) {
+-      return;
+-    }
+-    const group = tab.group;
+-    const members = group
+-      ? [...group.tabs].filter(
+-          member =>
+-            member.parentNode === group &&
+-            getTabStackId(member) === stack.id
+-        )
+-      : [];
+-    const stackIndex = Math.max(0, members.indexOf(tab));
+-    const nonPinned = group ? this._nonPinnedTabs(group) : [];
+-    const firstMember = members[0] || tab;
+-    const blockSlot = Math.max(0, nonPinned.indexOf(firstMember));
+-    try {
+-      SessionStore.setCustomTabValue(
+-        tab,
+-        STACK_SNAPSHOT_KEY,
+-        JSON.stringify(snapshot)
+-      );
+-      SessionStore.setCustomTabValue(
+-        tab,
+-        STACK_POSITION_KEY,
+-        JSON.stringify({ index: stackIndex, blockSlot })
+-      );
+-    } catch (error) {
+-      // The tab is already gone or SessionStore is unavailable.
+-    }
+-  }
+-
+-  _insertRestoredTabIntoStack(group, tab, members, index) {
+-    if (!group?.isConnected || !members?.length) {
+-      return false;
+-    }
+-    const clamped = Math.max(0, Math.min(members.length, index));
+-    const parent = group;
+-    let reference;
+-    if (clamped < members.length && members[clamped]?.parentNode === parent) {
+-      reference = members[clamped];
+-    } else {
+-      const last = members[members.length - 1];
+-      reference = last?.parentNode === parent ? last.nextSibling : null;
+-    }
+-    if (tab.parentNode === parent && tab.nextSibling === reference) {
+-      return false;
+-    }
+-    parent.insertBefore(tab, reference);
+-    gBrowser.tabContainer._invalidateCachedTabs?.();
+-    return true;
+-  }
+-
+-  restoreClosedTabFromState(tab) {
+-    if (!tab?.isConnected) {
+-      return;
+-    }
+-    let snapshot = null;
+-    let position = null;
+-    try {
+-      const raw = SessionStore.getCustomTabValue(tab, STACK_SNAPSHOT_KEY);
+-      if (raw) {
+-        snapshot = normalizeStack(JSON.parse(raw));
+-      }
+-      const rawPosition = SessionStore.getCustomTabValue(
+-        tab,
+-        STACK_POSITION_KEY
+-      );
+-      if (rawPosition) {
+-        const parsed = JSON.parse(rawPosition);
+-        if (
+-          parsed &&
+-          Number.isFinite(parsed.index) &&
+-          Number.isFinite(parsed.blockSlot)
+-        ) {
+-          position = {
+-            index: Math.max(0, Math.floor(parsed.index)),
+-            blockSlot: Math.max(0, Math.floor(parsed.blockSlot)),
+-          };
+-        }
+-      }
+-    } catch (error) {
+-      snapshot = null;
+-      position = null;
+-    }
+-    if (!snapshot) {
+-      return;
+-    }
+-    let group = tab.group?.isConnected ? tab.group : null;
+-    if (!group) {
+-      group = this.activeGroup?.isConnected ? this.activeGroup : null;
+-      if (group) {
+-        this.suppressEvents++;
+-        try {
+-          group.addTabs([tab]);
+-        } catch (error) {
+-          group = null;
+-        } finally {
+-          this.suppressEvents--;
+-        }
+-      }
+-    }
+-    if (!group || tab.group !== group) {
+-      return;
+-    }
+-    const stacks = readGroupStacks(group);
+-    let existing = stacks.find(item => item.id === snapshot.id) || null;
+-    if (!existing) {
+-      existing = {
+-        ...snapshot,
+-        slot:
+-          snapshot.slot !== null
+-            ? snapshot.slot
+-            : position
+-              ? position.blockSlot
+-              : null,
+-      };
+-      stacks.push(existing);
+-      writeGroupStacks(group, stacks);
+-    }
+-    if (isStackableTab(tab)) {
+-      const slot =
+-        existing.slot !== null
+-          ? existing.slot
+-          : position && position.blockSlot !== undefined
+-            ? position.blockSlot
+-            : null;
+-      const previousMembers = getTabsForStack(group, snapshot.id).filter(
+-        member => member !== tab
+-      );
+-      setTabStackId(tab, snapshot.id);
+-      if (!previousMembers.length && slot !== null) {
+-        this._insertBlockAtSlot(group, [tab], slot);
+-      } else if (previousMembers.length) {
+-        this._insertRestoredTabIntoStack(
+-          group,
+-          tab,
+-          previousMembers,
+-          position ? position.index : previousMembers.length
+-        );
+-      }
+-      this._setStackSlot(group, snapshot.id, null);
+-      this._ensureStackContiguous(group, snapshot.id);
+-      if (gBrowser.selectedTab === tab) {
+-        this._expandStackForTab(tab);
+-      }
+-    }
+-    this._notifyStacksChanged(group);
+-  }
+ 
++export class PersonalTabGroupsStacksBase extends PersonalTabGroupsStackSlotsBase {
+   _getNextStackName(group) {
+     const base = this.defaultStackLabel || DEFAULT_STACK_LABEL;
+     const used = new Set(
+@@ -1244,289 +701,4 @@ export class PersonalTabGroupsStacksBase {
+     this._notifyStacksChanged(group);
+     return true;
+   }
+-
+-  syncEmptyStackSlotsFromDom() {
+-    let changed = false;
+-    for (const group of gBrowser.tabGroups) {
+-      if (!group?.isConnected) {
+-        continue;
+-      }
+-      const headers = new Map();
+-      for (const child of group.children) {
+-        if (
+-          child.classList?.contains("personal-stack-header") &&
+-          child.dataset.stackId
+-        ) {
+-          headers.set(child.dataset.stackId, child);
+-        }
+-      }
+-      if (!headers.size) {
+-        continue;
+-      }
+-      const stacks = readGroupStacks(group);
+-      let groupChanged = false;
+-      for (let index = 0; index < stacks.length; index++) {
+-        const stack = stacks[index];
+-        const header = headers.get(stack.id);
+-        if (!header || getTabsForStack(group, stack.id).length) {
+-          continue;
+-        }
+-        let slot = 0;
+-        for (const child of group.children) {
+-          if (child === header) {
+-            break;
+-          }
+-          if (child.matches?.(".tabbrowser-tab")) {
+-            if (!child.pinned && !child.hasAttribute(PERSONAL_PINNED)) {
+-              slot++;
+-            }
+-          } else if (child.localName === "tab-split-view-wrapper") {
+-            slot += child.tabs.filter(
+-              tab => !tab.pinned && !tab.hasAttribute(PERSONAL_PINNED)
+-            ).length;
+-          }
+-        }
+-        if (stack.slot === slot) {
+-          continue;
+-        }
+-        stacks[index] = normalizeStack({ ...stack, slot });
+-        groupChanged = true;
+-      }
+-      if (groupChanged) {
+-        writeGroupStacks(group, stacks);
+-        changed = true;
+-      }
+-    }
+-    if (changed) {
+-      this.sync?.notifyLocalChange();
+-      this.ui?.scheduleUpdate();
+-    }
+-    return changed;
+-  }
+-
+-  moveStackBeforeNode(group, stackId, referenceNode = null) {
+-    const stack = lookupStackById(group, stackId);
+-    if (!group?.isConnected || !stack) {
+-      return false;
+-    }
+-    let ref = referenceNode;
+-    if (ref && (!ref.isConnected || ref.parentNode !== group)) {
+-      ref = null;
+-    }
+-    const members = getTabsForStack(group, stack.id);
+-    if (!members.length) {
+-      let slot = 0;
+-      if (ref) {
+-        for (const child of group.children) {
+-          if (child === ref) {
+-            break;
+-          }
+-          if (
+-            child.matches?.(".tabbrowser-tab") &&
+-            !child.pinned &&
+-            !child.hasAttribute(PERSONAL_PINNED)
+-          ) {
+-            slot++;
+-          }
+-        }
+-      } else {
+-        slot = this._nonPinnedTabs(group).length;
+-      }
+-      if (!this._setStackSlot(group, stack.id, slot)) {
+-        return false;
+-      }
+-      this._notifyStacksChanged(group);
+-      return true;
+-    }
+-    if (ref && members.includes(ref)) {
+-      return false;
+-    }
+-    let moved = false;
+-    this.suppressEvents++;
+-    try {
+-      for (const tab of members) {
+-        if (
+-          !tab?.isConnected ||
+-          tab.group !== group ||
+-          tab.parentNode !== group ||
+-          tab === ref
+-        ) {
+-          continue;
+-        }
+-        group.insertBefore(tab, ref);
+-        moved = true;
+-      }
+-    } catch (error) {
+-      console.error("PersonalTabGroups: cannot move folder", error);
+-    } finally {
+-      this.suppressEvents--;
+-    }
+-    if (!moved) {
+-      return false;
+-    }
+-    gBrowser.tabContainer._invalidateCachedTabs?.();
+-    this._ensureStackContiguous(group, stack.id);
+-    this._notifyStacksChanged(group);
+-    return true;
+-  }
+-
+-  _previousOrderForMove(tab, detail) {
+-    const previousState = detail?.previousTabState;
+-    if (!previousState || !Number.isFinite(previousState.tabIndex)) {
+-      return null;
+-    }
+-    let group = tab?.group;
+-    if (
+-      !group?.isConnected ||
+-      group.id !== previousState.tabGroupId
+-    ) {
+-      group =
+-        [...gBrowser.tabGroups].find(
+-          item => item?.isConnected && item.id === previousState.tabGroupId
+-        ) || null;
+-    }
+-    if (!group?.isConnected) {
+-      return null;
+-    }
+-    const groupTabs = [...group.tabs];
+-    if (!groupTabs.length) {
+-      return null;
+-    }
+-    const groupStart = groupTabs[0].index;
+-    const rest = groupTabs.filter(item => item !== tab);
+-    let relative = previousState.tabIndex - groupStart;
+-    if (!Number.isFinite(relative)) {
+-      return null;
+-    }
+-    relative = Math.max(0, Math.min(rest.length, relative));
+-    return [...rest.slice(0, relative), tab, ...rest.slice(relative)];
+-  }
+-
+-  _restoreTabPositionFromOrder(group, tab, order) {
+-    if (
+-      !group?.isConnected ||
+-      !tab?.isConnected ||
+-      tab.group !== group ||
+-      tab.parentNode !== group ||
+-      !Array.isArray(order)
+-    ) {
+-      return false;
+-    }
+-    const index = order.indexOf(tab);
+-    if (index === -1) {
+-      return false;
+-    }
+-    const valid = item =>
+-      item?.isConnected && item.group === group && item !== tab;
+-    const before = [...order.slice(0, index)].reverse().find(valid) || null;
+-    const after = order.slice(index + 1).find(valid) || null;
+-    const beforeNode = before
+-      ? this._topLevelGroupChild(group, before)
+-      : null;
+-    const afterNode = after ? this._topLevelGroupChild(group, after) : null;
+-    let moved = false;
+-    this.suppressEvents++;
+-    try {
+-      if (afterNode && afterNode !== tab && tab.nextSibling !== afterNode) {
+-        group.insertBefore(tab, afterNode);
+-        moved = true;
+-      } else if (
+-        !afterNode &&
+-        beforeNode &&
+-        beforeNode !== tab &&
+-        beforeNode.nextSibling !== tab
+-      ) {
+-        group.insertBefore(tab, beforeNode.nextSibling);
+-        moved = true;
+-      }
+-    } catch (error) {
+-      console.error("PersonalTabGroups: cannot restore folder tab position", error);
+-    } finally {
+-      this.suppressEvents--;
+-    }
+-    if (moved) {
+-      gBrowser.tabContainer._invalidateCachedTabs?.();
+-    }
+-    return moved;
+-  }
+-
+-  _reconcileStackAfterMove(tab) {
+-    const group = tab?.group;
+-    if (!group?.isConnected || !tab?.isConnected) {
+-      return;
+-    }
+-    for (const stack of readGroupStacks(group)) {
+-      this._ensureStackContiguous(group, stack.id);
+-    }
+-    cleanupGroupStacks(group);
+-    this._notifyStacksChanged(group);
+-  }
+-
+-  _placeNewTabOutsideStack(newTab, previousSelectedTab, group) {
+-    if (
+-      this._suppressNewTabOutsideStack ||
+-      !newTab?.isConnected ||
+-      !group?.isConnected ||
+-      newTab.group !== group ||
+-      newTab.pinned ||
+-      !isStackableTab(previousSelectedTab)
+-    ) {
+-      return;
+-    }
+-    const stackId = getTabStackId(previousSelectedTab);
+-    const stack = stackId ? lookupStackById(group, stackId) : null;
+-    if (!stack) {
+-      return;
+-    }
+-    const members = getTabsForStack(group, stack.id).filter(
+-      tab => tab !== newTab && tab.parentNode === group
+-    );
+-    if (!members.length) {
+-      return;
+-    }
+-    let insertAfterCurrent = false;
+-    try {
+-      insertAfterCurrent = Services.prefs.getBoolPref(
+-        PREF_INSERT_AFTER_CURRENT,
+-        false
+-      );
+-    } catch (error) {
+-      insertAfterCurrent = false;
+-    }
+-    const header = [...group.children].find(
+-      child =>
+-        child.classList?.contains("personal-stack-header") &&
+-        child.dataset.stackId === stack.id
+-    );
+-    const last = members[members.length - 1];
+-    let insideFolder = false;
+-    if (
+-      header?.parentNode === group &&
+-      last?.parentNode === group &&
+-      newTab.parentNode === group
+-    ) {
+-      insideFolder =
+-        Boolean(
+-          header.compareDocumentPosition(newTab) &
+-            Node.DOCUMENT_POSITION_FOLLOWING
+-        ) &&
+-        Boolean(
+-          newTab.compareDocumentPosition(last) &
+-            Node.DOCUMENT_POSITION_FOLLOWING
+-        );
+-    }
+-    if (!insertAfterCurrent && !insideFolder) {
+-      return;
+-    }
+-    if (getTabStackId(newTab)) {
+-      setTabStackId(newTab, "");
+-    }
+-    if (newTab.previousSibling === last) {
+-      return;
+-    }
+-    const reference = last.nextSibling;
+-    gBrowser.handleTabMove(newTab, () => {
+-      group.insertBefore(newTab, reference);
+-    });
+-  }
+ }
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 6f92cc2defa9..74095b38d7dd 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -5,6 +5,7 @@
+ browser.jar:
+   content/browser/personal/personal-tab-groups.mjs       (content/personal-tab-groups.mjs)
+   content/browser/personal/personal-tab-groups-stacks.mjs (content/personal-tab-groups-stacks.mjs)
++  content/browser/personal/personal-tab-groups-stack-slots.mjs (content/personal-tab-groups-stack-slots.mjs)
+   content/browser/personal/personal-tab-groups-containers.mjs (content/personal-tab-groups-containers.mjs)
+   content/browser/personal/personal-tab-groups-lifecycle.mjs (content/personal-tab-groups-lifecycle.mjs)
+   content/browser/personal/personal-tab-groups-menu-info.mjs (content/personal-tab-groups-menu-info.mjs)
+@@ -32,6 +33,7 @@ browser.jar:
+   content/browser/personal/personal-groups-menus.mjs     (content/personal-groups-menus.mjs)
+   content/browser/personal/personal-groups-rail.mjs      (content/personal-groups-rail.mjs)
+   content/browser/personal/personal-groups-animations.mjs (content/personal-groups-animations.mjs)
++  content/browser/personal/personal-groups-freeze.mjs    (content/personal-groups-freeze.mjs)
+   content/browser/personal/personal-groups-drag.mjs      (content/personal-groups-drag.mjs)
+   content/browser/personal/personal-groups-chips.mjs     (content/personal-groups-chips.mjs)
+   content/browser/personal/personal-groups-pinned.mjs    (content/personal-groups-pinned.mjs)

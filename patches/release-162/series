@@ -178,3 +178,8 @@
 0178-Round-75-extract-tab-groups-lifecycle-and-event-hand.patch
 0179-Round-76-split-sync-groups-snapshot-apply-and-sync-e.patch
 0180-Round-77-split-tab-suspension-lifecycle-state-placeh.patch
+0181-Round-78-split-groups-UI-pinned-rail-and-chips-base-.patch
+0182-Round-79-split-tab-groups-menu-info-ordering-and-gro.patch
+0183-Round-80-split-groups-freeze-base-and-tab-groups-sta.patch
+0184-Round-81-split-sync-pipeline-categories-and-target-s.patch
+0185-Round-82-fix-bookmark-and-link-drop-indicator-when-d.patch

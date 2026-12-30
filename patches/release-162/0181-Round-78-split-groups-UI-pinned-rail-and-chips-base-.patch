@@ -1,0 +1,1616 @@
+From 8ccc66e38002503c20c58fd7864db1fcde91a834 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 19:42:02 +0300
+Subject: [PATCH 181/185] Round 78: split groups UI pinned rail and chips base
+ classes
+
+---
+ .../content/personal-groups-chips.mjs         | 389 +++++++++
+ .../content/personal-groups-pinned.mjs        | 355 ++++++++
+ .../personal/content/personal-groups-ui.mjs   | 758 +-----------------
+ browser/components/personal/jar.mn            |   2 +
+ 4 files changed, 763 insertions(+), 741 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-groups-chips.mjs
+ create mode 100644 browser/components/personal/content/personal-groups-pinned.mjs
+
+diff --git a/browser/components/personal/content/personal-groups-chips.mjs b/browser/components/personal/content/personal-groups-chips.mjs
+new file mode 100644
+index 000000000000..18f7bd52e40e
+--- /dev/null
++++ b/browser/components/personal/content/personal-groups-chips.mjs
+@@ -0,0 +1,389 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import {
++  groupColorValue,
++  h,
++  truncateChipName,
++} from "chrome://browser/content/personal/personal-groups-ui-dom.mjs";
++import { PersonalGroupsDragBase } from "chrome://browser/content/personal/personal-groups-drag.mjs";
++
++const CHIP_DRAG_THRESHOLD = 5;
++
++export class PersonalGroupsChipsBase extends PersonalGroupsDragBase {
++  _onChipPointerDown(event, chip, group) {
++    if (
++      event.button !== 0 ||
++      !group?.isConnected ||
++      this.manager.isDefaultGroup?.(group)
++    ) {
++      return;
++    }
++    if (this._chipPress) {
++      this._cancelChipDrag();
++    }
++    this._chipPress = {
++      pointerId: event.pointerId,
++      chip,
++      group,
++      vertical: this._isVerticalMode(),
++      startX: event.clientX,
++      startY: event.clientY,
++      dragging: false,
++      targetChip: null,
++      targetGroup: null,
++      before: true,
++    };
++  }
++
++  _onChipPointerMove(event) {
++    const press = this._chipPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    if (!press.chip?.isConnected) {
++      this._cancelChipDrag();
++      return;
++    }
++    if (!press.dragging) {
++      const dx = event.clientX - press.startX;
++      const dy = event.clientY - press.startY;
++      if (Math.hypot(dx, dy) < CHIP_DRAG_THRESHOLD) {
++        return;
++      }
++      press.dragging = true;
++      press.chip.classList.add("personal-group-chip-dragging");
++      this.rail?.setAttribute("data-group-dragging", "true");
++      try {
++        press.chip.setPointerCapture(press.pointerId);
++      } catch (error) {
++        // Pointer capture may be unavailable for synthetic events.
++      }
++    }
++    this._updateChipDropTarget(press, event.clientX, event.clientY);
++    event.preventDefault();
++  }
++
++  _updateChipDropTarget(press, clientX, clientY) {
++    const chips = [
++      ...(this.chipsEl?.querySelectorAll(".personal-group-chip") || []),
++    ].filter(chip => chip !== press.chip && chip.isConnected);
++    let targetChip = null;
++    let before = true;
++    if (chips.length) {
++      const rtl = getComputedStyle(this.chipsEl).direction === "rtl";
++      const position = rtl ? -clientX : clientX;
++      for (const chip of chips) {
++        const rect = chip.getBoundingClientRect();
++        if (press.vertical) {
++          const centerY = rect.top + rect.height / 2;
++          if (clientY < centerY) {
++            targetChip = chip;
++            before = true;
++            break;
++          }
++          continue;
++        }
++        const center = rtl
++          ? -(rect.left + rect.width / 2)
++          : rect.left + rect.width / 2;
++        if (position < center) {
++          targetChip = chip;
++          before = true;
++          break;
++        }
++      }
++      if (!targetChip) {
++        targetChip = chips.at(-1);
++        before = false;
++      }
++    }
++    const targetGroup =
++      [...this.manager.groups].find(
++        group => group.id === targetChip?.dataset.groupId
++      ) || null;
++    if (targetGroup && this.manager.isDefaultGroup?.(targetGroup)) {
++      before = false;
++    }
++    if (
++      targetGroup === press.targetGroup &&
++      targetChip === press.targetChip &&
++      before === press.before
++    ) {
++      return;
++    }
++    this._clearChipDropIndicators();
++    press.targetChip = targetChip;
++    press.targetGroup = targetGroup;
++    press.before = before;
++    if (targetChip && targetGroup && targetGroup !== press.group) {
++      targetChip.classList.add(
++        before
++          ? "personal-group-chip-drop-before"
++          : "personal-group-chip-drop-after"
++      );
++    }
++  }
++
++  _onChipPointerUp(event) {
++    const press = this._chipPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    this._chipPress = null;
++    const wasDragging = press.dragging;
++    const targetGroup = press.targetGroup;
++    const before = press.before;
++    this._clearChipDropState(press);
++    if (!wasDragging) {
++      return;
++    }
++    this._chipSuppressClick = press.group;
++    window.setTimeout(() => {
++      if (this._chipSuppressClick === press.group) {
++        this._chipSuppressClick = null;
++      }
++    }, 0);
++    event.preventDefault();
++    event.stopPropagation();
++    if (targetGroup?.isConnected && targetGroup !== press.group) {
++      this.manager.reorderGroup(press.group, targetGroup, { before });
++    }
++    this._resumeDeferredChipRender();
++  }
++
++  _onChipPointerCancel(event) {
++    const press = this._chipPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    this._cancelChipDrag();
++  }
++
++  _cancelChipDrag() {
++    const press = this._chipPress;
++    if (!press) {
++      return;
++    }
++    this._chipPress = null;
++    const wasDragging = press.dragging;
++    this._clearChipDropState(press);
++    if (wasDragging) {
++      this._chipSuppressClick = press.group;
++      window.setTimeout(() => {
++        if (this._chipSuppressClick === press.group) {
++          this._chipSuppressClick = null;
++        }
++      }, 0);
++      this._resumeDeferredChipRender();
++    }
++  }
++
++  _clearChipDropState(press) {
++    press.chip?.classList.remove("personal-group-chip-dragging");
++    this.rail?.removeAttribute("data-group-dragging");
++    this._clearChipDropIndicators();
++    if (press.dragging) {
++      try {
++        press.chip?.releasePointerCapture?.(press.pointerId);
++      } catch (error) {
++        // Pointer capture may already be released.
++      }
++    }
++  }
++
++  _clearChipDropIndicators() {
++    for (const el of this.chipsEl?.querySelectorAll(
++      ".personal-group-chip-drop-before, .personal-group-chip-drop-after"
++    ) || []) {
++      el.classList.remove(
++        "personal-group-chip-drop-before",
++        "personal-group-chip-drop-after"
++      );
++    }
++  }
++
++  _resumeDeferredChipRender() {
++    if (this._chipRenderDeferred) {
++      this._chipRenderDeferred = false;
++      this.scheduleUpdate();
++    }
++  }
++
++  _createChip(group) {
++    const name = this.manager.getGroupLabel(group);
++    const info = this.manager.getGroupMenuInfo?.(group) || null;
++    const displayName = info?.label || name;
++    const count = this.manager.getTabCount(group);
++    const active = this.manager.isGroupActive(group);
++    const isDefault = this.manager.isDefaultGroup(group);
++    const isUnnamed = !isDefault && !name;
++    const countLabel = count > 99 ? "∞" : String(count);
++    const chipTitle = displayName || String(count);
++    const chipAriaLabel = displayName
++      ? `${displayName} (${count})`
++      : String(count);
++    const chipAttrs = {
++      type: "button",
++      class: `personal-group-chip${active ? " personal-group-chip-active" : ""}${isDefault ? " personal-group-chip-default" : ""}${isUnnamed ? " personal-group-chip-unnamed" : ""}`,
++      "data-group-id": group.id,
++      role: "tab",
++      "aria-selected": String(active),
++      title: chipTitle,
++    };
++    if (count > 99) {
++      // The visible badge shows "∞"; keep the real tab count for assistive tech.
++      chipAttrs["aria-label"] = chipAriaLabel;
++    }
++    const chip = h("button", chipAttrs, []);
++    chip.style.setProperty("--personal-group-color", groupColorValue(group.color));
++    const icon = this.manager.getGroupIcon(group);
++    const appendCustomIcon = () => {
++      if (!icon) {
++        return false;
++      }
++      const iconEl = h("span", {
++        class: `personal-group-chip-icon userContext-icon identity-icon-${icon}`,
++        "aria-hidden": "true",
++      });
++      chip.append(iconEl);
++      return true;
++    };
++    if (isDefault) {
++      if (!icon || icon === "home") {
++        chip.append(
++          h("img", {
++            class: "personal-group-chip-home",
++            src: "chrome://browser/skin/home.svg",
++            alt: "",
++            "aria-hidden": "true",
++          })
++        );
++      } else {
++        appendCustomIcon();
++      }
++      if (this._isVerticalMode() && name) {
++        chip.append(
++          h("span", {
++            class: "personal-group-chip-name",
++            text: name,
++          })
++        );
++      }
++    } else {
++      const hasIcon = appendCustomIcon();
++      if (name) {
++        chip.append(
++          h("span", {
++            class: "personal-group-chip-name",
++            text: this._isVerticalMode() ? name : truncateChipName(name),
++          })
++        );
++      } else if (!hasIcon) {
++        chip.append(
++          h("span", {
++            class: "personal-group-chip-color",
++            "aria-hidden": "true",
++          })
++        );
++      }
++    }
++    if (this.manager.showCounts) {
++      chip.append(
++        h("span", { class: "personal-group-chip-count" }, [
++          h("span", {
++            class: "personal-group-chip-count-value",
++            text: countLabel,
++          }),
++        ])
++      );
++    }
++    chip.addEventListener("pointerdown", event =>
++      this._onChipPointerDown(event, chip, group)
++    );
++    chip.addEventListener("click", event => {
++      if (this._chipSuppressClick === group) {
++        this._chipSuppressClick = null;
++        event.preventDefault();
++        event.stopPropagation();
++        return;
++      }
++      if (event.button !== 0) {
++        return;
++      }
++      event.preventDefault();
++      event.stopPropagation();
++      this.closePopups();
++      if (!active) {
++        this.manager.switchToGroup(group);
++      }
++    });
++    chip.addEventListener("contextmenu", event => {
++      event.preventDefault();
++      event.stopPropagation();
++      this.openGroupMenu(group, chip);
++    });
++    chip.addEventListener("dragover", event =>
++      this._onChipDragOver(event, chip, group)
++    );
++    chip.addEventListener("dragleave", () =>
++      chip.classList.remove("personal-group-chip-dragover")
++    );
++    chip.addEventListener("drop", event => this._onChipDrop(event, chip, group));
++    return chip;
++  }
++
++  _getDraggedTab(event) {
++    const type = "application/x-moz-tabbrowser-tab";
++    const dataTransfer = event.dataTransfer;
++    if (!dataTransfer) {
++      return null;
++    }
++    try {
++      if (![...(dataTransfer.types || [])].includes(type)) {
++        return null;
++      }
++      const tab = dataTransfer.mozGetDataAt(type, 0);
++      if (
++        !tab ||
++        tab.ownerDocument !== document ||
++        !tab.isConnected ||
++        !tab.group
++      ) {
++        return null;
++      }
++      return tab;
++    } catch (error) {
++      return null;
++    }
++  }
++
++  _onChipDragOver(event, chip, group) {
++    const tab = this._getDraggedTab(event);
++    if (!tab || tab.group === group) {
++      return;
++    }
++    event.preventDefault();
++    event.stopPropagation();
++    event.dataTransfer.dropEffect = "move";
++    chip.classList.add("personal-group-chip-dragover");
++  }
++
++  _onChipDrop(event, chip, group) {
++    chip.classList.remove("personal-group-chip-dragover");
++    const tab = this._getDraggedTab(event);
++    if (!tab || tab.group === group) {
++      return;
++    }
++    event.preventDefault();
++    event.stopPropagation();
++    try {
++      event.dataTransfer.dropEffect = "move";
++    } catch (error) {
++      // ignore setting dropEffect on synthetic events
++    }
++    const tabs = tab.multiselected ? [...gBrowser.selectedTabs] : [tab];
++    this.manager.addTabsToGroup(tabs, group);
++  }
++}
+diff --git a/browser/components/personal/content/personal-groups-pinned.mjs b/browser/components/personal/content/personal-groups-pinned.mjs
+new file mode 100644
+index 000000000000..992b9268f5ef
+--- /dev/null
++++ b/browser/components/personal/content/personal-groups-pinned.mjs
+@@ -0,0 +1,355 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { h } from "chrome://browser/content/personal/personal-groups-ui-dom.mjs";
++import { PersonalGroupsChipsBase } from "chrome://browser/content/personal/personal-groups-chips.mjs";
++
++const PINNED_DRAG_THRESHOLD = 4;
++
++export class PersonalGroupsPinnedBase extends PersonalGroupsChipsBase {
++  _renderPinnedRail() {
++    const rail = this.pinnedRail;
++    const tabs = document.getElementById("tabbrowser-tabs");
++    if (!rail || !tabs) {
++      return;
++    }
++    const activeGroup = this.manager.activeGroup;
++    const pinnedTabs = activeGroup?.isConnected
++      ? activeGroup.tabs.filter(tab => tab.hasAttribute("personal-pinned"))
++      : [];
++
++    const vertical = this._isVerticalMode();
++    const buttons = [];
++    for (const tab of pinnedTabs) {
++      const title = tab.label || tab.linkedBrowser?.contentTitle || "";
++      const children = [
++        h("img", {
++          class: "personal-pinned-tab-icon",
++          src:
++            tab.image || "chrome://global/skin/icons/defaultFavicon.svg",
++          alt: "",
++          draggable: "false",
++        }),
++      ];
++      if (vertical) {
++        children.push(
++          h("span", {
++            class: "personal-pinned-tab-label",
++            text: title,
++          })
++        );
++      }
++      const button = h(
++        "button",
++        {
++          type: "button",
++          class: `personal-pinned-tab${tab.selected ? " personal-pinned-tab-selected" : ""}`,
++          title,
++          "aria-label": title,
++          "aria-pressed": String(tab.selected),
++          draggable: "false",
++        },
++        children
++      );
++      button._personalTab = tab;
++      button.addEventListener("pointerdown", event =>
++        this._onPinnedPointerDown(event, button, tab)
++      );
++      button.addEventListener("mousedown", event => {
++        if (event.button === 1) {
++          // Prevent middle-click autoscroll; the auxclick handler closes the tab.
++          event.preventDefault();
++        }
++      });
++      button.addEventListener("click", event => {
++        if (this._consumePinnedClickSuppression(tab)) {
++          event.preventDefault();
++          event.stopPropagation();
++          return;
++        }
++        if (event.button !== 0) {
++          return;
++        }
++        event.preventDefault();
++        event.stopPropagation();
++        this.closePopups();
++        if (gBrowser.selectedTab !== tab) {
++          gBrowser.selectedTab = tab;
++        }
++      });
++      button.addEventListener("auxclick", event => {
++        if (event.button !== 1) {
++          return;
++        }
++        event.preventDefault();
++        event.stopPropagation();
++        this._closePinnedTabWithMiddleClick(tab, event);
++      });
++      button.addEventListener("contextmenu", event => {
++        event.preventDefault();
++        event.stopPropagation();
++        const popup = document.getElementById("tabContextMenu");
++        if (popup) {
++          popup._personalTriggerTab = tab;
++          popup.openPopupAtScreen(event.screenX, event.screenY, true, event);
++        }
++      });
++      button.addEventListener("dragstart", event => event.preventDefault());
++      buttons.push(button);
++    }
++    rail.replaceChildren(...buttons);
++    rail.hidden = !pinnedTabs.length;
++
++    if (vertical) {
++      const previousFixed = tabs.classList.contains("personal-pinned-fixed");
++      tabs.classList.toggle("personal-pinned-fixed", pinnedTabs.length > 0);
++      tabs.classList.remove("personal-pinned-inline");
++      if (
++        tabs.classList.contains("personal-pinned-fixed") !== previousFixed
++      ) {
++        tabs._invalidateCachedVisibleTabs?.();
++      }
++      return;
++    }
++
++    const railStyle = getComputedStyle(rail);
++    const rootStyle = getComputedStyle(document.documentElement);
++    let backgroundWidth = parseFloat(
++      rootStyle.getPropertyValue("--tab-collapsed-background-width")
++    );
++    if (!Number.isFinite(backgroundWidth) || !backgroundWidth) {
++      backgroundWidth =
++        parseFloat(rootStyle.getPropertyValue("--tab-min-height")) || 32;
++    }
++    const cellExtra =
++      parseFloat(railStyle.getPropertyValue("--personal-pinned-cell-extra")) ||
++      8;
++    const cellGap = parseFloat(railStyle.columnGap || railStyle.gap) || 0;
++    const railPadding =
++      (parseFloat(railStyle.paddingLeft) || 0) +
++      (parseFloat(railStyle.paddingRight) || 0);
++    const cellWidth = backgroundWidth + cellExtra;
++    const pinnedWidth = pinnedTabs.length
++      ? pinnedTabs.length * cellWidth +
++        (pinnedTabs.length - 1) * cellGap +
++        railPadding
++      : 0;
++    const target = document.getElementById(
++      "TabsToolbar-customization-target"
++    );
++    const availableWidth = target?.getBoundingClientRect().width || 0;
++    const useInline =
++      pinnedTabs.length > 0 &&
++      pinnedWidth > availableWidth * 0.5;
++    const previousFixed = tabs.classList.contains("personal-pinned-fixed");
++    tabs.classList.toggle(
++      "personal-pinned-fixed",
++      pinnedTabs.length > 0 && !useInline
++    );
++    tabs.classList.toggle("personal-pinned-inline", useInline);
++    if (
++      tabs.classList.contains("personal-pinned-fixed") !== previousFixed
++    ) {
++      tabs._invalidateCachedVisibleTabs?.();
++    }
++    rail.hidden = !pinnedTabs.length || useInline;
++  }
++
++  _onPinnedPointerDown(event, button, tab) {
++    if (event.button !== 0 || !tab?.isConnected || !tab.group) {
++      return;
++    }
++    if (this._pinnedPress) {
++      this._cancelPinnedDrag();
++    }
++    this._pinnedPress = {
++      pointerId: event.pointerId,
++      tab,
++      button,
++      vertical: this._isVerticalMode(),
++      startX: event.clientX,
++      startY: event.clientY,
++      dragging: false,
++      beforeTab: null,
++      marker: null,
++      dropSide: null,
++    };
++  }
++
++  _onPinnedPointerMove(event) {
++    const press = this._pinnedPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    if (!press.dragging) {
++      const deltaX = event.clientX - press.startX;
++      const deltaY = event.clientY - press.startY;
++      if (Math.hypot(deltaX, deltaY) < PINNED_DRAG_THRESHOLD) {
++        return;
++      }
++      if (
++        !press.button.isConnected ||
++        !press.tab.isConnected ||
++        press.tab.group !== this.manager.activeGroup ||
++        !press.tab.hasAttribute("personal-pinned")
++      ) {
++        this._cancelPinnedDrag();
++        return;
++      }
++      press.dragging = true;
++      this.pinnedRail?.setAttribute("data-pinned-dragging", "true");
++      press.button.classList.add("personal-pinned-tab-dragging");
++      try {
++        press.button.setPointerCapture(press.pointerId);
++      } catch (error) {
++        // Pointer capture may be unavailable for synthetic events.
++      }
++    }
++    this._updatePinnedDropIndicator(press, event.clientX, event.clientY);
++    event.preventDefault();
++  }
++
++  _updatePinnedDropIndicator(press, clientX, clientY) {
++    const rail = this.pinnedRail;
++    if (!rail) {
++      return;
++    }
++    const buttons = [...rail.querySelectorAll(".personal-pinned-tab")].filter(
++      button =>
++        button !== press.button &&
++        button._personalTab?.group === press.tab.group
++    );
++    if (!buttons.length) {
++      this._clearPinnedDropIndicator(press);
++      press.beforeTab = null;
++      return;
++    }
++    const rtl = getComputedStyle(rail).direction === "rtl";
++    const position = rtl ? -clientX : clientX;
++    let beforeButton = null;
++    for (const button of buttons) {
++      const rect = button.getBoundingClientRect();
++      if (press.vertical) {
++        const centerY = rect.top + rect.height / 2;
++        if (clientY < centerY) {
++          beforeButton = button;
++          break;
++        }
++        continue;
++      }
++      const centerX = rect.left + rect.width / 2;
++      const center = rtl ? -centerX : centerX;
++      if (position < center) {
++        beforeButton = button;
++        break;
++      }
++    }
++    const marker = beforeButton || buttons.at(-1);
++    const dropSide = beforeButton ? "before" : "after";
++    if (press.marker !== marker || press.dropSide !== dropSide) {
++      this._clearPinnedDropIndicator(press);
++      marker.setAttribute("data-pinned-drop", dropSide);
++      press.marker = marker;
++      press.dropSide = dropSide;
++    }
++    press.beforeTab = beforeButton?._personalTab || null;
++  }
++
++  _clearPinnedDropIndicator(press) {
++    if (press?.marker?.isConnected) {
++      press.marker.removeAttribute("data-pinned-drop");
++    }
++    if (press) {
++      press.marker = null;
++      press.dropSide = null;
++    }
++    for (const element of this.pinnedRail?.querySelectorAll(
++      "[data-pinned-drop]"
++    ) || []) {
++      element.removeAttribute("data-pinned-drop");
++    }
++  }
++
++  _onPinnedPointerUp(event) {
++    const press = this._pinnedPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    this._pinnedPress = null;
++    const wasDragging = press.dragging;
++    const beforeTab = press.beforeTab;
++    this._clearPinnedDragState(press);
++    if (!wasDragging) {
++      return;
++    }
++    event.preventDefault();
++    this._pinnedSuppressClick = press.tab;
++    window.setTimeout(() => {
++      if (this._pinnedSuppressClick === press.tab) {
++        this._pinnedSuppressClick = null;
++      }
++    }, 0);
++    if (beforeTab !== press.tab) {
++      this.manager.reorderPinnedTab(press.tab, beforeTab);
++    }
++  }
++
++  _onPinnedPointerCancel(event) {
++    const press = this._pinnedPress;
++    if (!press || event.pointerId !== press.pointerId) {
++      return;
++    }
++    this._cancelPinnedDrag();
++  }
++
++  _cancelPinnedDrag() {
++    const press = this._pinnedPress;
++    if (!press) {
++      return;
++    }
++    this._pinnedPress = null;
++    this._clearPinnedDragState(press);
++  }
++
++  _clearPinnedDragState(press) {
++    press.button?.classList.remove("personal-pinned-tab-dragging");
++    this.pinnedRail?.removeAttribute("data-pinned-dragging");
++    this._clearPinnedDropIndicator(press);
++    if (press.dragging) {
++      try {
++        press.button?.releasePointerCapture(press.pointerId);
++      } catch (error) {
++        // Pointer capture may already be released.
++      }
++    }
++  }
++
++  _consumePinnedClickSuppression(tab) {
++    if (this._pinnedSuppressClick !== tab) {
++      return false;
++    }
++    this._pinnedSuppressClick = null;
++    return true;
++  }
++
++  _closePinnedTabWithMiddleClick(tab, event) {
++    if (!tab?.isConnected || tab.closing || !tab.group?.isConnected) {
++      return;
++    }
++    if (
++      Services.prefs.getBoolPref("browser.personal.tabs.protectPinned", false) &&
++      gBrowser.isPinnedTab(tab)
++    ) {
++      return;
++    }
++    this._cancelPinnedDrag();
++    gBrowser.removeTab(tab, {
++      animate: true,
++      triggeringEvent: event,
++      metricsContext: gBrowser.TabMetrics.userTriggeredContext(
++        gBrowser.TabMetrics.METRIC_SOURCE.MIDDLE_CLICK
++      ),
++    });
++  }
++}
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 32c161a9900c..21b8937c9e25 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -1,16 +1,12 @@
+ import {
+-  groupColorValue,
+   h,
+   l10nAttrs,
+-  truncateChipName,
+ } from "chrome://browser/content/personal/personal-groups-ui-dom.mjs";
+-import { PersonalGroupsDragBase } from "chrome://browser/content/personal/personal-groups-drag.mjs";
++import { PersonalGroupsPinnedBase } from "chrome://browser/content/personal/personal-groups-pinned.mjs";
+ 
+-const PINNED_DRAG_THRESHOLD = 4;
+-const CHIP_DRAG_THRESHOLD = 5;
+ const TAB_SEPARATOR_MIN_WIDTH = 110;
+ 
+-export class PersonalGroupsUI extends PersonalGroupsDragBase {
++export class PersonalGroupsUI extends PersonalGroupsPinnedBase {
+   constructor(manager) {
+     super();
+     this.manager = manager;
+@@ -427,26 +423,26 @@ export class PersonalGroupsUI extends PersonalGroupsDragBase {
+           this._noteStackHoldPointer(event.clientX, event.clientY);
+         }
+         this._onResizerPointerMove(event);
+-        this.#onPinnedPointerMove(event);
+-        this.#onChipPointerMove(event);
++        this._onPinnedPointerMove(event);
++        this._onChipPointerMove(event);
+         this._onStackPointerMove(event);
+       },
+       pointerup: event => {
+         this._onResizerPointerUp(event);
+-        this.#onPinnedPointerUp(event);
+-        this.#onChipPointerUp(event);
++        this._onPinnedPointerUp(event);
++        this._onChipPointerUp(event);
+         this._onStackPointerUp(event);
+       },
+       pointercancel: event => {
+         this._onResizerPointerCancel(event);
+-        this.#onPinnedPointerCancel(event);
+-        this.#onChipPointerCancel(event);
++        this._onPinnedPointerCancel(event);
++        this._onChipPointerCancel(event);
+         this._onStackPointerCancel(event);
+       },
+       resize: () => {
+         this._maybeReleaseStackWidthFreezeForResize();
+-        this.#cancelPinnedDrag();
+-        this.#cancelChipDrag();
++        this._cancelPinnedDrag();
++        this._cancelChipDrag();
+         this._cancelStackDrag();
+         if (!this._isVerticalMode()) {
+           this._updateRailMaxWidth();
+@@ -459,8 +455,8 @@ export class PersonalGroupsUI extends PersonalGroupsDragBase {
+       },
+       uidensitychanged: () => {
+         this._releaseStackWidthFreeze({ immediate: true });
+-        this.#cancelPinnedDrag();
+-        this.#cancelChipDrag();
++        this._cancelPinnedDrag();
++        this._cancelChipDrag();
+         this._cancelStackDrag();
+         if (!this._isVerticalMode()) {
+           this._updateRailMaxWidth();
+@@ -484,8 +480,8 @@ export class PersonalGroupsUI extends PersonalGroupsDragBase {
+           }
+           this._releaseStackWidthFreeze({ immediate: true });
+           this._cancelRailDrag();
+-          this.#cancelPinnedDrag();
+-          this.#cancelChipDrag();
++          this._cancelPinnedDrag();
++          this._cancelChipDrag();
+           this._cancelStackDrag();
+           this.closePopups();
+         }
+@@ -538,13 +534,13 @@ export class PersonalGroupsUI extends PersonalGroupsDragBase {
+     if (event.key === "Escape" && this._chipPress?.dragging) {
+       event.preventDefault();
+       event.stopPropagation();
+-      this.#cancelChipDrag();
++      this._cancelChipDrag();
+       return;
+     }
+     if (event.key === "Escape" && this._pinnedPress?.dragging) {
+       event.preventDefault();
+       event.stopPropagation();
+-      this.#cancelPinnedDrag();
++      this._cancelPinnedDrag();
+       return;
+     }
+     if (event.key === "Escape" && this._railPress?.dragging) {
+@@ -599,7 +595,7 @@ export class PersonalGroupsUI extends PersonalGroupsDragBase {
+       if (!this.manager.isPinnedToPanel(group)) {
+         continue;
+       }
+-      chips.append(this.#createChip(group));
++      chips.append(this._createChip(group));
+     }
+     chips.addEventListener("scroll", () => this._updateScrollButtons(), {
+       passive: true,
+@@ -701,726 +697,6 @@ export class PersonalGroupsUI extends PersonalGroupsDragBase {
+     this._updateRailResizerAria();
+   }
+ 
+-  _renderPinnedRail() {
+-    const rail = this.pinnedRail;
+-    const tabs = document.getElementById("tabbrowser-tabs");
+-    if (!rail || !tabs) {
+-      return;
+-    }
+-    const activeGroup = this.manager.activeGroup;
+-    const pinnedTabs = activeGroup?.isConnected
+-      ? activeGroup.tabs.filter(tab => tab.hasAttribute("personal-pinned"))
+-      : [];
+-
+-    const vertical = this._isVerticalMode();
+-    const buttons = [];
+-    for (const tab of pinnedTabs) {
+-      const title = tab.label || tab.linkedBrowser?.contentTitle || "";
+-      const children = [
+-        h("img", {
+-          class: "personal-pinned-tab-icon",
+-          src:
+-            tab.image || "chrome://global/skin/icons/defaultFavicon.svg",
+-          alt: "",
+-          draggable: "false",
+-        }),
+-      ];
+-      if (vertical) {
+-        children.push(
+-          h("span", {
+-            class: "personal-pinned-tab-label",
+-            text: title,
+-          })
+-        );
+-      }
+-      const button = h(
+-        "button",
+-        {
+-          type: "button",
+-          class: `personal-pinned-tab${tab.selected ? " personal-pinned-tab-selected" : ""}`,
+-          title,
+-          "aria-label": title,
+-          "aria-pressed": String(tab.selected),
+-          draggable: "false",
+-        },
+-        children
+-      );
+-      button._personalTab = tab;
+-      button.addEventListener("pointerdown", event =>
+-        this.#onPinnedPointerDown(event, button, tab)
+-      );
+-      button.addEventListener("mousedown", event => {
+-        if (event.button === 1) {
+-          // Prevent middle-click autoscroll; the auxclick handler closes the tab.
+-          event.preventDefault();
+-        }
+-      });
+-      button.addEventListener("click", event => {
+-        if (this.#consumePinnedClickSuppression(tab)) {
+-          event.preventDefault();
+-          event.stopPropagation();
+-          return;
+-        }
+-        if (event.button !== 0) {
+-          return;
+-        }
+-        event.preventDefault();
+-        event.stopPropagation();
+-        this.closePopups();
+-        if (gBrowser.selectedTab !== tab) {
+-          gBrowser.selectedTab = tab;
+-        }
+-      });
+-      button.addEventListener("auxclick", event => {
+-        if (event.button !== 1) {
+-          return;
+-        }
+-        event.preventDefault();
+-        event.stopPropagation();
+-        this.#closePinnedTabWithMiddleClick(tab, event);
+-      });
+-      button.addEventListener("contextmenu", event => {
+-        event.preventDefault();
+-        event.stopPropagation();
+-        const popup = document.getElementById("tabContextMenu");
+-        if (popup) {
+-          popup._personalTriggerTab = tab;
+-          popup.openPopupAtScreen(event.screenX, event.screenY, true, event);
+-        }
+-      });
+-      button.addEventListener("dragstart", event => event.preventDefault());
+-      buttons.push(button);
+-    }
+-    rail.replaceChildren(...buttons);
+-    rail.hidden = !pinnedTabs.length;
+-
+-    if (vertical) {
+-      const previousFixed = tabs.classList.contains("personal-pinned-fixed");
+-      tabs.classList.toggle("personal-pinned-fixed", pinnedTabs.length > 0);
+-      tabs.classList.remove("personal-pinned-inline");
+-      if (
+-        tabs.classList.contains("personal-pinned-fixed") !== previousFixed
+-      ) {
+-        tabs._invalidateCachedVisibleTabs?.();
+-      }
+-      return;
+-    }
+-
+-    const railStyle = getComputedStyle(rail);
+-    const rootStyle = getComputedStyle(document.documentElement);
+-    let backgroundWidth = parseFloat(
+-      rootStyle.getPropertyValue("--tab-collapsed-background-width")
+-    );
+-    if (!Number.isFinite(backgroundWidth) || !backgroundWidth) {
+-      backgroundWidth =
+-        parseFloat(rootStyle.getPropertyValue("--tab-min-height")) || 32;
+-    }
+-    const cellExtra =
+-      parseFloat(railStyle.getPropertyValue("--personal-pinned-cell-extra")) ||
+-      8;
+-    const cellGap = parseFloat(railStyle.columnGap || railStyle.gap) || 0;
+-    const railPadding =
+-      (parseFloat(railStyle.paddingLeft) || 0) +
+-      (parseFloat(railStyle.paddingRight) || 0);
+-    const cellWidth = backgroundWidth + cellExtra;
+-    const pinnedWidth = pinnedTabs.length
+-      ? pinnedTabs.length * cellWidth +
+-        (pinnedTabs.length - 1) * cellGap +
+-        railPadding
+-      : 0;
+-    const target = document.getElementById(
+-      "TabsToolbar-customization-target"
+-    );
+-    const availableWidth = target?.getBoundingClientRect().width || 0;
+-    const useInline =
+-      pinnedTabs.length > 0 &&
+-      pinnedWidth > availableWidth * 0.5;
+-    const previousFixed = tabs.classList.contains("personal-pinned-fixed");
+-    tabs.classList.toggle(
+-      "personal-pinned-fixed",
+-      pinnedTabs.length > 0 && !useInline
+-    );
+-    tabs.classList.toggle("personal-pinned-inline", useInline);
+-    if (
+-      tabs.classList.contains("personal-pinned-fixed") !== previousFixed
+-    ) {
+-      tabs._invalidateCachedVisibleTabs?.();
+-    }
+-    rail.hidden = !pinnedTabs.length || useInline;
+-  }
+-
+-  #onPinnedPointerDown(event, button, tab) {
+-    if (event.button !== 0 || !tab?.isConnected || !tab.group) {
+-      return;
+-    }
+-    if (this._pinnedPress) {
+-      this.#cancelPinnedDrag();
+-    }
+-    this._pinnedPress = {
+-      pointerId: event.pointerId,
+-      tab,
+-      button,
+-      vertical: this._isVerticalMode(),
+-      startX: event.clientX,
+-      startY: event.clientY,
+-      dragging: false,
+-      beforeTab: null,
+-      marker: null,
+-      dropSide: null,
+-    };
+-  }
+-
+-  #onPinnedPointerMove(event) {
+-    const press = this._pinnedPress;
+-    if (!press || event.pointerId !== press.pointerId) {
+-      return;
+-    }
+-    if (!press.dragging) {
+-      const deltaX = event.clientX - press.startX;
+-      const deltaY = event.clientY - press.startY;
+-      if (Math.hypot(deltaX, deltaY) < PINNED_DRAG_THRESHOLD) {
+-        return;
+-      }
+-      if (
+-        !press.button.isConnected ||
+-        !press.tab.isConnected ||
+-        press.tab.group !== this.manager.activeGroup ||
+-        !press.tab.hasAttribute("personal-pinned")
+-      ) {
+-        this.#cancelPinnedDrag();
+-        return;
+-      }
+-      press.dragging = true;
+-      this.pinnedRail?.setAttribute("data-pinned-dragging", "true");
+-      press.button.classList.add("personal-pinned-tab-dragging");
+-      try {
+-        press.button.setPointerCapture(press.pointerId);
+-      } catch (error) {
+-        // Pointer capture may be unavailable for synthetic events.
+-      }
+-    }
+-    this.#updatePinnedDropIndicator(press, event.clientX, event.clientY);
+-    event.preventDefault();
+-  }
+-
+-  #updatePinnedDropIndicator(press, clientX, clientY) {
+-    const rail = this.pinnedRail;
+-    if (!rail) {
+-      return;
+-    }
+-    const buttons = [...rail.querySelectorAll(".personal-pinned-tab")].filter(
+-      button =>
+-        button !== press.button &&
+-        button._personalTab?.group === press.tab.group
+-    );
+-    if (!buttons.length) {
+-      this.#clearPinnedDropIndicator(press);
+-      press.beforeTab = null;
+-      return;
+-    }
+-    const rtl = getComputedStyle(rail).direction === "rtl";
+-    const position = rtl ? -clientX : clientX;
+-    let beforeButton = null;
+-    for (const button of buttons) {
+-      const rect = button.getBoundingClientRect();
+-      if (press.vertical) {
+-        const centerY = rect.top + rect.height / 2;
+-        if (clientY < centerY) {
+-          beforeButton = button;
+-          break;
+-        }
+-        continue;
+-      }
+-      const centerX = rect.left + rect.width / 2;
+-      const center = rtl ? -centerX : centerX;
+-      if (position < center) {
+-        beforeButton = button;
+-        break;
+-      }
+-    }
+-    const marker = beforeButton || buttons.at(-1);
+-    const dropSide = beforeButton ? "before" : "after";
+-    if (press.marker !== marker || press.dropSide !== dropSide) {
+-      this.#clearPinnedDropIndicator(press);
+-      marker.setAttribute("data-pinned-drop", dropSide);
+-      press.marker = marker;
+-      press.dropSide = dropSide;
+-    }
+-    press.beforeTab = beforeButton?._personalTab || null;
+-  }
+-
+-  #clearPinnedDropIndicator(press) {
+-    if (press?.marker?.isConnected) {
+-      press.marker.removeAttribute("data-pinned-drop");
+-    }
+-    if (press) {
+-      press.marker = null;
+-      press.dropSide = null;
+-    }
+-    for (const element of this.pinnedRail?.querySelectorAll(
+-      "[data-pinned-drop]"
+-    ) || []) {
+-      element.removeAttribute("data-pinned-drop");
+-    }
+-  }
+-
+-  #onPinnedPointerUp(event) {
+-    const press = this._pinnedPress;
+-    if (!press || event.pointerId !== press.pointerId) {
+-      return;
+-    }
+-    this._pinnedPress = null;
+-    const wasDragging = press.dragging;
+-    const beforeTab = press.beforeTab;
+-    this.#clearPinnedDragState(press);
+-    if (!wasDragging) {
+-      return;
+-    }
+-    event.preventDefault();
+-    this._pinnedSuppressClick = press.tab;
+-    window.setTimeout(() => {
+-      if (this._pinnedSuppressClick === press.tab) {
+-        this._pinnedSuppressClick = null;
+-      }
+-    }, 0);
+-    if (beforeTab !== press.tab) {
+-      this.manager.reorderPinnedTab(press.tab, beforeTab);
+-    }
+-  }
+-
+-  #onPinnedPointerCancel(event) {
+-    const press = this._pinnedPress;
+-    if (!press || event.pointerId !== press.pointerId) {
+-      return;
+-    }
+-    this.#cancelPinnedDrag();
+-  }
+-
+-  #cancelPinnedDrag() {
+-    const press = this._pinnedPress;
+-    if (!press) {
+-      return;
+-    }
+-    this._pinnedPress = null;
+-    this.#clearPinnedDragState(press);
+-  }
+-
+-  #clearPinnedDragState(press) {
+-    press.button?.classList.remove("personal-pinned-tab-dragging");
+-    this.pinnedRail?.removeAttribute("data-pinned-dragging");
+-    this.#clearPinnedDropIndicator(press);
+-    if (press.dragging) {
+-      try {
+-        press.button?.releasePointerCapture(press.pointerId);
+-      } catch (error) {
+-        // Pointer capture may already be released.
+-      }
+-    }
+-  }
+-
+-  #consumePinnedClickSuppression(tab) {
+-    if (this._pinnedSuppressClick !== tab) {
+-      return false;
+-    }
+-    this._pinnedSuppressClick = null;
+-    return true;
+-  }
+-
+-  #closePinnedTabWithMiddleClick(tab, event) {
+-    if (!tab?.isConnected || tab.closing || !tab.group?.isConnected) {
+-      return;
+-    }
+-    if (
+-      Services.prefs.getBoolPref("browser.personal.tabs.protectPinned", false) &&
+-      gBrowser.isPinnedTab(tab)
+-    ) {
+-      return;
+-    }
+-    this.#cancelPinnedDrag();
+-    gBrowser.removeTab(tab, {
+-      animate: true,
+-      triggeringEvent: event,
+-      metricsContext: gBrowser.TabMetrics.userTriggeredContext(
+-        gBrowser.TabMetrics.METRIC_SOURCE.MIDDLE_CLICK
+-      ),
+-    });
+-  }
+-
+-  #onChipPointerDown(event, chip, group) {
+-    if (
+-      event.button !== 0 ||
+-      !group?.isConnected ||
+-      this.manager.isDefaultGroup?.(group)
+-    ) {
+-      return;
+-    }
+-    if (this._chipPress) {
+-      this.#cancelChipDrag();
+-    }
+-    this._chipPress = {
+-      pointerId: event.pointerId,
+-      chip,
+-      group,
+-      vertical: this._isVerticalMode(),
+-      startX: event.clientX,
+-      startY: event.clientY,
+-      dragging: false,
+-      targetChip: null,
+-      targetGroup: null,
+-      before: true,
+-    };
+-  }
+-
+-  #onChipPointerMove(event) {
+-    const press = this._chipPress;
+-    if (!press || event.pointerId !== press.pointerId) {
+-      return;
+-    }
+-    if (!press.chip?.isConnected) {
+-      this.#cancelChipDrag();
+-      return;
+-    }
+-    if (!press.dragging) {
+-      const dx = event.clientX - press.startX;
+-      const dy = event.clientY - press.startY;
+-      if (Math.hypot(dx, dy) < CHIP_DRAG_THRESHOLD) {
+-        return;
+-      }
+-      press.dragging = true;
+-      press.chip.classList.add("personal-group-chip-dragging");
+-      this.rail?.setAttribute("data-group-dragging", "true");
+-      try {
+-        press.chip.setPointerCapture(press.pointerId);
+-      } catch (error) {
+-        // Pointer capture may be unavailable for synthetic events.
+-      }
+-    }
+-    this.#updateChipDropTarget(press, event.clientX, event.clientY);
+-    event.preventDefault();
+-  }
+-
+-  #updateChipDropTarget(press, clientX, clientY) {
+-    const chips = [
+-      ...(this.chipsEl?.querySelectorAll(".personal-group-chip") || []),
+-    ].filter(chip => chip !== press.chip && chip.isConnected);
+-    let targetChip = null;
+-    let before = true;
+-    if (chips.length) {
+-      const rtl = getComputedStyle(this.chipsEl).direction === "rtl";
+-      const position = rtl ? -clientX : clientX;
+-      for (const chip of chips) {
+-        const rect = chip.getBoundingClientRect();
+-        if (press.vertical) {
+-          const centerY = rect.top + rect.height / 2;
+-          if (clientY < centerY) {
+-            targetChip = chip;
+-            before = true;
+-            break;
+-          }
+-          continue;
+-        }
+-        const center = rtl
+-          ? -(rect.left + rect.width / 2)
+-          : rect.left + rect.width / 2;
+-        if (position < center) {
+-          targetChip = chip;
+-          before = true;
+-          break;
+-        }
+-      }
+-      if (!targetChip) {
+-        targetChip = chips.at(-1);
+-        before = false;
+-      }
+-    }
+-    const targetGroup =
+-      [...this.manager.groups].find(
+-        group => group.id === targetChip?.dataset.groupId
+-      ) || null;
+-    if (targetGroup && this.manager.isDefaultGroup?.(targetGroup)) {
+-      before = false;
+-    }
+-    if (
+-      targetGroup === press.targetGroup &&
+-      targetChip === press.targetChip &&
+-      before === press.before
+-    ) {
+-      return;
+-    }
+-    this.#clearChipDropIndicators();
+-    press.targetChip = targetChip;
+-    press.targetGroup = targetGroup;
+-    press.before = before;
+-    if (targetChip && targetGroup && targetGroup !== press.group) {
+-      targetChip.classList.add(
+-        before
+-          ? "personal-group-chip-drop-before"
+-          : "personal-group-chip-drop-after"
+-      );
+-    }
+-  }
+-
+-  #onChipPointerUp(event) {
+-    const press = this._chipPress;
+-    if (!press || event.pointerId !== press.pointerId) {
+-      return;
+-    }
+-    this._chipPress = null;
+-    const wasDragging = press.dragging;
+-    const targetGroup = press.targetGroup;
+-    const before = press.before;
+-    this.#clearChipDropState(press);
+-    if (!wasDragging) {
+-      return;
+-    }
+-    this._chipSuppressClick = press.group;
+-    window.setTimeout(() => {
+-      if (this._chipSuppressClick === press.group) {
+-        this._chipSuppressClick = null;
+-      }
+-    }, 0);
+-    event.preventDefault();
+-    event.stopPropagation();
+-    if (targetGroup?.isConnected && targetGroup !== press.group) {
+-      this.manager.reorderGroup(press.group, targetGroup, { before });
+-    }
+-    this.#resumeDeferredChipRender();
+-  }
+-
+-  #onChipPointerCancel(event) {
+-    const press = this._chipPress;
+-    if (!press || event.pointerId !== press.pointerId) {
+-      return;
+-    }
+-    this.#cancelChipDrag();
+-  }
+-
+-  #cancelChipDrag() {
+-    const press = this._chipPress;
+-    if (!press) {
+-      return;
+-    }
+-    this._chipPress = null;
+-    const wasDragging = press.dragging;
+-    this.#clearChipDropState(press);
+-    if (wasDragging) {
+-      this._chipSuppressClick = press.group;
+-      window.setTimeout(() => {
+-        if (this._chipSuppressClick === press.group) {
+-          this._chipSuppressClick = null;
+-        }
+-      }, 0);
+-      this.#resumeDeferredChipRender();
+-    }
+-  }
+-
+-  #clearChipDropState(press) {
+-    press.chip?.classList.remove("personal-group-chip-dragging");
+-    this.rail?.removeAttribute("data-group-dragging");
+-    this.#clearChipDropIndicators();
+-    if (press.dragging) {
+-      try {
+-        press.chip?.releasePointerCapture?.(press.pointerId);
+-      } catch (error) {
+-        // Pointer capture may already be released.
+-      }
+-    }
+-  }
+-
+-  #clearChipDropIndicators() {
+-    for (const el of this.chipsEl?.querySelectorAll(
+-      ".personal-group-chip-drop-before, .personal-group-chip-drop-after"
+-    ) || []) {
+-      el.classList.remove(
+-        "personal-group-chip-drop-before",
+-        "personal-group-chip-drop-after"
+-      );
+-    }
+-  }
+-
+-  #resumeDeferredChipRender() {
+-    if (this._chipRenderDeferred) {
+-      this._chipRenderDeferred = false;
+-      this.scheduleUpdate();
+-    }
+-  }
+-
+-  #createChip(group) {
+-    const name = this.manager.getGroupLabel(group);
+-    const info = this.manager.getGroupMenuInfo?.(group) || null;
+-    const displayName = info?.label || name;
+-    const count = this.manager.getTabCount(group);
+-    const active = this.manager.isGroupActive(group);
+-    const isDefault = this.manager.isDefaultGroup(group);
+-    const isUnnamed = !isDefault && !name;
+-    const countLabel = count > 99 ? "∞" : String(count);
+-    const chipTitle = displayName || String(count);
+-    const chipAriaLabel = displayName
+-      ? `${displayName} (${count})`
+-      : String(count);
+-    const chipAttrs = {
+-      type: "button",
+-      class: `personal-group-chip${active ? " personal-group-chip-active" : ""}${isDefault ? " personal-group-chip-default" : ""}${isUnnamed ? " personal-group-chip-unnamed" : ""}`,
+-      "data-group-id": group.id,
+-      role: "tab",
+-      "aria-selected": String(active),
+-      title: chipTitle,
+-    };
+-    if (count > 99) {
+-      // The visible badge shows "∞"; keep the real tab count for assistive tech.
+-      chipAttrs["aria-label"] = chipAriaLabel;
+-    }
+-    const chip = h("button", chipAttrs, []);
+-    chip.style.setProperty("--personal-group-color", groupColorValue(group.color));
+-    const icon = this.manager.getGroupIcon(group);
+-    const appendCustomIcon = () => {
+-      if (!icon) {
+-        return false;
+-      }
+-      const iconEl = h("span", {
+-        class: `personal-group-chip-icon userContext-icon identity-icon-${icon}`,
+-        "aria-hidden": "true",
+-      });
+-      chip.append(iconEl);
+-      return true;
+-    };
+-    if (isDefault) {
+-      if (!icon || icon === "home") {
+-        chip.append(
+-          h("img", {
+-            class: "personal-group-chip-home",
+-            src: "chrome://browser/skin/home.svg",
+-            alt: "",
+-            "aria-hidden": "true",
+-          })
+-        );
+-      } else {
+-        appendCustomIcon();
+-      }
+-      if (this._isVerticalMode() && name) {
+-        chip.append(
+-          h("span", {
+-            class: "personal-group-chip-name",
+-            text: name,
+-          })
+-        );
+-      }
+-    } else {
+-      const hasIcon = appendCustomIcon();
+-      if (name) {
+-        chip.append(
+-          h("span", {
+-            class: "personal-group-chip-name",
+-            text: this._isVerticalMode() ? name : truncateChipName(name),
+-          })
+-        );
+-      } else if (!hasIcon) {
+-        chip.append(
+-          h("span", {
+-            class: "personal-group-chip-color",
+-            "aria-hidden": "true",
+-          })
+-        );
+-      }
+-    }
+-    if (this.manager.showCounts) {
+-      chip.append(
+-        h("span", { class: "personal-group-chip-count" }, [
+-          h("span", {
+-            class: "personal-group-chip-count-value",
+-            text: countLabel,
+-          }),
+-        ])
+-      );
+-    }
+-    chip.addEventListener("pointerdown", event =>
+-      this.#onChipPointerDown(event, chip, group)
+-    );
+-    chip.addEventListener("click", event => {
+-      if (this._chipSuppressClick === group) {
+-        this._chipSuppressClick = null;
+-        event.preventDefault();
+-        event.stopPropagation();
+-        return;
+-      }
+-      if (event.button !== 0) {
+-        return;
+-      }
+-      event.preventDefault();
+-      event.stopPropagation();
+-      this.closePopups();
+-      if (!active) {
+-        this.manager.switchToGroup(group);
+-      }
+-    });
+-    chip.addEventListener("contextmenu", event => {
+-      event.preventDefault();
+-      event.stopPropagation();
+-      this.openGroupMenu(group, chip);
+-    });
+-    chip.addEventListener("dragover", event =>
+-      this.#onChipDragOver(event, chip, group)
+-    );
+-    chip.addEventListener("dragleave", () =>
+-      chip.classList.remove("personal-group-chip-dragover")
+-    );
+-    chip.addEventListener("drop", event => this.#onChipDrop(event, chip, group));
+-    return chip;
+-  }
+-
+-  #getDraggedTab(event) {
+-    const type = "application/x-moz-tabbrowser-tab";
+-    const dataTransfer = event.dataTransfer;
+-    if (!dataTransfer) {
+-      return null;
+-    }
+-    try {
+-      if (![...(dataTransfer.types || [])].includes(type)) {
+-        return null;
+-      }
+-      const tab = dataTransfer.mozGetDataAt(type, 0);
+-      if (
+-        !tab ||
+-        tab.ownerDocument !== document ||
+-        !tab.isConnected ||
+-        !tab.group
+-      ) {
+-        return null;
+-      }
+-      return tab;
+-    } catch (error) {
+-      return null;
+-    }
+-  }
+-
+-  #onChipDragOver(event, chip, group) {
+-    const tab = this.#getDraggedTab(event);
+-    if (!tab || tab.group === group) {
+-      return;
+-    }
+-    event.preventDefault();
+-    event.stopPropagation();
+-    event.dataTransfer.dropEffect = "move";
+-    chip.classList.add("personal-group-chip-dragover");
+-  }
+-
+-  #onChipDrop(event, chip, group) {
+-    chip.classList.remove("personal-group-chip-dragover");
+-    const tab = this.#getDraggedTab(event);
+-    if (!tab || tab.group === group) {
+-      return;
+-    }
+-    event.preventDefault();
+-    event.stopPropagation();
+-    try {
+-      event.dataTransfer.dropEffect = "move";
+-    } catch (error) {
+-      // ignore setting dropEffect on synthetic events
+-    }
+-    const tabs = tab.multiselected ? [...gBrowser.selectedTabs] : [tab];
+-    this.manager.addTabsToGroup(tabs, group);
+-  }
+-
+   openContainerSettings() {
+     try {
+       if (typeof window.openPreferences === "function") {
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 2972b0cbaf33..fc526b0064d5 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -30,6 +30,8 @@ browser.jar:
+   content/browser/personal/personal-groups-rail.mjs      (content/personal-groups-rail.mjs)
+   content/browser/personal/personal-groups-animations.mjs (content/personal-groups-animations.mjs)
+   content/browser/personal/personal-groups-drag.mjs      (content/personal-groups-drag.mjs)
++  content/browser/personal/personal-groups-chips.mjs     (content/personal-groups-chips.mjs)
++  content/browser/personal/personal-groups-pinned.mjs    (content/personal-groups-pinned.mjs)
+   content/browser/personal/personal-groups-ui-dom.mjs    (content/personal-groups-ui-dom.mjs)
+   content/browser/personal/personal-groups-controls.mjs  (content/personal-groups-controls.mjs)
+   content/browser/personal/personal-groups-stack-freeze.mjs (content/personal-groups-stack-freeze.mjs)
