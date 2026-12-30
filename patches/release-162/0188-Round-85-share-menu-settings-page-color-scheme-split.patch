@@ -1,0 +1,1299 @@
+From 53a4063cdd115df28d84c31f65f804fcd0a678e2 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 00:21:15 +0300
+Subject: [PATCH 188/188] Round 85: share menu settings, page color scheme
+ split, addons update UI and back navigation
+
+Add Share submenu to context menu settings (context_shareTab) and remove the Windows More options native share item from tab and File share menus. Split browser and website color schemes with a per-tab prefersColorSchemeOverride module and a new NimbusFox website appearance setting. Restore about:addons AMO metadata cache and update UI while keeping langpack and system add-on restrictions, and make the add-on back button fall back to the extensions list when history is empty.
+---
+ browser/app/profile/00-personal.js            |   3 +-
+ browser/base/content/browser-main.js          |   1 +
+ .../content/personal-context-menus-data.mjs   |   2 +-
+ .../content/personal-page-color-scheme.mjs    | 145 ++++++++++++++++++
+ .../personal/content/personal-sync-prefs.mjs  |   1 +
+ browser/components/personal/jar.mn            |   1 +
+ .../preferences/config/appearance.mjs         |   8 +-
+ .../preferences/config/nimbus-fox.mjs         |  44 ++++++
+ browser/components/preferences/preferences.js |   1 +
+ .../components/sharing/SharingUtils.sys.mjs   |  26 +---
+ browser/locales/en-US/browser/personal.ftl    |  23 +++
+ .../extensions/content/aboutaddons.mjs        |  74 ++++++---
+ .../content/components/addon-card.mjs         | 110 ++++++++++++-
+ .../content/components/addon-details.mjs      |  54 ++++++-
+ .../content/components/addon-options.mjs      |  14 +-
+ .../content/components/addon-page-header.mjs  |  10 +-
+ .../content/components/addon-page-options.mjs |  99 ++++++++++++
+ .../content/components/categories-box.mjs     |  89 ++++++++++-
+ 18 files changed, 645 insertions(+), 60 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-page-color-scheme.mjs
+
+diff --git a/browser/app/profile/00-personal.js b/browser/app/profile/00-personal.js
+index 655ffc013f80..a7bc74266a29 100644
+--- a/browser/app/profile/00-personal.js
++++ b/browser/app/profile/00-personal.js
+@@ -77,10 +77,11 @@ pref("app.update.langpack.enabled", false);
+ // themes may auto-update from AMO; the custom Russian langpack is protected
+ // from AMO replacement by ExtensionSettings.updates_disabled in policies.json.
+ pref("extensions.systemAddon.update.enabled", false);
+-pref("extensions.getAddons.cache.enabled", false);
++pref("extensions.getAddons.cache.enabled", true);
+ 
+ // NimbusFox default theme (Chrome-inspired dark palette).
+ pref("extensions.activeThemeID", "nimbusfox-chrome@mozilla.org");
++pref("browser.personal.websiteAppearance", "inherit");
+ pref("network.connectivity-service.enabled", false);
+ pref("network.captive-portal-service.enabled", false);
+ pref("captivedetect.canonicalURL", "");
+diff --git a/browser/base/content/browser-main.js b/browser/base/content/browser-main.js
+index 11a7e17959aa..f7a0535010c6 100644
+--- a/browser/base/content/browser-main.js
++++ b/browser/base/content/browser-main.js
+@@ -30,6 +30,7 @@
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-tab-suspension.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-mouse-gestures.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-context-menus.mjs", { global: "current" });
++  ChromeUtils.importESModule("chrome://browser/content/personal/personal-page-color-scheme.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-qr.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-default-browser.mjs", { global: "current" });
+   Services.scriptloader.loadSubScript("chrome://browser/content/places/places-menupopup.js", this);
+diff --git a/browser/components/personal/content/personal-context-menus-data.mjs b/browser/components/personal/content/personal-context-menus-data.mjs
+index abfa32099673..fed87a456c5c 100644
+--- a/browser/components/personal/content/personal-context-menus-data.mjs
++++ b/browser/components/personal/content/personal-context-menus-data.mjs
+@@ -298,6 +298,7 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context_addNote", l10nId: "tab-context-add-note", fallback: "Add Note" },
+       { id: "context_editNote", l10nId: "tab-context-edit-note", fallback: "Edit Note" },
+       { id: "context_moveTabOptions", l10nId: "tab-context-move-tabs", fallback: "Move Tab", args: {"tabCount": 1} },
++      { id: "context_shareTab", l10nId: "tab-context-share-url", fallback: "Share" },
+       { id: "context_moveToStart", l10nId: "move-to-start", fallback: "Move to Start" },
+       { id: "context_moveToEnd", l10nId: "move-to-end", fallback: "Move to End" },
+       { id: "context_openTabInWindow", l10nId: "move-to-new-window", fallback: "Move to New Window" },
+@@ -351,7 +352,6 @@ export const CONTEXT_MENU_GROUPS = [
+     l10nId: "personal-context-menus-group-sidebar",
+     items: [
+       { id: "sidebar-context-menu-manage-extension", l10nId: "sidebar-context-menu-manage-extension", fallback: "Manage extension" },
+-      { id: "sidebar-context-menu-remove-extension2", l10nId: "sidebar-context-menu-remove-extension2", fallback: "Remove from NimbusFox" },
+       { id: "sidebar-context-menu-report-extension", l10nId: "sidebar-context-menu-report-extension", fallback: "Report extension" },
+       { id: "sidebar-context-menu-unpin-extension", l10nId: "sidebar-context-menu-unpin-extension", fallback: "Remove from Sidebar" },
+       { id: "sidebar-context-menu-hide-sidebar", l10nId: "sidebar-context-menu-hide-sidebar", fallback: "Hide Sidebar" },
+diff --git a/browser/components/personal/content/personal-page-color-scheme.mjs b/browser/components/personal/content/personal-page-color-scheme.mjs
+new file mode 100644
+index 000000000000..62419bb2c7ef
+--- /dev/null
++++ b/browser/components/personal/content/personal-page-color-scheme.mjs
+@@ -0,0 +1,145 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++const PREF_CONTENT_OVERRIDE =
++  "layout.css.prefers-color-scheme.content-override";
++const PREF_WEBSITE_APPEARANCE = "browser.personal.websiteAppearance";
++const SITE_LIKE_ABOUT_PAGES = new Set(["blank", "srcdoc", "reader"]);
++
++export class PersonalPageColorScheme {
++  constructor(win) {
++    this.win = win;
++    this.gBrowser = win.gBrowser;
++    this._darkQuery = win.matchMedia("(prefers-color-scheme: dark)");
++    this._observer = () => this.applyAll();
++    this._progressListener = {
++      onLocationChange: (browser, webProgress, request, location) => {
++        if (webProgress?.isTopLevel) {
++          this.applyBrowser(browser, location);
++        }
++      },
++    };
++    this._onMatchMediaChange = () => this.applyAll();
++    this._onTabRestored = event => {
++      this.applyBrowser(event.target?.linkedBrowser);
++    };
++    this._onUnload = () => this.destroy();
++    this.#init();
++  }
++
++  #init() {
++    this.win.addEventListener("unload", this._onUnload, { once: true });
++    this._darkQuery.addEventListener("change", this._onMatchMediaChange);
++    Services.prefs.addObserver(PREF_CONTENT_OVERRIDE, this._observer);
++    Services.prefs.addObserver(PREF_WEBSITE_APPEARANCE, this._observer);
++    this.gBrowser?.addTabsProgressListener?.(this._progressListener);
++    this.gBrowser?.tabContainer?.addEventListener(
++      "SSTabRestored",
++      this._onTabRestored
++    );
++    this.applyAll();
++  }
++
++  destroy() {
++    this.win.removeEventListener("unload", this._onUnload);
++    this._darkQuery.removeEventListener("change", this._onMatchMediaChange);
++    try {
++      Services.prefs.removeObserver(PREF_CONTENT_OVERRIDE, this._observer);
++      Services.prefs.removeObserver(PREF_WEBSITE_APPEARANCE, this._observer);
++    } catch (error) {
++      // Ignore observer cleanup failure.
++    }
++    this.gBrowser?.removeTabsProgressListener?.(this._progressListener);
++    this.gBrowser?.tabContainer?.removeEventListener(
++      "SSTabRestored",
++      this._onTabRestored
++    );
++  }
++
++  get browserScheme() {
++    let override = 2;
++    try {
++      override = Services.prefs.getIntPref(PREF_CONTENT_OVERRIDE, 2);
++    } catch (error) {
++      override = 2;
++    }
++    if (override === 0) {
++      return "dark";
++    }
++    if (override === 1) {
++      return "light";
++    }
++    return this._darkQuery.matches ? "dark" : "light";
++  }
++
++  get websiteScheme() {
++    let value = "inherit";
++    try {
++      value = Services.prefs.getStringPref(PREF_WEBSITE_APPEARANCE, "inherit");
++    } catch (error) {
++      value = "inherit";
++    }
++    if (value === "light" || value === "dark") {
++      return value;
++    }
++    return this.browserScheme;
++  }
++
++  _isBuiltInPage(uri) {
++    if (!uri || uri.scheme !== "about") {
++      return false;
++    }
++    let name = uri.spec.slice("about:".length).split(/[?#]/, 1)[0];
++    return !SITE_LIKE_ABOUT_PAGES.has(name);
++  }
++
++  applyBrowser(browser, uri = null) {
++    if (!browser) {
++      return;
++    }
++    let bc = browser.browsingContext;
++    if (!bc || bc.isDiscarded) {
++      return;
++    }
++    let targetUri = uri || browser.currentURI;
++    let scheme = this._isBuiltInPage(targetUri)
++      ? this.browserScheme
++      : this.websiteScheme;
++    try {
++      if (bc.prefersColorSchemeOverride !== scheme) {
++        bc.prefersColorSchemeOverride = scheme;
++      }
++    } catch (error) {
++      // Ignore closed or non-top browsing contexts.
++    }
++  }
++
++  applyAll() {
++    if (this.win.closed) {
++      return;
++    }
++    for (let browser of this.gBrowser?.browsers || []) {
++      this.applyBrowser(browser);
++    }
++  }
++}
++
++function initPersonalPageColorScheme() {
++  if (
++    window.PersonalPageColorScheme ||
++    window.closed ||
++    !window.gBrowser
++  ) {
++    return;
++  }
++  window.PersonalPageColorScheme = new PersonalPageColorScheme(window);
++}
++
++if (document.readyState === "complete") {
++  initPersonalPageColorScheme();
++} else {
++  window.addEventListener("load", initPersonalPageColorScheme, {
++    once: true,
++  });
++}
+diff --git a/browser/components/personal/content/personal-sync-prefs.mjs b/browser/components/personal/content/personal-sync-prefs.mjs
+index 6ac024c0a543..8c6073dc218c 100644
+--- a/browser/components/personal/content/personal-sync-prefs.mjs
++++ b/browser/components/personal/content/personal-sync-prefs.mjs
+@@ -118,6 +118,7 @@ const PERSONAL_SYNCABLE_PREFS = new Set([
+   "browser.personal.tabs.suspend.restoreScroll",
+   "browser.personal.tabs.suspend.timeoutSeconds",
+   "browser.personal.ui.fontSize",
++  "browser.personal.websiteAppearance",
+ ]);
+ 
+ const EXCLUDED_PREFS = new Set([
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 69b98c4bed03..1980f9f79ac1 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -53,6 +53,7 @@ browser.jar:
+   content/browser/personal/personal-context-menus-data.mjs (content/personal-context-menus-data.mjs)
+   content/browser/personal/personal-context-menus.mjs      (content/personal-context-menus.mjs)
+   content/browser/personal/personal-context-menus.css      (content/personal-context-menus.css)
++  content/browser/personal/personal-page-color-scheme.mjs  (content/personal-page-color-scheme.mjs)
+   content/browser/personal/personal-ui-font.css            (content/personal-ui-font.css)
+   content/browser/personal/personal-default-browser.mjs    (content/personal-default-browser.mjs)
+   content/browser/personal/personal-default-browser.css    (content/personal-default-browser.css)
+diff --git a/browser/components/preferences/config/appearance.mjs b/browser/components/preferences/config/appearance.mjs
+index fde14df000c6..835177e4d8fa 100644
+--- a/browser/components/preferences/config/appearance.mjs
++++ b/browser/components/preferences/config/appearance.mjs
+@@ -265,7 +265,7 @@ Preferences.addSetting({
+ 
+ SettingGroupManager.registerGroups({
+   appearance: {
+-    l10nId: "appearance-group2",
++    l10nId: "personal-browser-color-scheme-group",
+     iconSrc: "chrome://global/skin/icons/defaultFavicon.svg",
+     headingLevel: 2,
+     items: [
+@@ -283,7 +283,7 @@ SettingGroupManager.registerGroups({
+         options: [
+           {
+             value: "auto",
+-            l10nId: "preferences-web-appearance-choice-auto3",
++            l10nId: "personal-browser-color-scheme-auto",
+             controlAttrs: {
+               id: "preferences-web-appearance-choice-auto",
+               class: "setting-chooser-item",
+@@ -293,7 +293,7 @@ SettingGroupManager.registerGroups({
+           },
+           {
+             value: "light",
+-            l10nId: "preferences-web-appearance-choice-light2",
++            l10nId: "personal-browser-color-scheme-light",
+             controlAttrs: {
+               id: "preferences-web-appearance-choice-light",
+               class: "setting-chooser-item",
+@@ -303,7 +303,7 @@ SettingGroupManager.registerGroups({
+           },
+           {
+             value: "dark",
+-            l10nId: "preferences-web-appearance-choice-dark2",
++            l10nId: "personal-browser-color-scheme-dark",
+             controlAttrs: {
+               id: "preferences-web-appearance-choice-dark",
+               class: "setting-chooser-item",
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index cf6bc5d26f50..86d0fcf4c77c 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -87,8 +87,16 @@ const TAB_MIN_WIDTH_NO_SHRINK = 225;
+ const TAB_MIN_WIDTH_MIN = 50;
+ const TAB_MIN_WIDTH_MAX = 225;
+ 
++const PREF_WEBSITE_APPEARANCE = "browser.personal.websiteAppearance";
++const WEBSITE_APPEARANCE_VALUES = new Set(["inherit", "light", "dark"]);
++
++function normalizeWebsiteAppearance(value) {
++  return WEBSITE_APPEARANCE_VALUES.has(value) ? value : "inherit";
++}
++
+ Preferences.addAll([
+   { id: "browser.personal.tabs.style", type: "string" },
++  { id: PREF_WEBSITE_APPEARANCE, type: "string" },
+   { id: "browser.personal.tabs.protectPinned", type: "bool" },
+   { id: "browser.personal.tabs.alwaysShowCloseButtons", type: "bool" },
+   { id: PREF_TAB_SUSPEND_ENABLED, type: "bool" },
+@@ -146,6 +154,17 @@ Preferences.addSetting({
+   pref: "browser.personal.tabs.style",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxWebsiteAppearance",
++  pref: PREF_WEBSITE_APPEARANCE,
++  get(value) {
++    return normalizeWebsiteAppearance(value);
++  },
++  set(value) {
++    return normalizeWebsiteAppearance(value);
++  },
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabInsertAfterCurrent",
+   pref: "browser.tabs.insertAfterCurrent",
+@@ -482,6 +501,31 @@ Preferences.addSetting({
+ });
+ 
+ SettingGroupManager.registerGroups({
++  nimbusFoxWebsiteAppearance: {
++    l10nId: "personal-nimbusfox-website-appearance-group",
++    headingLevel: 2,
++    items: [
++      {
++        id: "nimbusFoxWebsiteAppearance",
++        l10nId: "personal-nimbusfox-website-appearance-radio-group",
++        control: "moz-radio-group",
++        options: [
++          {
++            value: "inherit",
++            l10nId: "personal-nimbusfox-website-appearance-inherit",
++          },
++          {
++            value: "light",
++            l10nId: "personal-nimbusfox-website-appearance-light",
++          },
++          {
++            value: "dark",
++            l10nId: "personal-nimbusfox-website-appearance-dark",
++          },
++        ],
++      },
++    ],
++  },
+   nimbusFoxTabs: {
+     l10nId: "personal-nimbusfox-tabs-group",
+     headingLevel: 2,
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index 04dba8883593..86525f927e9c 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -388,6 +388,7 @@ const CONFIG_PANES = Object.freeze({
+     l10nId: "personal-nimbusfox-settings-header",
+     iconSrc: "chrome://global/skin/icons/settings.svg",
+     groupIds: [
++      "nimbusFoxWebsiteAppearance",
+       "nimbusFoxTabs",
+       "nimbusFoxTabBehavior",
+       "nimbusFoxNewTab",
+diff --git a/browser/components/sharing/SharingUtils.sys.mjs b/browser/components/sharing/SharingUtils.sys.mjs
+index f5f3ed5c393a..7c2909c5b2f3 100644
+--- a/browser/components/sharing/SharingUtils.sys.mjs
++++ b/browser/components/sharing/SharingUtils.sys.mjs
+@@ -115,6 +115,9 @@ class SharingUtilsCls {
+ 
+     document.l10n.setAttributes(menu, l10nID);
+     menu.classList.add("share-tab-url-item");
++    if (parentMenu.id == "tabContextMenu") {
++      menu.id = "context_shareTab";
++    }
+ 
+     parentMenu.insertBefore(menu, insertAfterEl.nextSibling);
+     return menu;
+@@ -311,18 +314,6 @@ class SharingUtilsCls {
+       menuPopup.appendChild(qrCodeItem);
+     }
+ 
+-    // Windows: native share dialog
+-    if (AppConstants.platform == "win") {
+-      menuPopup.appendChild(document.createXULElement("menuseparator"));
+-      let winShareItem = document.createXULElement("menuitem");
+-      winShareItem.classList.add("share-windows-item");
+-      document.l10n.setAttributes(winShareItem, "menu-share-windows");
+-      if (!shouldEnable || isMultiTab) {
+-        winShareItem.setAttribute("disabled", "true");
+-      }
+-      menuPopup.appendChild(winShareItem);
+-    }
+-
+     if (AppConstants.platform == "macosx") {
+       menuPopup.appendChild(document.createXULElement("menuseparator"));
+       let macPickerItem = document.createXULElement("menuitem");
+@@ -348,8 +339,6 @@ class SharingUtilsCls {
+       this.showQRCode(node);
+     } else if (target.classList.contains("share-copy-link")) {
+       this.copyLink(node);
+-    } else if (target.classList.contains("share-windows-item")) {
+-      this.shareOnWindows(node);
+     } else if (target.classList.contains("share-mac-picker-item")) {
+       this.shareOnMacPicker(node);
+     }
+@@ -424,15 +413,6 @@ class SharingUtilsCls {
+     );
+   }
+ 
+-  shareOnWindows(node) {
+-    let { urlToShare, titleToShare } = this.getLinkToShare(node);
+-    if (!urlToShare) {
+-      return;
+-    }
+-
+-    lazy.WindowsUIUtils.shareUrl(urlToShare, titleToShare);
+-  }
+-
+   sendEmail(node) {
+     let { urlToShare, titleToShare } = this.getLinkToShare(node);
+     if (!urlToShare) {
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index b94fa49dc6bf..9c0aa1a0d4c5 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -122,6 +122,29 @@ personal-preferences-topbar-font =
+ personal-nimbusfox-settings-title = { -brand-short-name } settings
+ personal-nimbusfox-settings-header =
+     .heading = { -brand-short-name } settings
++personal-browser-color-scheme-group =
++    .label = Browser color scheme
++    .description = Choose a light or dark scheme for NimbusFox built-in pages such as settings, add-ons, and New Tab. System follows the active browser theme.
++personal-browser-color-scheme-auto =
++    .label = System
++    .title = Follow the active browser theme or system color scheme.
++personal-browser-color-scheme-light =
++    .label = Light
++    .title = Use a light scheme for built-in browser pages.
++personal-browser-color-scheme-dark =
++    .label = Dark
++    .title = Use a dark scheme for built-in browser pages.
++personal-nimbusfox-website-appearance-group =
++    .label = Website appearance
++    .description = Choose the color scheme that websites receive. Inherit follows the browser color scheme, including the active theme.
++personal-nimbusfox-website-appearance-radio-group =
++    .aria-label = Website appearance
++personal-nimbusfox-website-appearance-inherit =
++    .label = Inherit browser color scheme
++personal-nimbusfox-website-appearance-light =
++    .label = Light
++personal-nimbusfox-website-appearance-dark =
++    .label = Dark
+ personal-nimbusfox-tabs-group =
+     .label = Tabs
+     .description = Shape and appearance of tabs. Changes apply immediately.
+diff --git a/toolkit/mozapps/extensions/content/aboutaddons.mjs b/toolkit/mozapps/extensions/content/aboutaddons.mjs
+index db68072265e3..172562cc22d8 100644
+--- a/toolkit/mozapps/extensions/content/aboutaddons.mjs
++++ b/toolkit/mozapps/extensions/content/aboutaddons.mjs
+@@ -6,7 +6,11 @@ import { openAbuseReport } from "./abuse-reports.mjs";
+ import {
+   AddonManagerListenerHandler,
+   PREF_UI_LASTCATEGORY,
++  UPDATES_RECENT_TIMESPAN,
++  checkForUpdates,
++  getUpdateInstall,
+   isAddonOptionsUIAllowed,
++  isManualUpdate,
+   isPending,
+ } from "./aboutaddons-utils.mjs";
+ import { gViewController, loadView } from "./view-controller.mjs";
+@@ -157,6 +161,49 @@ gViewController.defineView("detail", async param => {
+   return card;
+ });
+ 
++gViewController.defineView("updates", async param => {
++  let list = document.createElement("addon-list");
++  list.type = "all";
++  if (param == "available") {
++    list.setSections([
++      {
++        headingId: "available-updates-heading",
++        filterFn: addon => {
++          // Filter the addons visible in the updates view using the same
++          // criteria that is being used to compute the counter on the
++          // available updates category button badge (updateAvailableCount).
++          const install = getUpdateInstall(addon);
++          return install && isManualUpdate(install);
++        },
++      },
++    ]);
++    list.listenForUpdates();
++  } else if (param == "recent") {
++    list.sortByFn = (a, b) => {
++      if (a.updateDate > b.updateDate) {
++        return -1;
++      }
++      if (a.updateDate < b.updateDate) {
++        return 1;
++      }
++      return 0;
++    };
++    let updateLimit = new Date() - UPDATES_RECENT_TIMESPAN;
++    list.setSections([
++      {
++        headingId: "recent-updates-heading",
++        filterFn: addon =>
++          !addon.hidden && addon.updateDate && addon.updateDate > updateLimit,
++      },
++    ]);
++  } else {
++    throw new Error(`Unknown updates view ${param}`);
++  }
++
++  await list.render();
++  return list;
++});
++
+ gViewController.defineView("discover", async () => {
+   let discopane = document.createElement("discovery-pane");
+   discopane.render();
+@@ -183,6 +230,7 @@ window.loadView = loadView;
+ window.gViewController = gViewController;
+ window.openAbuseReport = openAbuseReport;
+ window.getL10nIdMapping = getL10nIdMapping;
++window.checkForUpdates = checkForUpdates;
+ 
+ /**
+  * Called when about:addons is loaded.
+@@ -208,33 +256,19 @@ async function initialize() {
+   // browser.js may call loadView here if it expects an EM-loaded notification
+   gViewController.notifyEMLoaded();
+ 
+-  const isRemovedUpdatesView = view => {
+-    try {
+-      return (
+-        typeof view?.view === "string" &&
+-        view.view.startsWith("addons://updates/")
+-      );
+-    } catch (e) {
+-      return false;
+-    }
+-  };
+-
+   // Select an initial view if no listener has set one so far
+   if (!gViewController.currentViewId) {
+-    if (history.state && !isRemovedUpdatesView(history.state)) {
++    if (history.state) {
+       // If there is a history state to restore then use that
+       await gViewController.renderState(history.state);
+     } else {
+       // Fallback to the last category or first valid category view otherwise.
+-      let lastView = Services.prefs.getStringPref(
+-        PREF_UI_LASTCATEGORY,
+-        gViewController.defaultViewId
++      await gViewController.loadView(
++        Services.prefs.getStringPref(
++          PREF_UI_LASTCATEGORY,
++          gViewController.defaultViewId
++        )
+       );
+-      if (lastView.startsWith("addons://updates/")) {
+-        lastView = gViewController.defaultViewId;
+-        Services.prefs.setStringPref(PREF_UI_LASTCATEGORY, lastView);
+-      }
+-      await gViewController.loadView(lastView);
+     }
+   }
+ }
+diff --git a/toolkit/mozapps/extensions/content/components/addon-card.mjs b/toolkit/mozapps/extensions/content/components/addon-card.mjs
+index 2c213c532d9f..175d582d003d 100644
+--- a/toolkit/mozapps/extensions/content/components/addon-card.mjs
++++ b/toolkit/mozapps/extensions/content/components/addon-card.mjs
+@@ -6,10 +6,15 @@
+ import { openAbuseReport } from "../abuse-reports.mjs";
+ import {
+   AboutAddonsHTMLElement,
++  attachUpdateHandler,
++  checkForUpdate,
++  detachUpdateHandler,
+   getAddonMessageInfo,
+   getOptionsType,
++  getUpdateInstall,
+   hasPermission,
+   isAllowedInPrivateBrowsing,
++  isInState,
+   openOptionsInTab,
+   shouldShowPermissionsPrompt,
+   showPermissionsPrompt,
+@@ -174,6 +179,18 @@ export class AddonCard extends AboutAddonsHTMLElement {
+             class="native-theme-checkbox-list"
+             hidden
+           ></native-theme-colors-checkbox>
++          <moz-message-bar
++            class="update-postponed-bar"
++            data-l10n-id="install-postponed-message2"
++            align="center"
++            hidden
++          >
++            <button
++              slot="actions"
++              action="install-postponed"
++              data-l10n-id="install-postponed-button"
++            ></button>
++          </moz-message-bar>
+           <moz-message-bar class="addon-card-message" align="center" hidden>
+           </moz-message-bar>
+         </moz-card>
+@@ -207,6 +224,17 @@ export class AddonCard extends AboutAddonsHTMLElement {
+     }
+   }
+ 
++  get updateInstall() {
++    return this._updateInstall;
++  }
++
++  set updateInstall(install) {
++    this._updateInstall = install;
++    if (this.children.length) {
++      this.update();
++    }
++  }
++
+   get reloading() {
+     return this.hasAttribute("reloading");
+   }
+@@ -223,6 +251,15 @@ export class AddonCard extends AboutAddonsHTMLElement {
+    */
+   setAddon(addon) {
+     this.addon = addon;
++    let install = getUpdateInstall(addon);
++    if (
++      install &&
++      (isInState(install, "available") || isInState(install, "postponed"))
++    ) {
++      this.updateInstall = install;
++    } else {
++      this.updateInstall = null;
++    }
+     if (this.children.length) {
+       this.render();
+     }
+@@ -292,6 +329,46 @@ export class AddonCard extends AboutAddonsHTMLElement {
+         case "never-activate":
+           addon.userDisabled = true;
+           break;
++        case "update-check": {
++          let { found } = await checkForUpdate(addon);
++          if (!found) {
++            this.sendEvent("no-update");
++          }
++          break;
++        }
++        case "install-postponed": {
++          const { updateInstall } = this;
++          if (updateInstall && isInState(updateInstall, "postponed")) {
++            updateInstall.continuePostponedInstall();
++          }
++          break;
++        }
++        case "install-update":
++          // Make sure that an update handler is attached to the install object
++          // before starting the update installation (otherwise the user would
++          // not be prompted for the new permissions requested if necessary),
++          // and also make sure that a prompt handler attached from a closed
++          // about:addons tab is replaced by the one attached by the currently
++          // active about:addons tab.
++          attachUpdateHandler(this.updateInstall);
++          this.updateInstall.install().then(
++            () => {
++              detachUpdateHandler(this.updateInstall);
++              // The card will update with the new add-on when it gets
++              // installed.
++              this.sendEvent("update-installed");
++            },
++            () => {
++              detachUpdateHandler(this.updateInstall);
++              // Update our state if the install is cancelled.
++              this.update();
++              this.sendEvent("update-cancelled");
++            }
++          );
++          // Clear the install since it will be removed from the global list of
++          // available updates (whether it succeeds or fails).
++          this.updateInstall = null;
++          break;
+         case "contribute":
+           windowRoot.window.openWebLinkIn(addon.contributionURL, "tab");
+           break;
+@@ -376,6 +453,10 @@ export class AddonCard extends AboutAddonsHTMLElement {
+     } else if (e.type == "change") {
+       let { name } = e.target;
+       switch (name) {
++        case "autoupdate": {
++          addon.applyBackgroundUpdates = e.target.value;
++          break;
++        }
+         case "private-browsing": {
+           let policy = WebExtensionPolicy.getByID(addon.id);
+           let extension = policy && policy.extension;
+@@ -422,6 +503,10 @@ export class AddonCard extends AboutAddonsHTMLElement {
+     return this.card.querySelector("panel-list");
+   }
+ 
++  get postponedMessageBar() {
++    return this.card.querySelector(".update-postponed-bar");
++  }
++
+   registerListeners() {
+     this.addEventListener("change", this);
+     this.addEventListener("click", this);
+@@ -499,10 +584,21 @@ export class AddonCard extends AboutAddonsHTMLElement {
+     }
+ 
+     // Set the items in the more options menu.
+-    this.options.update(this, addon);
++    this.options.update(this, addon, this.updateInstall);
+ 
+-    // Hide the more options button if it's empty.
++    // Badge the more options button if there's an update.
+     let moreOptionsButton = card.querySelector(".more-options-button");
++    moreOptionsButton.toggleAttribute(
++      "attention",
++      !!(this.updateInstall && isInState(this.updateInstall, "available"))
++    );
++
++    // Postponed update addon card message bar.
++    const hasPostponedInstall =
++      this.updateInstall && isInState(this.updateInstall, "postponed");
++    this.postponedMessageBar.hidden = !hasPostponedInstall;
++
++    // Hide the more options button if it's empty.
+     moreOptionsButton.hidden = this.options.visibleItems.length === 0;
+ 
+     // Ensure all badges are initially hidden.
+@@ -721,10 +817,20 @@ export class AddonCard extends AboutAddonsHTMLElement {
+    * AddonManager listener events.
+    */
+ 
++  onNewInstall(install) {
++    this.updateInstall = install;
++    this.sendEvent("update-found");
++  }
++
+   onInstallEnded(install) {
+     this.setAddon(install.addon);
+   }
+ 
++  onInstallPostponed(install) {
++    this.updateInstall = install;
++    this.sendEvent("update-postponed");
++  }
++
+   onDisabled() {
+     if (!this.reloading) {
+       this.update();
+diff --git a/toolkit/mozapps/extensions/content/components/addon-details.mjs b/toolkit/mozapps/extensions/content/components/addon-details.mjs
+index ff0615cf87fd..416c53497b22 100644
+--- a/toolkit/mozapps/extensions/content/components/addon-details.mjs
++++ b/toolkit/mozapps/extensions/content/components/addon-details.mjs
+@@ -6,6 +6,7 @@ import {
+   AboutAddonsHTMLElement,
+   formatUTMParams,
+   getOptionsType,
++  getUpdateInstall,
+   hasPermission,
+   isAddonOptionsUIAllowed,
+   isAllowedInPrivateBrowsing,
+@@ -14,6 +15,10 @@ import {
+ import { gViewController } from "../view-controller.mjs";
+ import { shouldShowNativeThemeCheckbox } from "./native-theme-colors-checkbox.mjs";
+ 
++const { AddonManager } = ChromeUtils.importESModule(
++  "resource://gre/modules/AddonManager.sys.mjs"
++);
++
+ const { XPCOMUtils } = ChromeUtils.importESModule(
+   "resource://gre/modules/XPCOMUtils.sys.mjs"
+ );
+@@ -90,6 +95,35 @@ export class AddonDetails extends AboutAddonsHTMLElement {
+             <div class="addon-detail-mlmodel">
+               <addon-mlmodel-details></addon-mlmodel-details>
+             </div>
++            <div
++              class="addon-detail-row addon-detail-row-updates"
++              role="group"
++              data-l10n-id="addon-detail-group-label-updates"
++            >
++              <span data-l10n-id="addon-detail-updates-label"></span>
++              <div class="addon-detail-actions">
++                <button
++                  class="button-link"
++                  data-l10n-id="addon-detail-update-check-label"
++                  action="update-check"
++                  hidden
++                ></button>
++                <label class="radio-container-with-text">
++                  <input type="radio" name="autoupdate" value="1" />
++                  <span
++                    data-l10n-id="addon-detail-updates-radio-default"
++                  ></span>
++                </label>
++                <label class="radio-container-with-text">
++                  <input type="radio" name="autoupdate" value="2" />
++                  <span data-l10n-id="addon-detail-updates-radio-on"></span>
++                </label>
++                <label class="radio-container-with-text">
++                  <input type="radio" name="autoupdate" value="0" />
++                  <span data-l10n-id="addon-detail-updates-radio-off"></span>
++                </label>
++              </div>
++            </div>
+             <div
+               class="addon-detail-row addon-detail-row-has-help addon-detail-row-private-browsing"
+               role="group"
+@@ -325,7 +359,8 @@ export class AddonDetails extends AboutAddonsHTMLElement {
+   }
+ 
+   get releaseNotesUri() {
+-    return this.addon.releaseNotesURI;
++    let { releaseNotesURI } = getUpdateInstall(this.addon) || this.addon;
++    return releaseNotesURI;
+   }
+ 
+   setAddon(addon) {
+@@ -365,6 +400,20 @@ export class AddonDetails extends AboutAddonsHTMLElement {
+     this.tabGroup.hidden = Array.from(tabGroupButtons).every(button => {
+       return button.name == "details" || button.hidden;
+     });
++
++    // Show the update check button if necessary. The button might not exist if
++    // the add-on doesn't support updates.
++    let updateButton = this.querySelector('[action="update-check"]');
++    if (updateButton) {
++      updateButton.hidden =
++        this.addon.updateInstall || AddonManager.shouldAutoUpdate(this.addon);
++    }
++
++    // Set the value for auto updates.
++    let inputs = this.querySelectorAll(".addon-detail-row-updates input");
++    for (let input of inputs) {
++      input.checked = input.value == addon.applyBackgroundUpdates;
++    }
+   }
+ 
+   renderDescription(addon) {
+@@ -457,6 +506,9 @@ export class AddonDetails extends AboutAddonsHTMLElement {
+     this.renderDescription(addon);
+     this.querySelector(".addon-detail-contribute").hidden =
+       !addon.contributionURL;
++    this.querySelector(".addon-detail-row-updates").hidden =
++      !hasPermission(addon, "upgrade") ||
++      addon.isApplyBackgroundUpdatesControlledByPolicies;
+ 
+     if (addon.type != "extension") {
+       // Don't show any private browsing related section for non-extension
+diff --git a/toolkit/mozapps/extensions/content/components/addon-options.mjs b/toolkit/mozapps/extensions/content/components/addon-options.mjs
+index 487f2f4f64d8..3bf202a6ca6c 100644
+--- a/toolkit/mozapps/extensions/content/components/addon-options.mjs
++++ b/toolkit/mozapps/extensions/content/components/addon-options.mjs
+@@ -19,6 +19,11 @@ export class AddonOptions extends AboutAddonsHTMLElement {
+             data-l10n-id="remove-addon-button"
+             action="remove"
+           ></panel-item>
++          <panel-item
++            data-l10n-id="install-update-button"
++            action="install-update"
++            badged
++          ></panel-item>
+           <panel-item
+             data-l10n-id="preferences-addon-button"
+             action="preferences"
+@@ -90,7 +95,7 @@ export class AddonOptions extends AboutAddonsHTMLElement {
+     this.querySelector("panel-list").id = this.panelListId;
+   }
+ 
+-  setElementState(el, card, addon) {
++  setElementState(el, card, addon, updateInstall) {
+     switch (el.getAttribute("action")) {
+       case "remove":
+         if (hasPermission(addon, "uninstall")) {
+@@ -125,6 +130,9 @@ export class AddonOptions extends AboutAddonsHTMLElement {
+       case "report":
+         el.hidden = !isAbuseReportSupported(addon);
+         break;
++      case "install-update":
++        el.hidden = !updateInstall;
++        break;
+       case "expand":
+         el.hidden = card.expanded;
+         break;
+@@ -141,9 +149,9 @@ export class AddonOptions extends AboutAddonsHTMLElement {
+     }
+   }
+ 
+-  update(card, addon) {
++  update(card, addon, updateInstall) {
+     for (let el of this.items) {
+-      this.setElementState(el, card, addon);
++      this.setElementState(el, card, addon, updateInstall);
+     }
+ 
+     // Update the separators visibility based on the updated visibility
+diff --git a/toolkit/mozapps/extensions/content/components/addon-page-header.mjs b/toolkit/mozapps/extensions/content/components/addon-page-header.mjs
+index 311dc1bd8404..197df877832a 100644
+--- a/toolkit/mozapps/extensions/content/components/addon-page-header.mjs
++++ b/toolkit/mozapps/extensions/content/components/addon-page-header.mjs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ import { AboutAddonsHTMLElement } from "../aboutaddons-utils.mjs";
++import { gViewController } from "../view-controller.mjs";
+ 
+ class AddonPageHeader extends AboutAddonsHTMLElement {
+   static get markup() {
+@@ -89,8 +90,7 @@ class AddonPageHeader extends AboutAddonsHTMLElement {
+ 
+     this.heading.hidden = viewType === "detail";
+     this.backButton.hidden = viewType !== "detail" && viewType !== "shortcuts";
+-
+-    this.backButton.disabled = !history.state?.previousView;
++    this.backButton.disabled = false;
+ 
+     if (viewType !== "detail") {
+       document.l10n.setAttributes(this.heading, `${viewType}-heading`);
+@@ -101,7 +101,11 @@ class AddonPageHeader extends AboutAddonsHTMLElement {
+     if (e.type === "click") {
+       switch (e.target) {
+         case this.backButton:
+-          window.history.back();
++          if (history.state?.previousView) {
++            window.history.back();
++          } else {
++            gViewController.loadView("addons://list/extension", true);
++          }
+           break;
+       }
+     } else if (e.target == document && e.type == "view-selected") {
+diff --git a/toolkit/mozapps/extensions/content/components/addon-page-options.mjs b/toolkit/mozapps/extensions/content/components/addon-page-options.mjs
+index 03c4c302bc2a..e8c7d6de67b3 100644
+--- a/toolkit/mozapps/extensions/content/components/addon-page-options.mjs
++++ b/toolkit/mozapps/extensions/content/components/addon-page-options.mjs
+@@ -4,10 +4,15 @@
+ 
+ import {
+   AboutAddonsHTMLElement,
++  AddonManagerListenerHandler,
++  checkForUpdates,
+   installAddonsFromFilePicker,
+ } from "../aboutaddons-utils.mjs";
+ import { gViewController } from "../view-controller.mjs";
+ 
++const { AddonManager } = ChromeUtils.importESModule(
++  "resource://gre/modules/AddonManager.sys.mjs"
++);
+ const { XPCOMUtils } = ChromeUtils.importESModule(
+   "resource://gre/modules/XPCOMUtils.sys.mjs"
+ );
+@@ -30,6 +35,17 @@ class AddonPageOptions extends AboutAddonsHTMLElement {
+     return `
+       <template>
+         <panel-list>
++          <panel-item
++            action="check-for-updates"
++            data-l10n-id="addon-updates-check-for-updates"
++            data-l10n-attrs="accesskey"
++          ></panel-item>
++          <panel-item
++            action="view-recent-updates"
++            data-l10n-id="addon-updates-view-updates"
++            data-l10n-attrs="accesskey"
++          ></panel-item>
++          <hr />
+           <panel-item
+             action="install-from-file"
+             data-l10n-id="addon-install-from-file"
+@@ -41,6 +57,17 @@ class AddonPageOptions extends AboutAddonsHTMLElement {
+             data-l10n-attrs="accesskey"
+           ></panel-item>
+           <hr />
++          <panel-item
++            action="set-update-automatically"
++            data-l10n-id="addon-updates-update-addons-automatically"
++            data-l10n-attrs="accesskey"
++            type="checkbox"
++          ></panel-item>
++          <panel-item
++            action="reset-update-states"
++            data-l10n-attrs="accesskey"
++          ></panel-item>
++          <hr />
+           <panel-item
+             action="manage-shortcuts"
+             data-l10n-id="addon-manage-extensions-shortcuts"
+@@ -57,11 +84,13 @@ class AddonPageOptions extends AboutAddonsHTMLElement {
+     }
+     this.addEventListener("click", this);
+     this.panel.addEventListener("showing", this);
++    AddonManagerListenerHandler.addListener(this);
+   }
+ 
+   disconnectedCallback() {
+     this.removeEventListener("click", this);
+     this.panel.removeEventListener("showing", this);
++    AddonManagerListenerHandler.removeListener(this);
+   }
+ 
+   toggle(...args) {
+@@ -83,6 +112,11 @@ class AddonPageOptions extends AboutAddonsHTMLElement {
+     // more-options moz-button menuId attribute to wire the two together.
+     this.panel.id = this.panelListId;
+     this.installFromFile = this.querySelector('[action="install-from-file"]');
++    this.toggleUpdatesEl = this.querySelector(
++      '[action="set-update-automatically"]'
++    );
++    this.resetUpdatesEl = this.querySelector('[action="reset-update-states"]');
++    this.onUpdateModeChanged();
+   }
+ 
+   async handleEvent(e) {
+@@ -106,6 +140,12 @@ class AddonPageOptions extends AboutAddonsHTMLElement {
+ 
+   async onClick(e) {
+     switch (e.target.getAttribute("action")) {
++      case "check-for-updates":
++        await this.checkForUpdates();
++        break;
++      case "view-recent-updates":
++        gViewController.loadView("updates/recent");
++        break;
+       case "install-from-file":
+         if (lazy.XPINSTALL_ENABLED) {
+           installAddonsFromFilePicker();
+@@ -114,12 +154,32 @@ class AddonPageOptions extends AboutAddonsHTMLElement {
+       case "debug-addons":
+         this.openAboutDebugging();
+         break;
++      case "set-update-automatically":
++        await this.toggleAutomaticUpdates();
++        break;
++      case "reset-update-states":
++        await this.resetAutomaticUpdates();
++        break;
+       case "manage-shortcuts":
+         gViewController.loadView("shortcuts/shortcuts");
+         break;
+     }
+   }
+ 
++  async checkForUpdates() {
++    let message = document.getElementById("updates-message");
++    message.state = "updating";
++    message.hidden = false;
++    let { installed, pending } = await checkForUpdates();
++    if (pending > 0) {
++      message.state = "manual-updates-found";
++    } else if (installed > 0) {
++      message.state = "installed";
++    } else {
++      message.state = "none-found";
++    }
++  }
++
+   openAboutDebugging() {
+     let mainWindow = window.windowRoot.window;
+     if ("switchToTabHavingURI" in mainWindow) {
+@@ -134,5 +194,44 @@ class AddonPageOptions extends AboutAddonsHTMLElement {
+       );
+     }
+   }
++
++  automaticUpdatesEnabled() {
++    return AddonManager.updateEnabled && AddonManager.autoUpdateDefault;
++  }
++
++  toggleAutomaticUpdates() {
++    if (!this.automaticUpdatesEnabled()) {
++      // One or both of the prefs is false, i.e. the checkbox is not
++      // checked. Now toggle both to true. If the user wants us to
++      // auto-update add-ons, we also need to auto-check for updates.
++      AddonManager.updateEnabled = true;
++      AddonManager.autoUpdateDefault = true;
++    } else {
++      // Both prefs are true, i.e. the checkbox is checked.
++      // Toggle the auto pref to false, but don't touch the enabled check.
++      AddonManager.autoUpdateDefault = false;
++    }
++  }
++
++  async resetAutomaticUpdates() {
++    let addons = await AddonManager.getAllAddons();
++    for (let addon of addons) {
++      if ("applyBackgroundUpdates" in addon) {
++        addon.applyBackgroundUpdates = AddonManager.AUTOUPDATE_DEFAULT;
++      }
++    }
++  }
++
++  /**
++   * AddonManager listener events.
++   */
++
++  onUpdateModeChanged() {
++    let updatesEnabled = this.automaticUpdatesEnabled();
++    this.toggleUpdatesEl.checked = updatesEnabled;
++    let resetType = updatesEnabled ? "automatic" : "manual";
++    let resetStringId = `addon-updates-reset-updates-to-${resetType}`;
++    document.l10n.setAttributes(this.resetUpdatesEl, resetStringId);
++  }
+ }
+ customElements.define("addon-page-options", AddonPageOptions);
+diff --git a/toolkit/mozapps/extensions/content/components/categories-box.mjs b/toolkit/mozapps/extensions/content/components/categories-box.mjs
+index 6c1ea570d82a..9633f742f557 100644
+--- a/toolkit/mozapps/extensions/content/components/categories-box.mjs
++++ b/toolkit/mozapps/extensions/content/components/categories-box.mjs
+@@ -2,13 +2,19 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+-import { html, repeat } from "chrome://global/content/vendor/lit.all.mjs";
++import {
++  html,
++  repeat,
++  nothing,
++} from "chrome://global/content/vendor/lit.all.mjs";
+ import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://global/content/elements/moz-page-nav.mjs";
+ import {
+   AddonManagerListenerHandler,
++  getUpdateInstall,
+   isDiscoverEnabled,
++  isManualUpdate,
+   openAboutSettingsInTab,
+   PREF_UI_LASTCATEGORY,
+ } from "../aboutaddons-utils.mjs";
+@@ -93,6 +99,25 @@ const CATEGORIES = [
+     titleL10nId: "addon-category-mlmodel-title",
+     defaultHidden: true,
+   },
++  {
++    name: "available-updates",
++    viewId: "addons://updates/available",
++    iconSrc: "chrome://mozapps/skin/extensions/category-available.svg",
++    l10nId: "addon-category-available-updates",
++    titleL10nId: "addon-category-available-updates-title",
++    defaultHidden: true,
++  },
++  {
++    name: "recent-updates",
++    viewId: "addons://updates/recent",
++    iconSrc: "chrome://mozapps/skin/extensions/category-recent.svg",
++    l10nId: "addon-category-recent-updates",
++    titleL10nId: "addon-category-recent-updates-title",
++    // AddonManager.hasAddonType returns false for this, so #updateHiddenCategories
++    // never processes it. It is unhidden only via about:addons page gear-menu
++    // "View Recent Updates" action or pref-restored last view).
++    defaultHidden: true,
++  },
+ ];
+ 
+ const VIEW_ID_TO_NAME = new Map(CATEGORIES.map(c => [c.viewId, c.name]));
+@@ -100,6 +125,7 @@ const NAME_TO_VIEW_ID = new Map(CATEGORIES.map(c => [c.name, c.viewId]));
+ 
+ class CategoriesBox extends MozLitElement {
+   static properties = {
++    _availableUpdatesCount: { state: true },
+     _currentView: { state: true },
+     _hiddenCategories: { state: true },
+   };
+@@ -111,6 +137,7 @@ class CategoriesBox extends MozLitElement {
+   constructor() {
+     super();
+     this._hiddenCategories = this.#recomputeInitialHiddenCategories();
++    this._availableUpdatesCount = 0;
+     // This will resolve when the initial category states have been set from
+     // our cached prefs. This is intended for use in testing to verify that we
+     // are caching the previous state.
+@@ -134,7 +161,7 @@ class CategoriesBox extends MozLitElement {
+   }
+ 
+   /**
+-   * Initialize sidebar by recomputing the hidden categories,
++   * Initialize sidebar by recomputing the hidden category and the available updates counter,
+    * called from aboutaddons.mjs initialize helper function as part of the about:addons page
+    * initialization.
+    *
+@@ -144,6 +171,7 @@ class CategoriesBox extends MozLitElement {
+   async initialize() {
+     this._hiddenCategories = this.#recomputeInitialHiddenCategories();
+     let waitForHiddenUpdated = this.#asyncHiddenCategoriesUpdate();
++    this.#updateAvailableCount();
+     await this.updateComplete;
+     this.deferredRendered.resolve();
+     await waitForHiddenUpdated;
+@@ -172,6 +200,18 @@ class CategoriesBox extends MozLitElement {
+ 
+   // AddonManagerListenerHandler methods.
+ 
++  onNewInstall() {
++    this.#updateAvailableCount();
++  }
++
++  onInstallPostponed() {
++    this.#updateAvailableCount();
++  }
++
++  onInstallCancelled() {
++    this.#updateAvailableCount();
++  }
++
+   onInstallStarted(install) {
+     this.onInstalled(install);
+   }
+@@ -184,6 +224,7 @@ class CategoriesBox extends MozLitElement {
+       this._hiddenCategories = hidden;
+       this.#setShouldHideCategory(name, false);
+     }
++    this.#updateAvailableCount();
+   }
+ 
+   // LitElement rendering methods.
+@@ -235,19 +276,63 @@ class CategoriesBox extends MozLitElement {
+ 
+   // Private methods.
+ 
++  #isBadgedCategory(category) {
++    return (
++      category.name === "available-updates" && this._availableUpdatesCount > 0
++    );
++  }
++
++  #categoryButtonBadgeTemplate(category) {
++    if (!this.#isBadgedCategory(category)) {
++      return nothing;
++    }
++    const badgeCount = this._availableUpdatesCount;
++    return html`<span class="category-badge">${badgeCount}</span>`;
++  }
++
+   #categoryButtonTemplate(category) {
+     return html`<moz-page-nav-button
+       id="category-${category.name}"
+       view=${category.name}
+       ?hidden=${this._hiddenCategories.has(category.name)}
++      ?badged-category=${this.#isBadgedCategory(category)}
+       iconsrc=${category.iconSrc}
+       @keydown=${this.#handleButtonKeyDown}
+       data-l10n-id=${category.titleL10nId}
+     >
+       <span data-l10n-id=${category.l10nId}></span>
++      ${this.#categoryButtonBadgeTemplate(category)}
+     </moz-page-nav-button>`;
+   }
+ 
++  async #updateAvailableCount() {
++    // Note: This list includes new installs and updates, potentially multiple
++    // for the same add-on (because they are not cleaned up - bug 2007749).
++    let installs = await AddonManager.getAllInstalls();
++    let addonIdsWithUpdate = new Set();
++    for (const install of installs) {
++      if (isManualUpdate(install) && install.existingAddon) {
++        const addon = await AddonManager.getAddonByID(install.existingAddon.id);
++        if (
++          addon &&
++          getUpdateInstall(addon) === install &&
++          Services.vc.compare(install.version, addon.version) > 0
++        ) {
++          addonIdsWithUpdate.add(addon.id);
++        }
++      }
++    }
++    const count = addonIdsWithUpdate.size;
++    const hidden = new Set(this._hiddenCategories);
++    if (count === 0 && this._currentView !== "available-updates") {
++      hidden.add("available-updates");
++    } else {
++      hidden.delete("available-updates");
++    }
++    this._hiddenCategories = hidden;
++    this._availableUpdatesCount = count;
++  }
++
+   #selectByViewId(viewId) {
+     const name = VIEW_ID_TO_NAME.get(viewId);
+     if (name) {
