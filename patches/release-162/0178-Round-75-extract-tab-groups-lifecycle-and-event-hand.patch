@@ -1,0 +1,2418 @@
+From 94e2f54b65c302d37129e756a09804b9ff271a09 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 18:58:12 +0300
+Subject: [PATCH 178/178] Round 75: extract tab-groups lifecycle and event
+ handling base
+
+Move init, pref/locale observers, group normalization, listener wiring, tab/group event handlers, adopt/close helpers and move overrides into PersonalTabGroupsLifecycleBase. Keep behavior unchanged and rename cross-class helpers to underscore methods.
+---
+ .../content/personal-tab-groups-lifecycle.mjs | 1035 ++++++++++++++++
+ .../personal/content/personal-tab-groups.mjs  | 1078 +----------------
+ browser/components/personal/jar.mn            |    1 +
+ 3 files changed, 1072 insertions(+), 1042 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-tab-groups-lifecycle.mjs
+
+diff --git a/browser/components/personal/content/personal-tab-groups-lifecycle.mjs b/browser/components/personal/content/personal-tab-groups-lifecycle.mjs
+new file mode 100644
+index 000000000000..c55e4c423b32
+--- /dev/null
++++ b/browser/components/personal/content/personal-tab-groups-lifecycle.mjs
+@@ -0,0 +1,1035 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { PersonalGroupsUI } from "chrome://browser/content/personal/personal-groups-ui.mjs";
++import { PersonalGroupDownloads } from "chrome://browser/content/personal/personal-group-downloads.mjs";
++import { PersonalGroupBookmarks } from "chrome://browser/content/personal/personal-group-bookmarks.mjs";
++import { PersonalSync } from "chrome://browser/content/personal/personal-sync.mjs";
++import { PersonalPrivateTabs } from "chrome://browser/content/personal/personal-private-tabs.mjs";
++import {
++  ATTR_STACK_HIDDEN,
++  cleanupGroupStacks,
++  getStackById as lookupStackById,
++  getTabStackId,
++  setTabStackId,
++} from "chrome://browser/content/personal/personal-tab-stacks.mjs";
++import {
++  getTabContainerId,
++  isContainersEnabled,
++  isPrivateContainerTab,
++  isPrivateTab,
++  isPublicContainerId,
++  markPrivateTab,
++} from "chrome://browser/content/personal/personal-containers.mjs";
++import { PersonalTabGroupsContainersBase } from "chrome://browser/content/personal/personal-tab-groups-containers.mjs";
++
++const PERSONAL_ACTIVE = "personal-active";
++const PERSONAL_PINNED = "personal-pinned";
++const PERSONAL_PINNED_TO_PANEL = "personal-pinned-to-panel";
++const PERSONAL_KEEP_EMPTY = "personal-keep-empty";
++const PERSONAL_CLOSE_PLACEHOLDER = "personal-close-placeholder";
++const PERSONAL_DEFAULT_LABEL = "personal-default-label";
++const PERSONAL_MAIN_GROUP = "personal-main-group";
++const PREF_CONTAINERS_ENABLED = "privacy.userContext.enabled";
++const PREF_RAIL_WIDTH = "browser.personal.groups.railWidth";
++const PREF_UI_FONT_SIZE = "browser.personal.ui.fontSize";
++const PREF_VERTICAL_TABS = "sidebar.verticalTabs";
++const MIN_UI_FONT_SIZE = 10;
++const MAX_UI_FONT_SIZE = 16;
++const DEFAULT_GROUP_LABEL = "Main";
++const DEFAULT_GROUP_COLOR = "blue";
++const DEFAULT_STACK_LABEL = "Folder";
++
++export class PersonalTabGroupsLifecycleBase extends PersonalTabGroupsContainersBase {
++  _applyUiFontSize() {
++    const size = this.uiFontSize;
++    const root = document.documentElement;
++    if (size >= MIN_UI_FONT_SIZE && size <= MAX_UI_FONT_SIZE) {
++      root.style.setProperty("--personal-ui-font-size", `${size}px`);
++    } else {
++      root.style.removeProperty("--personal-ui-font-size");
++    }
++  }
++
++  _attachPrefObserver() {
++    if (this._prefObserver) {
++      return;
++    }
++    this._prefObserver = (subject, topic, data) => {
++      if (data === PREF_UI_FONT_SIZE) {
++        this._applyUiFontSize();
++      } else if (data === PREF_RAIL_WIDTH) {
++        this.ui?.applyRailWidth();
++      } else if (data === PREF_CONTAINERS_ENABLED) {
++        if (!Services.prefs.getBoolPref(PREF_CONTAINERS_ENABLED, true)) {
++          this._handleContainersDisabled();
++        } else {
++          this.ui?.scheduleUpdate();
++        }
++      } else if (data === PREF_VERTICAL_TABS) {
++        this.ui?.onVerticalTabsChanged();
++      }
++    };
++    Services.prefs.addObserver(PREF_UI_FONT_SIZE, this._prefObserver);
++    Services.prefs.addObserver(PREF_RAIL_WIDTH, this._prefObserver);
++    Services.prefs.addObserver(PREF_CONTAINERS_ENABLED, this._prefObserver);
++    Services.prefs.addObserver(PREF_VERTICAL_TABS, this._prefObserver);
++  }
++
++  _scheduleLocaleRefresh() {
++    if (this._localeRefreshTimer) {
++      clearTimeout(this._localeRefreshTimer);
++    }
++    this._localeRefreshTimer = window.setTimeout(async () => {
++      this._localeRefreshTimer = 0;
++      this.defaultGroupLabel = await this._formatL10nValue(
++        "personal-groups-default-name",
++        DEFAULT_GROUP_LABEL
++      );
++      this.defaultStackLabel = await this._formatL10nValue(
++        "personal-stacks-default-name",
++        DEFAULT_STACK_LABEL
++      );
++      this.unnamedGroupLabel = await this._formatL10nValue(
++        "personal-groups-unnamed",
++        "Unnamed group"
++      );
++      await this._refreshGroupMenuLabelCache();
++      this.ui?.scheduleUpdate();
++    }, 150);
++  }
++
++  async init() {
++    if (this.initialized) {
++      return;
++    }
++    this.initialized = true;
++    this.defaultGroupLabel = await this._formatL10nValue(
++      "personal-groups-default-name",
++      DEFAULT_GROUP_LABEL
++    );
++    this.defaultStackLabel = await this._formatL10nValue(
++      "personal-stacks-default-name",
++      DEFAULT_STACK_LABEL
++    );
++    this.unnamedGroupLabel = await this._formatL10nValue(
++      "personal-groups-unnamed",
++      "Unnamed group"
++    );
++    this.privateTabs = new PersonalPrivateTabs(this);
++    this.privateTabs.prepareRestore();
++    this._normalizeGroups();
++    await this._refreshGroupMenuLabelCache();
++    this._purgeNativeGroupHistory();
++    this._attachNativeGroupsObserver();
++    this.ui = new PersonalGroupsUI(this);
++    this.ui.init();
++    this._installMoveTabOverrides();
++    this._installAddTabOverride();
++    this._installDuplicateTabOverride();
++    this._installSplitViewGuards();
++    this._attachContainerObserver();
++    this._applyUiFontSize();
++    this._attachPrefObserver();
++    this._attachListeners();
++    this.downloads = new PersonalGroupDownloads(this);
++    this.downloads.init();
++    this.bookmarks = new PersonalGroupBookmarks(this);
++    this.bookmarks.init();
++    this.privateTabs.init();
++    this._cleanupAllStacks();
++    this.ensureSelectedStackExpanded();
++    if (!this._localeObserver) {
++      this._localeObserver = () => this._scheduleLocaleRefresh();
++      Services.obs.addObserver(this._localeObserver, "intl:app-locales-changed");
++    }
++    this.ui.scheduleUpdate();
++    this.sync = new PersonalSync(this);
++    this.sync.init().catch(error => {
++      console.error("PersonalTabGroups: cannot initialize sync", error);
++    });
++  }
++
++  _ensureGroupAttrs(group) {
++    group.setAttribute(PERSONAL_KEEP_EMPTY, "true");
++    group.saveOnWindowClose = false;
++    if (!group.hasAttribute(PERSONAL_PINNED_TO_PANEL)) {
++      group.setAttribute(PERSONAL_PINNED_TO_PANEL, "true");
++    }
++  }
++
++  _purgeNativeGroupHistory() {
++    if (this._forgettingNativeGroups) {
++      return;
++    }
++    this._forgettingNativeGroups = true;
++    try {
++      for (const group of SessionStore.getSavedTabGroups()) {
++        if (group.removeAfterRestore) {
++          // Preserve groups parked for History → Restore Previous Session.
++          continue;
++        }
++        try {
++          SessionStore.forgetSavedTabGroup(group.id, "user-deleted");
++        } catch (error) {
++          // Saved group may already be forgotten.
++        }
++      }
++      try {
++        for (const group of SessionStore.getClosedTabGroups({
++          sourceWindow: window,
++        })) {
++          try {
++            SessionStore.forgetClosedTabGroup(window, group.id);
++          } catch (error) {
++            // Closed group may already be forgotten.
++          }
++        }
++      } catch (error) {
++        // Window may not be tracked by SessionStore yet.
++      }
++    } catch (error) {
++      console.error(
++        "PersonalTabGroups: cannot purge native group history",
++        error
++      );
++    } finally {
++      this._forgettingNativeGroups = false;
++    }
++  }
++
++  _attachNativeGroupsObserver() {
++    if (this._nativeGroupsObserver) {
++      return;
++    }
++    this._nativeGroupsObserver = () => {
++      if (this._forgettingNativeGroups || this._nativeGroupsCleanupScheduled) {
++        return;
++      }
++      this._nativeGroupsCleanupScheduled = true;
++      queueMicrotask(() => {
++        this._nativeGroupsCleanupScheduled = false;
++        if (this.initialized) {
++          this._purgeNativeGroupHistory();
++        }
++      });
++    };
++    Services.obs.addObserver(
++      this._nativeGroupsObserver,
++      "sessionstore-saved-tab-groups-changed"
++    );
++  }
++
++  _isSpecialTab(tab) {
++    return (
++      !tab ||
++      tab === window.FirefoxViewHandler?.tab ||
++      tab.hidden ||
++      tab.closing
++    );
++  }
++
++  _isGroupableTab(tab) {
++    return Boolean(
++      tab && !this._isSpecialTab(tab) && tab.isConnected && tab.linkedBrowser
++    );
++  }
++
++  _getOrphanTabs() {
++    return gBrowser.tabs.filter(
++      tab => !tab.group && this._isGroupableTab(tab)
++    );
++  }
++
++  _normalizeGroups() {
++    let groups = [...gBrowser.tabGroups];
++    let active =
++      groups.find(group => group.hasAttribute(PERSONAL_ACTIVE)) ||
++      gBrowser.selectedTab?.group ||
++      groups[0] ||
++      null;
++
++    const orphanTabs = this._getOrphanTabs();
++    const pinnedOrphans = new Set(orphanTabs.filter(tab => tab.pinned));
++
++    if (!active) {
++      active = gBrowser.addTabGroup(orphanTabs, {
++        allowEmpty: !orphanTabs.length,
++        label: this.defaultGroupLabel,
++        color: DEFAULT_GROUP_COLOR,
++      });
++      active?.setAttribute(PERSONAL_MAIN_GROUP, "true");
++      active?.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
++    } else if (orphanTabs.length) {
++      active.addTabs(orphanTabs);
++    }
++
++    if (!active?.isConnected) {
++      active = gBrowser.addTabGroup([], {
++        allowEmpty: true,
++        label: this.defaultGroupLabel,
++        color: DEFAULT_GROUP_COLOR,
++      });
++      active?.setAttribute(PERSONAL_MAIN_GROUP, "true");
++      active?.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
++    }
++
++    groups = [...gBrowser.tabGroups];
++    if (
++      groups.length === 1 &&
++      active &&
++      !active.hasAttribute(PERSONAL_DEFAULT_LABEL) &&
++      active.label === "Main"
++    ) {
++      // Migrate the auto-created default group from pre-localization profiles.
++      active.setAttribute(PERSONAL_MAIN_GROUP, "true");
++      active.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
++    }
++    let mainGroup = groups.find(group =>
++      group.hasAttribute(PERSONAL_MAIN_GROUP)
++    );
++    const legacyDefault = groups.find(group =>
++      group.hasAttribute(PERSONAL_DEFAULT_LABEL)
++    );
++    if (!mainGroup && legacyDefault) {
++      legacyDefault.setAttribute(PERSONAL_MAIN_GROUP, "true");
++      mainGroup = legacyDefault;
++    }
++    if (!mainGroup && groups.length) {
++      // Recover the main group in profiles where an earlier build removed its
++      // marker after a rename: the first group is the original main group.
++      groups[0].setAttribute(PERSONAL_MAIN_GROUP, "true");
++    }
++    for (const group of groups) {
++      this._ensureGroupAttrs(group);
++    }
++    this._validateGroupContainers();
++
++    const mainKeep = this._dedupeMainGroups();
++    groups = [...gBrowser.tabGroups];
++    if (this._moveMainGroupToFront()) {
++      groups = [...gBrowser.tabGroups];
++    }
++    if (!active?.isConnected) {
++      active =
++        mainKeep?.isConnected
++          ? mainKeep
++          : groups.find(group => group.hasAttribute(PERSONAL_ACTIVE)) ||
++            groups[0] ||
++            null;
++    }
++
++    for (const group of groups) {
++      for (const tab of [...group.tabs]) {
++        if (pinnedOrphans.has(tab) || tab.pinned) {
++          if (tab.pinned) {
++            gBrowser.unpinTab(tab);
++          }
++          tab.setAttribute(PERSONAL_PINNED, "true");
++        }
++      }
++      this._sortPinnedTabs(group);
++    }
++
++    this.activeGroup = active;
++    this._updateGroupPresentation();
++
++    const selected = gBrowser.selectedTab;
++    if (selected?.group === active) {
++      this.lastTabByGroup.set(active.id, selected);
++    } else if (active.tabs.length) {
++      const target = active.tabs[0];
++      gBrowser.selectedTab = target;
++      this.lastTabByGroup.set(active.id, target);
++    } else {
++      this._createTabInGroup(active);
++    }
++    this.ensureSelectedStackExpanded();
++  }
++
++  _attachListeners() {
++    this._handlers = {
++      TabOpen: event => this._handleTabOpen(event.target),
++      TabSelect: event => this._handleTabSelect(event.target),
++      TabClose: event => this._handleTabClose(event.target),
++      TabAttrModified: event => {
++        if (event.target?.hasAttribute?.(PERSONAL_PINNED)) {
++          this.ui?.scheduleUpdate();
++        }
++      },
++      TabGroupCreate: event => this._handleTabGroupCreate(event.target),
++      TabGroupRemoved: event => this._handleTabGroupRemoved(event.target),
++      TabGroupUpdate: () => this.ui?.scheduleUpdate(),
++      TabGrouped: event => this._handleTabGrouped(event.detail),
++      TabUngrouped: event => this._handleTabUngrouped(event.detail),
++      TabGroupCollapse: event => this._handleTabGroupCollapse(event.target),
++      TabGroupExpand: () => this.ui?.scheduleUpdate(),
++      TabMove: event => this._handleTabMove(event.target, event.detail),
++      SplitViewCreated: () => this._handleSplitViewCreated(),
++      unload: () => {
++        this.sync?.destroy();
++        this._detachListeners();
++      },
++    };
++    for (const [type, listener] of Object.entries(this._handlers)) {
++      window.addEventListener(
++        type,
++        listener,
++        type === "unload" ? { once: true } : false
++      );
++    }
++  }
++
++  _detachListeners() {
++    if (this._nativeGroupsObserver) {
++      Services.obs.removeObserver(
++        this._nativeGroupsObserver,
++        "sessionstore-saved-tab-groups-changed"
++      );
++      this._nativeGroupsObserver = null;
++    }
++    if (this._originalMoveTabToStart) {
++      gBrowser.moveTabToStart = this._originalMoveTabToStart;
++      gBrowser.moveTabToEnd = this._originalMoveTabToEnd;
++      this._originalMoveTabToStart = null;
++      this._originalMoveTabToEnd = null;
++    }
++    if (this._originalAddTab) {
++      gBrowser.addTab = this._originalAddTab;
++      this._originalAddTab = null;
++    }
++    if (this._originalDuplicateTab) {
++      gBrowser.duplicateTab = this._originalDuplicateTab;
++      this._originalDuplicateTab = null;
++    }
++    if (this._originalAddTabSplitView) {
++      gBrowser.addTabSplitView = this._originalAddTabSplitView;
++      this._originalAddTabSplitView = null;
++    }
++    if (this._originalMoveTabToSplitView) {
++      gBrowser.moveTabToSplitView = this._originalMoveTabToSplitView;
++      this._originalMoveTabToSplitView = null;
++    }
++    if (this._containerObserver) {
++      for (const topic of [
++        "contextual-identity-created",
++        "contextual-identity-updated",
++        "contextual-identity-reordered",
++        "contextual-identity-deleted",
++      ]) {
++        Services.obs.removeObserver(this._containerObserver, topic);
++      }
++      this._containerObserver = null;
++    }
++    if (this._localeObserver) {
++      Services.obs.removeObserver(
++        this._localeObserver,
++        "intl:app-locales-changed"
++      );
++      this._localeObserver = null;
++    }
++    if (this._prefObserver) {
++      Services.prefs.removeObserver(PREF_UI_FONT_SIZE, this._prefObserver);
++      Services.prefs.removeObserver(PREF_RAIL_WIDTH, this._prefObserver);
++      Services.prefs.removeObserver(PREF_CONTAINERS_ENABLED, this._prefObserver);
++      Services.prefs.removeObserver(PREF_VERTICAL_TABS, this._prefObserver);
++      this._prefObserver = null;
++    }
++    if (this._localeRefreshTimer) {
++      clearTimeout(this._localeRefreshTimer);
++      this._localeRefreshTimer = 0;
++    }
++    if (!this._handlers) {
++      return;
++    }
++    for (const [type, listener] of Object.entries(this._handlers)) {
++      if (type !== "unload") {
++        window.removeEventListener(type, listener);
++      }
++    }
++    this._handlers = null;
++  }
++
++  _handleTabOpen(tab) {
++    this.ui?.flushLayoutForTabChange?.();
++    if (isPrivateContainerTab(tab)) {
++      markPrivateTab(tab);
++      this.privateTabs?.markTabPrivate(tab);
++    }
++    if (
++      !this.initialized ||
++      this.suppressEvents ||
++      this._isSpecialTab(tab)
++    ) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (tab.group) {
++      const group = tab.group;
++      queueMicrotask(() => {
++        if (
++          this.initialized &&
++          !this.suppressEvents &&
++          group.isConnected
++        ) {
++          this._removeClosePlaceholders(group, tab);
++          if (this._needsContainerEnforcement(tab)) {
++            this._enforceTabContainerPlacement(tab);
++          }
++          this._updateGroupPresentation();
++        }
++      });
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    queueMicrotask(() => {
++      if (
++        !this.initialized ||
++        !this._isGroupableTab(tab) ||
++        tab.group ||
++        this.suppressEvents
++      ) {
++        return;
++      }
++      this._adoptTab(tab);
++    });
++    this.ui?.scheduleUpdate();
++  }
++
++  _handleTabSelect(tab) {
++    if (!this.initialized || !tab || this.switching || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (!this._isGroupableTab(tab)) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (tab.group) {
++      if (tab.group !== this.activeGroup) {
++        const previousActive = this.activeGroup;
++        if (
++          previousActive?.isConnected &&
++          previousActive.tabs.length <= 1
++        ) {
++          // Selection can move to another group while the last tab of the
++          // active group is being closed. Re-check once the close finishes;
++          // if that group ended up empty, keep it active with a fresh tab.
++          const candidate = previousActive;
++          queueMicrotask(() => {
++            if (
++              this.initialized &&
++              !this.suppressEvents &&
++              !window.closed &&
++              candidate.isConnected &&
++              !candidate.tabs.length
++            ) {
++              this._keepGroupActiveWithTab(candidate);
++            }
++          });
++        }
++        this.activateGroup(tab.group, { skipSelect: true });
++      }
++      this.lastTabByGroup.set(tab.group.id, tab);
++      this._expandStackForTab(tab);
++    } else {
++      queueMicrotask(() => {
++        if (
++          this.initialized &&
++          this._isGroupableTab(tab) &&
++          !tab.group &&
++          !this.suppressEvents
++        ) {
++          this._adoptTab(tab);
++        }
++      });
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  _keepGroupActiveWithTab(group) {
++    if (
++      !this.initialized ||
++      this.suppressEvents ||
++      window.closed ||
++      !group?.isConnected ||
++      group.tabs.length
++    ) {
++      return;
++    }
++    if (this.activeGroup !== group) {
++      this.activateGroup(group, { createPlaceholder: true });
++      if (this.activeGroup !== group) {
++        return;
++      }
++      if (group.tabs.length) {
++        this.ui?.scheduleUpdate();
++        return;
++      }
++    }
++    // Adopt any orphan tabs first, otherwise open a fresh tab in the group.
++    const orphans = this._getOrphanTabs();
++    if (orphans.length) {
++      this._adoptTabsInto(group, orphans);
++      const target =
++        orphans.find(tab => tab.isConnected) || group.tabs[0];
++      if (target) {
++        if (gBrowser.selectedTab !== target) {
++          gBrowser.selectedTab = target;
++        }
++        this.lastTabByGroup.set(group.id, target);
++      }
++    } else {
++      this._createTabInGroup(group, { placeholder: true });
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  _removeClosePlaceholders(group, keepTab = null) {
++    if (!group?.isConnected) {
++      return;
++    }
++    const placeholders = group.tabs.filter(
++      tab => tab !== keepTab && tab.hasAttribute(PERSONAL_CLOSE_PLACEHOLDER)
++    );
++    if (!placeholders.length) {
++      return;
++    }
++    this.suppressEvents++;
++    try {
++      for (const tab of placeholders) {
++        if (!tab.isConnected) {
++          continue;
++        }
++        if (group.tabs.length > 1) {
++          gBrowser.removeTab(tab, {
++            animate: false,
++            skipSessionStore: true,
++          });
++        } else {
++          tab.removeAttribute(PERSONAL_CLOSE_PLACEHOLDER);
++        }
++      }
++    } finally {
++      this.suppressEvents--;
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  _handleTabClose(tab) {
++    this.ui?.prepareTabCloseWidthHold?.(tab);
++    if (!this.initialized) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (!this.suppressEvents && tab?.group?.isConnected && getTabStackId(tab)) {
++      if (this._rememberSlotForClosingTab(tab)) {
++        this.sync?.notifyLocalChange();
++        this.ui?.scheduleUpdate();
++      }
++    }
++    if (this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (tab?.group?.isConnected && tab.group === this.activeGroup) {
++      this._closingActiveGroup = tab.group;
++    }
++    this.ui?.scheduleUpdate();
++    queueMicrotask(() => {
++      if (!this.initialized || this.suppressEvents || window.closed) {
++        return;
++      }
++      for (const group of [...gBrowser.tabGroups]) {
++        if (group?.isConnected && cleanupGroupStacks(group)) {
++          this.sync?.notifyLocalChange();
++        }
++      }
++      const closing = this._closingActiveGroup;
++      this._closingActiveGroup = null;
++      let active = this.activeGroup;
++      if (closing?.isConnected && closing !== active) {
++        // Native close selection can fall back to a tab in another collapsed
++        // personal group; keep the group whose tab was closed active.
++        this.activeGroup = closing;
++        this._updateGroupPresentation();
++        active = closing;
++      }
++      if (!active?.isConnected) {
++        return;
++      }
++      const usableTabs = [...active.tabs].filter(
++        tab => tab?.isConnected && !tab.closing && !tab.hidden
++      );
++      if (!usableTabs.length) {
++        // Closing all tabs of the active group keeps the group active and
++        // replaces the tabs with a fresh one in the same group.
++        this._keepGroupActiveWithTab(active);
++        return;
++      }
++      if (closing && closing !== active) {
++        return;
++      }
++      const selected = gBrowser.selectedTab;
++      const selectedValid =
++        selected?.isConnected &&
++        !selected.closing &&
++        selected.group === active &&
++        selected.visible;
++      if (selectedValid) {
++        this.lastTabByGroup.set(active.id, selected);
++        return;
++      }
++      const remembered = this.lastTabByGroup.get(active.id);
++      const rememberedValid =
++        remembered?.isConnected &&
++        !remembered.closing &&
++        remembered.group === active &&
++        !remembered.hidden;
++      const visibleTabs = usableTabs.filter(
++        tab => !tab.hasAttribute(ATTR_STACK_HIDDEN)
++      );
++      const target =
++        rememberedValid && !remembered.hasAttribute(ATTR_STACK_HIDDEN)
++          ? remembered
++          : visibleTabs[0] ||
++            (rememberedValid ? remembered : usableTabs[0]) ||
++            null;
++      if (!target) {
++        return;
++      }
++      if (target.hasAttribute(ATTR_STACK_HIDDEN)) {
++        this._expandStackForTab(target);
++        this.ui?.render();
++      }
++      if (gBrowser.selectedTab !== target) {
++        gBrowser.selectedTab = target;
++      }
++      this.lastTabByGroup.set(active.id, target);
++      this.ui?.scheduleUpdate();
++    });
++  }
++
++  _dedupeMainGroups(newGroup = null) {
++    const mainGroups = this.groups.filter(
++      group =>
++        group.isConnected &&
++        (group.hasAttribute(PERSONAL_MAIN_GROUP) ||
++          group.hasAttribute(PERSONAL_DEFAULT_LABEL))
++    );
++    if (mainGroups.length < 2) {
++      return mainGroups[0] || null;
++    }
++    let keep;
++    if (newGroup?.isConnected) {
++      keep = mainGroups.find(group => group !== newGroup) || newGroup;
++    } else {
++      keep = mainGroups[0];
++    }
++    if (!keep?.isConnected) {
++      return null;
++    }
++    let changed = false;
++    for (const group of mainGroups) {
++      if (group === keep || !group.isConnected) {
++        continue;
++      }
++      if (this._mergeDuplicateMainGroup(keep, group)) {
++        changed = true;
++      }
++    }
++    keep.setAttribute(PERSONAL_MAIN_GROUP, "true");
++    if (changed) {
++      this.ui?.scheduleUpdate();
++    }
++    return keep;
++  }
++
++  _mergeDuplicateMainGroup(keep, duplicate) {
++    if (!keep?.isConnected || !duplicate?.isConnected || keep === duplicate) {
++      return false;
++    }
++    const movedTabs = [...duplicate.tabs];
++    if (movedTabs.length) {
++      this.suppressEvents++;
++      try {
++        keep.addTabs(movedTabs);
++      } catch (error) {
++        console.error(
++          "PersonalTabGroups: cannot merge duplicate main group",
++          error
++        );
++        return false;
++      } finally {
++        this.suppressEvents--;
++      }
++      this._sortPinnedTabs(keep);
++    }
++    if (this.activeGroup === duplicate) {
++      this.activeGroup = keep;
++    }
++    this.lastTabByGroup.delete(duplicate.id);
++    this._removeGroupNode(duplicate);
++    this._ensureGroupAttrs(keep);
++    keep.setAttribute(PERSONAL_MAIN_GROUP, "true");
++    this.sync?.notifyLocalChange();
++    return true;
++  }
++
++  _handleTabGroupCreate(group) {
++    if (!this.initialized || !group) {
++      return;
++    }
++    queueMicrotask(() => {
++      if (!group.isConnected) {
++        return;
++      }
++      this._ensureGroupAttrs(group);
++      const keep = this._dedupeMainGroups(
++        group.hasAttribute(PERSONAL_MAIN_GROUP) ? group : null
++      );
++      const target = group.isConnected ? group : keep;
++      if (target?.isConnected) {
++        this.sync?.ensureGroupCloud(target);
++      }
++      if (
++        !this.suppressEvents &&
++        target?.isConnected &&
++        target.tabs.length
++      ) {
++        this.activateGroup(target);
++      } else {
++        this.ui?.scheduleUpdate();
++      }
++      this._scheduleGroupMenuLabelCacheRefresh();
++    });
++  }
++
++  _handleTabGroupRemoved(group) {
++    if (!this.initialized || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (this.activeGroup === group) {
++      const next =
++        this.groups.find(item => item !== group && item.tabs.length) ||
++        this.groups.find(item => item !== group);
++      this.activeGroup = null;
++      this.lastTabByGroup.delete(group.id);
++      if (next) {
++        this.activateGroup(next);
++      } else {
++        this._createDefaultGroup();
++      }
++    }
++    this._scheduleGroupMenuLabelCacheRefresh();
++    this.ui?.scheduleUpdate();
++  }
++
++  _handleTabGrouped(tab) {
++    if (!this.initialized || !tab || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (tab.group) {
++      const group = tab.group;
++      queueMicrotask(() => {
++        if (
++          this.initialized &&
++          !this.suppressEvents &&
++          group.isConnected
++        ) {
++          if (getTabStackId(tab) && cleanupGroupStacks(group)) {
++            this.sync?.notifyLocalChange();
++          }
++          this._removeClosePlaceholders(group, tab);
++          if (this._needsContainerEnforcement(tab)) {
++            this._enforceTabContainerPlacement(tab);
++          }
++          this._updateGroupPresentation();
++        }
++      });
++    }
++    if (
++      tab === gBrowser.selectedTab &&
++      tab.group &&
++      tab.group !== this.activeGroup
++    ) {
++      this.activateGroup(tab.group, { skipSelect: true });
++    }
++    this.ui?.scheduleUpdate();
++  }
++
++  _handleTabUngrouped(tab) {
++    if (!this.initialized || !tab || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    let attempts = 0;
++    const adopt = () => {
++      if (!this.initialized || !tab?.isConnected || this.suppressEvents) {
++        return;
++      }
++      if (
++        attempts < 100 &&
++        (tab._dragData || gBrowser.tabContainer.hasAttribute("movingtab"))
++      ) {
++        attempts++;
++        window.setTimeout(adopt, 40);
++        return;
++      }
++      if (this._isGroupableTab(tab) && !tab.group) {
++        const previousOrder = this._pendingMoveOrders.get(tab) || null;
++        this._adoptTab(tab);
++        if (tab.group) {
++          this._pendingMoveOrders.delete(tab);
++          if (previousOrder) {
++            this._restoreTabPositionFromOrder(tab.group, tab, previousOrder);
++          }
++          this._reconcileStackAfterMove(tab);
++        }
++      }
++    };
++    window.setTimeout(adopt, 40);
++    this.ui?.scheduleUpdate();
++  }
++
++  _handleTabGroupCollapse(group) {
++    if (!this.switching && group === this.activeGroup && group.collapsed) {
++      group.collapsed = false;
++    }
++  }
++
++  _adoptTab(tab) {
++    if (!tab?.isConnected || tab.group || tab.closing) {
++      return;
++    }
++    let group = this.activeGroup;
++    let shouldActivate = false;
++    const contextId = getTabContainerId(tab);
++    if (
++      !isPrivateTab(tab) &&
++      contextId > 0 &&
++      isContainersEnabled() &&
++      isPublicContainerId(contextId)
++    ) {
++      group = this.getGroupForContainer(contextId);
++      if (!group) {
++        group = this.ensureContainerGroup(contextId);
++        shouldActivate = true;
++      }
++      if (group && gBrowser.selectedTab === tab) {
++        shouldActivate = true;
++      }
++    } else if (
++      !isPrivateTab(tab) &&
++      this.isContainerGroup(this.activeGroup)
++    ) {
++      // An ordinary (default-context) tab must never be mixed into a
++      // container-bound group. Route it to an ordinary group instead.
++      group = this._getOrCreateOrdinaryGroup();
++      shouldActivate = gBrowser.selectedTab === tab;
++    }
++    if (!group?.isConnected) {
++      group = this.groups[0];
++      if (!this.activeGroup?.isConnected) {
++        this.activeGroup = group;
++      }
++    }
++    if (!group) {
++      return;
++    }
++    let activateAfter = false;
++    const previousStackId = getTabStackId(tab);
++    if (previousStackId && !lookupStackById(group, previousStackId)) {
++      setTabStackId(tab, "");
++    }
++    this.suppressEvents++;
++    this.switching = true;
++    try {
++      group.addTabs([tab]);
++      activateAfter = shouldActivate && group !== this.activeGroup;
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot adopt tab", error);
++    } finally {
++      this.suppressEvents--;
++      this.switching = false;
++    }
++    if (activateAfter && gBrowser.selectedTab === tab) {
++      this.activateGroup(group, { skipSelect: true });
++    }
++    if (gBrowser.selectedTab === tab) {
++      this.lastTabByGroup.set(group.id, tab);
++    }
++    if (tab.group === group) {
++      this._removeClosePlaceholders(group, tab);
++    }
++    this.sync?.notifyLocalChange();
++    this.ui?.scheduleUpdate();
++  }
++
++  _adoptTabsInto(group, tabs) {
++    if (!group?.isConnected || !tabs?.length) {
++      return;
++    }
++    let adopted = [];
++    this.suppressEvents++;
++    try {
++      adopted = tabs.filter(tab => tab?.isConnected && !tab.group);
++      group.addTabs(adopted);
++      this._sortPinnedTabs(group);
++    } catch (error) {
++      console.error("PersonalTabGroups: cannot move orphan tabs", error);
++    } finally {
++      this.suppressEvents--;
++    }
++    if (adopted.length) {
++      this._removeClosePlaceholders(group, adopted[0]);
++      this.sync?.notifyLocalChange();
++    }
++  }
++
++  _handleTabMove(tab, detail = null) {
++    if (!this.initialized || this.suppressEvents) {
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    if (!tab?.group) {
++      const pendingOrder = this._previousOrderForMove(tab, detail);
++      if (pendingOrder) {
++        this._pendingMoveOrders.set(tab, pendingOrder);
++      }
++      this.ui?.scheduleUpdate();
++      return;
++    }
++    let attempts = 0;
++    const run = () => {
++      if (!this.initialized || !tab?.isConnected || !tab.group) {
++        return;
++      }
++      if (
++        attempts < 100 &&
++        (tab._dragData || gBrowser.tabContainer.hasAttribute("movingtab"))
++      ) {
++        attempts++;
++        window.setTimeout(run, 40);
++        return;
++      }
++      if (this.suppressEvents) {
++        return;
++      }
++      this.ui?.endTabDragCollapse?.();
++      this._pendingMoveOrders.delete(tab);
++      this.suppressEvents++;
++      try {
++        this._sortPinnedTabs(tab.group);
++        this._reconcileStackAfterMove(tab);
++      } finally {
++        this.suppressEvents--;
++      }
++      this.ui?.scheduleUpdate();
++    };
++    queueMicrotask(run);
++  }
++}
+diff --git a/browser/components/personal/content/personal-tab-groups.mjs b/browser/components/personal/content/personal-tab-groups.mjs
+index d7c67c86197d..2610d8fe2e6c 100644
+--- a/browser/components/personal/content/personal-tab-groups.mjs
++++ b/browser/components/personal/content/personal-tab-groups.mjs
+@@ -1,20 +1,13 @@
+-import { PersonalGroupsUI } from "chrome://browser/content/personal/personal-groups-ui.mjs";
+ import {
+-  PersonalGroupDownloads,
+   getGroupDownloadDir as readGroupDownloadDir,
+   setGroupDownloadDirAttr,
+ } from "chrome://browser/content/personal/personal-group-downloads.mjs";
+ import {
+-  PersonalGroupBookmarks,
+   getGroupBookmarksFolder as readGroupBookmarksFolder,
+   setGroupBookmarksFolderAttr,
+ } from "chrome://browser/content/personal/personal-group-bookmarks.mjs";
+-import { PersonalSync } from "chrome://browser/content/personal/personal-sync.mjs";
+-import { PersonalPrivateTabs } from "chrome://browser/content/personal/personal-private-tabs.mjs";
+ import {
+-  ATTR_STACK_HIDDEN,
+   cleanupGroupStacks,
+-  getStackById as lookupStackById,
+   getStackTabs as getTabsForStack,
+   getTabStackId,
+   readStacks as readGroupStacks,
+@@ -24,20 +17,17 @@ import { ATTR_GROUP_NO_SUSPEND } from "chrome://browser/content/personal/persona
+ import {
+   ATTR_GROUP_ICON,
+   getGroupContainerId as readGroupContainerId,
+-  getTabContainerId,
+   getTabUserContextId,
+   isContainersEnabled,
+-  isPrivateContainerTab,
+   isPrivateTab,
+   isPublicContainerId,
+-  markPrivateTab,
+   normalizeGroupIcon,
+ } from "chrome://browser/content/personal/personal-containers.mjs";
+ 
+ const { PersonalLocalExtensions } = ChromeUtils.importESModule(
+   "moz-src:///browser/components/personal/PersonalLocalExtensions.sys.mjs"
+ );
+-import { PersonalTabGroupsContainersBase } from "chrome://browser/content/personal/personal-tab-groups-containers.mjs";
++import { PersonalTabGroupsLifecycleBase } from "chrome://browser/content/personal/personal-tab-groups-lifecycle.mjs";
+ import {
+   getContextCloseTabs,
+   getContextMenuState,
+@@ -61,7 +51,6 @@ const PERSONAL_ACTIVE = "personal-active";
+ const PERSONAL_INACTIVE = "personal-inactive";
+ const PERSONAL_PINNED = "personal-pinned";
+ const PERSONAL_PINNED_TO_PANEL = "personal-pinned-to-panel";
+-const PERSONAL_KEEP_EMPTY = "personal-keep-empty";
+ const PERSONAL_CLOSE_PLACEHOLDER = "personal-close-placeholder";
+ const PERSONAL_DEFAULT_LABEL = "personal-default-label";
+ const PERSONAL_MAIN_GROUP = "personal-main-group";
+@@ -70,19 +59,15 @@ const PERSONAL_CLOUD_ID = "personal-cloud-id";
+ const PERSONAL_LOCAL_ONLY = "personal-local-only";
+ const PERSONAL_CONTAINER_AUTO_LABEL = "personal-container-auto-label";
+ const PREF_SHOW_COUNTS = "browser.personal.groups.showCounts";
+-const PREF_CONTAINERS_ENABLED = "privacy.userContext.enabled";
+ const PREF_RAIL_WIDTH = "browser.personal.groups.railWidth";
+ const PREF_UI_FONT_SIZE = "browser.personal.ui.fontSize";
+-const PREF_VERTICAL_TABS = "sidebar.verticalTabs";
+-const MIN_UI_FONT_SIZE = 10;
+-const MAX_UI_FONT_SIZE = 16;
+ const DEFAULT_GROUP_LABEL = "Main";
+ const DEFAULT_GROUP_COLOR = "blue";
+ const DEFAULT_STACK_LABEL = "Folder";
+ const PREF_INSERT_AFTER_CURRENT = "browser.tabs.insertAfterCurrent";
+ const STACK_POSITION_KEY = "personal-stack-position";
+ 
+-class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
++class PersonalTabGroupsManager extends PersonalTabGroupsLifecycleBase {
+   constructor() {
+     super();
+     this.activeGroup = null;
+@@ -307,7 +292,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     );
+   }
+ 
+-  #moveMainGroupToFront() {
++  _moveMainGroupToFront() {
+     const groups = [...gBrowser.tabGroups];
+     if (groups.length < 2) {
+       return false;
+@@ -467,7 +452,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     } finally {
+       this.suppressEvents--;
+     }
+-    if (this.#moveMainGroupToFront()) {
++    if (this._moveMainGroupToFront()) {
+       changed = true;
+     }
+     if (changed && notify) {
+@@ -579,7 +564,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     });
+   }
+ 
+-  async #refreshGroupMenuLabelCache() {
++  async _refreshGroupMenuLabelCache() {
+     const token = ++this._menuLabelsRefreshToken;
+     const groups = [...this.groups].filter(group => group?.isConnected);
+     const entries = this.#buildGroupMenuEntries(groups, true);
+@@ -587,7 +572,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     for (const item of entries) {
+       let label = item.baseLabel;
+       if (item.containerName) {
+-        label = await this.#formatL10nValue(
++        label = await this._formatL10nValue(
+           "personal-groups-menu-container",
+           this.#groupContainerMenuFallback(label, item.containerName),
+           { name: label, container: item.containerName }
+@@ -604,7 +589,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+   _scheduleGroupMenuLabelCacheRefresh() {
+     Promise.resolve().then(() => {
+       if (this.initialized) {
+-        this.#refreshGroupMenuLabelCache();
++        this._refreshGroupMenuLabelCache();
+       }
+     });
+   }
+@@ -718,7 +703,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     );
+   }
+ 
+-  async #formatL10nValue(id, fallback, args = undefined) {
++  async _formatL10nValue(id, fallback, args = undefined) {
+     try {
+       const value = args
+         ? await document.l10n.formatValue(id, args)
+@@ -739,12 +724,12 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+         .map(group => this.getGroupLabel(group))
+         .filter(Boolean)
+     );
+-    const firstName = await this.#formatL10nValue(
++    const firstName = await this._formatL10nValue(
+       "personal-groups-new-name",
+       "Group 1",
+       { number: "1" }
+     );
+-    const secondName = await this.#formatL10nValue(
++    const secondName = await this._formatL10nValue(
+       "personal-groups-new-name",
+       "Group 2",
+       { number: "2" }
+@@ -761,7 +746,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+       } else if (number === 2) {
+         candidate = secondName;
+       } else {
+-        candidate = await this.#formatL10nValue(
++        candidate = await this._formatL10nValue(
+           "personal-groups-new-name",
+           `Group ${number}`,
+           { number: String(number) }
+@@ -780,997 +765,6 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     return "Group";
+   }
+ 
+-  #applyUiFontSize() {
+-    const size = this.uiFontSize;
+-    const root = document.documentElement;
+-    if (size >= MIN_UI_FONT_SIZE && size <= MAX_UI_FONT_SIZE) {
+-      root.style.setProperty("--personal-ui-font-size", `${size}px`);
+-    } else {
+-      root.style.removeProperty("--personal-ui-font-size");
+-    }
+-  }
+-
+-  #attachPrefObserver() {
+-    if (this._prefObserver) {
+-      return;
+-    }
+-    this._prefObserver = (subject, topic, data) => {
+-      if (data === PREF_UI_FONT_SIZE) {
+-        this.#applyUiFontSize();
+-      } else if (data === PREF_RAIL_WIDTH) {
+-        this.ui?.applyRailWidth();
+-      } else if (data === PREF_CONTAINERS_ENABLED) {
+-        if (!Services.prefs.getBoolPref(PREF_CONTAINERS_ENABLED, true)) {
+-          this._handleContainersDisabled();
+-        } else {
+-          this.ui?.scheduleUpdate();
+-        }
+-      } else if (data === PREF_VERTICAL_TABS) {
+-        this.ui?.onVerticalTabsChanged();
+-      }
+-    };
+-    Services.prefs.addObserver(PREF_UI_FONT_SIZE, this._prefObserver);
+-    Services.prefs.addObserver(PREF_RAIL_WIDTH, this._prefObserver);
+-    Services.prefs.addObserver(PREF_CONTAINERS_ENABLED, this._prefObserver);
+-    Services.prefs.addObserver(PREF_VERTICAL_TABS, this._prefObserver);
+-  }
+-
+-  #scheduleLocaleRefresh() {
+-    if (this._localeRefreshTimer) {
+-      clearTimeout(this._localeRefreshTimer);
+-    }
+-    this._localeRefreshTimer = window.setTimeout(async () => {
+-      this._localeRefreshTimer = 0;
+-      this.defaultGroupLabel = await this.#formatL10nValue(
+-        "personal-groups-default-name",
+-        DEFAULT_GROUP_LABEL
+-      );
+-      this.defaultStackLabel = await this.#formatL10nValue(
+-        "personal-stacks-default-name",
+-        DEFAULT_STACK_LABEL
+-      );
+-      this.unnamedGroupLabel = await this.#formatL10nValue(
+-        "personal-groups-unnamed",
+-        "Unnamed group"
+-      );
+-      await this.#refreshGroupMenuLabelCache();
+-      this.ui?.scheduleUpdate();
+-    }, 150);
+-  }
+-
+-  async init() {
+-    if (this.initialized) {
+-      return;
+-    }
+-    this.initialized = true;
+-    this.defaultGroupLabel = await this.#formatL10nValue(
+-      "personal-groups-default-name",
+-      DEFAULT_GROUP_LABEL
+-    );
+-    this.defaultStackLabel = await this.#formatL10nValue(
+-      "personal-stacks-default-name",
+-      DEFAULT_STACK_LABEL
+-    );
+-    this.unnamedGroupLabel = await this.#formatL10nValue(
+-      "personal-groups-unnamed",
+-      "Unnamed group"
+-    );
+-    this.privateTabs = new PersonalPrivateTabs(this);
+-    this.privateTabs.prepareRestore();
+-    this.#normalizeGroups();
+-    await this.#refreshGroupMenuLabelCache();
+-    this.#purgeNativeGroupHistory();
+-    this.#attachNativeGroupsObserver();
+-    this.ui = new PersonalGroupsUI(this);
+-    this.ui.init();
+-    this.#installMoveTabOverrides();
+-    this._installAddTabOverride();
+-    this._installDuplicateTabOverride();
+-    this._installSplitViewGuards();
+-    this._attachContainerObserver();
+-    this.#applyUiFontSize();
+-    this.#attachPrefObserver();
+-    this.#attachListeners();
+-    this.downloads = new PersonalGroupDownloads(this);
+-    this.downloads.init();
+-    this.bookmarks = new PersonalGroupBookmarks(this);
+-    this.bookmarks.init();
+-    this.privateTabs.init();
+-    this._cleanupAllStacks();
+-    this.ensureSelectedStackExpanded();
+-    if (!this._localeObserver) {
+-      this._localeObserver = () => this.#scheduleLocaleRefresh();
+-      Services.obs.addObserver(this._localeObserver, "intl:app-locales-changed");
+-    }
+-    this.ui.scheduleUpdate();
+-    this.sync = new PersonalSync(this);
+-    this.sync.init().catch(error => {
+-      console.error("PersonalTabGroups: cannot initialize sync", error);
+-    });
+-  }
+-
+-  #ensureGroupAttrs(group) {
+-    group.setAttribute(PERSONAL_KEEP_EMPTY, "true");
+-    group.saveOnWindowClose = false;
+-    if (!group.hasAttribute(PERSONAL_PINNED_TO_PANEL)) {
+-      group.setAttribute(PERSONAL_PINNED_TO_PANEL, "true");
+-    }
+-  }
+-
+-  #purgeNativeGroupHistory() {
+-    if (this._forgettingNativeGroups) {
+-      return;
+-    }
+-    this._forgettingNativeGroups = true;
+-    try {
+-      for (const group of SessionStore.getSavedTabGroups()) {
+-        if (group.removeAfterRestore) {
+-          // Preserve groups parked for History → Restore Previous Session.
+-          continue;
+-        }
+-        try {
+-          SessionStore.forgetSavedTabGroup(group.id, "user-deleted");
+-        } catch (error) {
+-          // Saved group may already be forgotten.
+-        }
+-      }
+-      try {
+-        for (const group of SessionStore.getClosedTabGroups({
+-          sourceWindow: window,
+-        })) {
+-          try {
+-            SessionStore.forgetClosedTabGroup(window, group.id);
+-          } catch (error) {
+-            // Closed group may already be forgotten.
+-          }
+-        }
+-      } catch (error) {
+-        // Window may not be tracked by SessionStore yet.
+-      }
+-    } catch (error) {
+-      console.error(
+-        "PersonalTabGroups: cannot purge native group history",
+-        error
+-      );
+-    } finally {
+-      this._forgettingNativeGroups = false;
+-    }
+-  }
+-
+-  #attachNativeGroupsObserver() {
+-    if (this._nativeGroupsObserver) {
+-      return;
+-    }
+-    this._nativeGroupsObserver = () => {
+-      if (this._forgettingNativeGroups || this._nativeGroupsCleanupScheduled) {
+-        return;
+-      }
+-      this._nativeGroupsCleanupScheduled = true;
+-      queueMicrotask(() => {
+-        this._nativeGroupsCleanupScheduled = false;
+-        if (this.initialized) {
+-          this.#purgeNativeGroupHistory();
+-        }
+-      });
+-    };
+-    Services.obs.addObserver(
+-      this._nativeGroupsObserver,
+-      "sessionstore-saved-tab-groups-changed"
+-    );
+-  }
+-
+-  #isSpecialTab(tab) {
+-    return (
+-      !tab ||
+-      tab === window.FirefoxViewHandler?.tab ||
+-      tab.hidden ||
+-      tab.closing
+-    );
+-  }
+-
+-  #isGroupableTab(tab) {
+-    return Boolean(
+-      tab && !this.#isSpecialTab(tab) && tab.isConnected && tab.linkedBrowser
+-    );
+-  }
+-
+-  #getOrphanTabs() {
+-    return gBrowser.tabs.filter(
+-      tab => !tab.group && this.#isGroupableTab(tab)
+-    );
+-  }
+-
+-  #normalizeGroups() {
+-    let groups = [...gBrowser.tabGroups];
+-    let active =
+-      groups.find(group => group.hasAttribute(PERSONAL_ACTIVE)) ||
+-      gBrowser.selectedTab?.group ||
+-      groups[0] ||
+-      null;
+-
+-    const orphanTabs = this.#getOrphanTabs();
+-    const pinnedOrphans = new Set(orphanTabs.filter(tab => tab.pinned));
+-
+-    if (!active) {
+-      active = gBrowser.addTabGroup(orphanTabs, {
+-        allowEmpty: !orphanTabs.length,
+-        label: this.defaultGroupLabel,
+-        color: DEFAULT_GROUP_COLOR,
+-      });
+-      active?.setAttribute(PERSONAL_MAIN_GROUP, "true");
+-      active?.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+-    } else if (orphanTabs.length) {
+-      active.addTabs(orphanTabs);
+-    }
+-
+-    if (!active?.isConnected) {
+-      active = gBrowser.addTabGroup([], {
+-        allowEmpty: true,
+-        label: this.defaultGroupLabel,
+-        color: DEFAULT_GROUP_COLOR,
+-      });
+-      active?.setAttribute(PERSONAL_MAIN_GROUP, "true");
+-      active?.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+-    }
+-
+-    groups = [...gBrowser.tabGroups];
+-    if (
+-      groups.length === 1 &&
+-      active &&
+-      !active.hasAttribute(PERSONAL_DEFAULT_LABEL) &&
+-      active.label === "Main"
+-    ) {
+-      // Migrate the auto-created default group from pre-localization profiles.
+-      active.setAttribute(PERSONAL_MAIN_GROUP, "true");
+-      active.setAttribute(PERSONAL_DEFAULT_LABEL, "true");
+-    }
+-    let mainGroup = groups.find(group =>
+-      group.hasAttribute(PERSONAL_MAIN_GROUP)
+-    );
+-    const legacyDefault = groups.find(group =>
+-      group.hasAttribute(PERSONAL_DEFAULT_LABEL)
+-    );
+-    if (!mainGroup && legacyDefault) {
+-      legacyDefault.setAttribute(PERSONAL_MAIN_GROUP, "true");
+-      mainGroup = legacyDefault;
+-    }
+-    if (!mainGroup && groups.length) {
+-      // Recover the main group in profiles where an earlier build removed its
+-      // marker after a rename: the first group is the original main group.
+-      groups[0].setAttribute(PERSONAL_MAIN_GROUP, "true");
+-    }
+-    for (const group of groups) {
+-      this.#ensureGroupAttrs(group);
+-    }
+-    this._validateGroupContainers();
+-
+-    const mainKeep = this.#dedupeMainGroups();
+-    groups = [...gBrowser.tabGroups];
+-    if (this.#moveMainGroupToFront()) {
+-      groups = [...gBrowser.tabGroups];
+-    }
+-    if (!active?.isConnected) {
+-      active =
+-        mainKeep?.isConnected
+-          ? mainKeep
+-          : groups.find(group => group.hasAttribute(PERSONAL_ACTIVE)) ||
+-            groups[0] ||
+-            null;
+-    }
+-
+-    for (const group of groups) {
+-      for (const tab of [...group.tabs]) {
+-        if (pinnedOrphans.has(tab) || tab.pinned) {
+-          if (tab.pinned) {
+-            gBrowser.unpinTab(tab);
+-          }
+-          tab.setAttribute(PERSONAL_PINNED, "true");
+-        }
+-      }
+-      this._sortPinnedTabs(group);
+-    }
+-
+-    this.activeGroup = active;
+-    this.#updateGroupPresentation();
+-
+-    const selected = gBrowser.selectedTab;
+-    if (selected?.group === active) {
+-      this.lastTabByGroup.set(active.id, selected);
+-    } else if (active.tabs.length) {
+-      const target = active.tabs[0];
+-      gBrowser.selectedTab = target;
+-      this.lastTabByGroup.set(active.id, target);
+-    } else {
+-      this._createTabInGroup(active);
+-    }
+-    this.ensureSelectedStackExpanded();
+-  }
+-
+-  #attachListeners() {
+-    this._handlers = {
+-      TabOpen: event => this.#handleTabOpen(event.target),
+-      TabSelect: event => this.#handleTabSelect(event.target),
+-      TabClose: event => this.#handleTabClose(event.target),
+-      TabAttrModified: event => {
+-        if (event.target?.hasAttribute?.(PERSONAL_PINNED)) {
+-          this.ui?.scheduleUpdate();
+-        }
+-      },
+-      TabGroupCreate: event => this.#handleTabGroupCreate(event.target),
+-      TabGroupRemoved: event => this.#handleTabGroupRemoved(event.target),
+-      TabGroupUpdate: () => this.ui?.scheduleUpdate(),
+-      TabGrouped: event => this.#handleTabGrouped(event.detail),
+-      TabUngrouped: event => this.#handleTabUngrouped(event.detail),
+-      TabGroupCollapse: event => this.#handleTabGroupCollapse(event.target),
+-      TabGroupExpand: () => this.ui?.scheduleUpdate(),
+-      TabMove: event => this.#handleTabMove(event.target, event.detail),
+-      SplitViewCreated: () => this.#handleSplitViewCreated(),
+-      unload: () => {
+-        this.sync?.destroy();
+-        this.#detachListeners();
+-      },
+-    };
+-    for (const [type, listener] of Object.entries(this._handlers)) {
+-      window.addEventListener(
+-        type,
+-        listener,
+-        type === "unload" ? { once: true } : false
+-      );
+-    }
+-  }
+-
+-  #detachListeners() {
+-    if (this._nativeGroupsObserver) {
+-      Services.obs.removeObserver(
+-        this._nativeGroupsObserver,
+-        "sessionstore-saved-tab-groups-changed"
+-      );
+-      this._nativeGroupsObserver = null;
+-    }
+-    if (this._originalMoveTabToStart) {
+-      gBrowser.moveTabToStart = this._originalMoveTabToStart;
+-      gBrowser.moveTabToEnd = this._originalMoveTabToEnd;
+-      this._originalMoveTabToStart = null;
+-      this._originalMoveTabToEnd = null;
+-    }
+-    if (this._originalAddTab) {
+-      gBrowser.addTab = this._originalAddTab;
+-      this._originalAddTab = null;
+-    }
+-    if (this._originalDuplicateTab) {
+-      gBrowser.duplicateTab = this._originalDuplicateTab;
+-      this._originalDuplicateTab = null;
+-    }
+-    if (this._originalAddTabSplitView) {
+-      gBrowser.addTabSplitView = this._originalAddTabSplitView;
+-      this._originalAddTabSplitView = null;
+-    }
+-    if (this._originalMoveTabToSplitView) {
+-      gBrowser.moveTabToSplitView = this._originalMoveTabToSplitView;
+-      this._originalMoveTabToSplitView = null;
+-    }
+-    if (this._containerObserver) {
+-      for (const topic of [
+-        "contextual-identity-created",
+-        "contextual-identity-updated",
+-        "contextual-identity-reordered",
+-        "contextual-identity-deleted",
+-      ]) {
+-        Services.obs.removeObserver(this._containerObserver, topic);
+-      }
+-      this._containerObserver = null;
+-    }
+-    if (this._localeObserver) {
+-      Services.obs.removeObserver(
+-        this._localeObserver,
+-        "intl:app-locales-changed"
+-      );
+-      this._localeObserver = null;
+-    }
+-    if (this._prefObserver) {
+-      Services.prefs.removeObserver(PREF_UI_FONT_SIZE, this._prefObserver);
+-      Services.prefs.removeObserver(PREF_RAIL_WIDTH, this._prefObserver);
+-      Services.prefs.removeObserver(PREF_CONTAINERS_ENABLED, this._prefObserver);
+-      Services.prefs.removeObserver(PREF_VERTICAL_TABS, this._prefObserver);
+-      this._prefObserver = null;
+-    }
+-    if (this._localeRefreshTimer) {
+-      clearTimeout(this._localeRefreshTimer);
+-      this._localeRefreshTimer = 0;
+-    }
+-    if (!this._handlers) {
+-      return;
+-    }
+-    for (const [type, listener] of Object.entries(this._handlers)) {
+-      if (type !== "unload") {
+-        window.removeEventListener(type, listener);
+-      }
+-    }
+-    this._handlers = null;
+-  }
+-
+-  #handleTabOpen(tab) {
+-    this.ui?.flushLayoutForTabChange?.();
+-    if (isPrivateContainerTab(tab)) {
+-      markPrivateTab(tab);
+-      this.privateTabs?.markTabPrivate(tab);
+-    }
+-    if (
+-      !this.initialized ||
+-      this.suppressEvents ||
+-      this.#isSpecialTab(tab)
+-    ) {
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    if (tab.group) {
+-      const group = tab.group;
+-      queueMicrotask(() => {
+-        if (
+-          this.initialized &&
+-          !this.suppressEvents &&
+-          group.isConnected
+-        ) {
+-          this.#removeClosePlaceholders(group, tab);
+-          if (this._needsContainerEnforcement(tab)) {
+-            this._enforceTabContainerPlacement(tab);
+-          }
+-          this.#updateGroupPresentation();
+-        }
+-      });
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    queueMicrotask(() => {
+-      if (
+-        !this.initialized ||
+-        !this.#isGroupableTab(tab) ||
+-        tab.group ||
+-        this.suppressEvents
+-      ) {
+-        return;
+-      }
+-      this.#adoptTab(tab);
+-    });
+-    this.ui?.scheduleUpdate();
+-  }
+-
+-  #handleTabSelect(tab) {
+-    if (!this.initialized || !tab || this.switching || this.suppressEvents) {
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    if (!this.#isGroupableTab(tab)) {
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    if (tab.group) {
+-      if (tab.group !== this.activeGroup) {
+-        const previousActive = this.activeGroup;
+-        if (
+-          previousActive?.isConnected &&
+-          previousActive.tabs.length <= 1
+-        ) {
+-          // Selection can move to another group while the last tab of the
+-          // active group is being closed. Re-check once the close finishes;
+-          // if that group ended up empty, keep it active with a fresh tab.
+-          const candidate = previousActive;
+-          queueMicrotask(() => {
+-            if (
+-              this.initialized &&
+-              !this.suppressEvents &&
+-              !window.closed &&
+-              candidate.isConnected &&
+-              !candidate.tabs.length
+-            ) {
+-              this._keepGroupActiveWithTab(candidate);
+-            }
+-          });
+-        }
+-        this.activateGroup(tab.group, { skipSelect: true });
+-      }
+-      this.lastTabByGroup.set(tab.group.id, tab);
+-      this._expandStackForTab(tab);
+-    } else {
+-      queueMicrotask(() => {
+-        if (
+-          this.initialized &&
+-          this.#isGroupableTab(tab) &&
+-          !tab.group &&
+-          !this.suppressEvents
+-        ) {
+-          this.#adoptTab(tab);
+-        }
+-      });
+-    }
+-    this.ui?.scheduleUpdate();
+-  }
+-
+-  _keepGroupActiveWithTab(group) {
+-    if (
+-      !this.initialized ||
+-      this.suppressEvents ||
+-      window.closed ||
+-      !group?.isConnected ||
+-      group.tabs.length
+-    ) {
+-      return;
+-    }
+-    if (this.activeGroup !== group) {
+-      this.activateGroup(group, { createPlaceholder: true });
+-      if (this.activeGroup !== group) {
+-        return;
+-      }
+-      if (group.tabs.length) {
+-        this.ui?.scheduleUpdate();
+-        return;
+-      }
+-    }
+-    // Adopt any orphan tabs first, otherwise open a fresh tab in the group.
+-    const orphans = this.#getOrphanTabs();
+-    if (orphans.length) {
+-      this.#adoptTabsInto(group, orphans);
+-      const target =
+-        orphans.find(tab => tab.isConnected) || group.tabs[0];
+-      if (target) {
+-        if (gBrowser.selectedTab !== target) {
+-          gBrowser.selectedTab = target;
+-        }
+-        this.lastTabByGroup.set(group.id, target);
+-      }
+-    } else {
+-      this._createTabInGroup(group, { placeholder: true });
+-    }
+-    this.ui?.scheduleUpdate();
+-  }
+-
+-  #removeClosePlaceholders(group, keepTab = null) {
+-    if (!group?.isConnected) {
+-      return;
+-    }
+-    const placeholders = group.tabs.filter(
+-      tab => tab !== keepTab && tab.hasAttribute(PERSONAL_CLOSE_PLACEHOLDER)
+-    );
+-    if (!placeholders.length) {
+-      return;
+-    }
+-    this.suppressEvents++;
+-    try {
+-      for (const tab of placeholders) {
+-        if (!tab.isConnected) {
+-          continue;
+-        }
+-        if (group.tabs.length > 1) {
+-          gBrowser.removeTab(tab, {
+-            animate: false,
+-            skipSessionStore: true,
+-          });
+-        } else {
+-          tab.removeAttribute(PERSONAL_CLOSE_PLACEHOLDER);
+-        }
+-      }
+-    } finally {
+-      this.suppressEvents--;
+-    }
+-    this.ui?.scheduleUpdate();
+-  }
+-
+-  #handleTabClose(tab) {
+-    this.ui?.prepareTabCloseWidthHold?.(tab);
+-    if (!this.initialized) {
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    if (!this.suppressEvents && tab?.group?.isConnected && getTabStackId(tab)) {
+-      if (this._rememberSlotForClosingTab(tab)) {
+-        this.sync?.notifyLocalChange();
+-        this.ui?.scheduleUpdate();
+-      }
+-    }
+-    if (this.suppressEvents) {
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    if (tab?.group?.isConnected && tab.group === this.activeGroup) {
+-      this._closingActiveGroup = tab.group;
+-    }
+-    this.ui?.scheduleUpdate();
+-    queueMicrotask(() => {
+-      if (!this.initialized || this.suppressEvents || window.closed) {
+-        return;
+-      }
+-      for (const group of [...gBrowser.tabGroups]) {
+-        if (group?.isConnected && cleanupGroupStacks(group)) {
+-          this.sync?.notifyLocalChange();
+-        }
+-      }
+-      const closing = this._closingActiveGroup;
+-      this._closingActiveGroup = null;
+-      let active = this.activeGroup;
+-      if (closing?.isConnected && closing !== active) {
+-        // Native close selection can fall back to a tab in another collapsed
+-        // personal group; keep the group whose tab was closed active.
+-        this.activeGroup = closing;
+-        this.#updateGroupPresentation();
+-        active = closing;
+-      }
+-      if (!active?.isConnected) {
+-        return;
+-      }
+-      const usableTabs = [...active.tabs].filter(
+-        tab => tab?.isConnected && !tab.closing && !tab.hidden
+-      );
+-      if (!usableTabs.length) {
+-        // Closing all tabs of the active group keeps the group active and
+-        // replaces the tabs with a fresh one in the same group.
+-        this._keepGroupActiveWithTab(active);
+-        return;
+-      }
+-      if (closing && closing !== active) {
+-        return;
+-      }
+-      const selected = gBrowser.selectedTab;
+-      const selectedValid =
+-        selected?.isConnected &&
+-        !selected.closing &&
+-        selected.group === active &&
+-        selected.visible;
+-      if (selectedValid) {
+-        this.lastTabByGroup.set(active.id, selected);
+-        return;
+-      }
+-      const remembered = this.lastTabByGroup.get(active.id);
+-      const rememberedValid =
+-        remembered?.isConnected &&
+-        !remembered.closing &&
+-        remembered.group === active &&
+-        !remembered.hidden;
+-      const visibleTabs = usableTabs.filter(
+-        tab => !tab.hasAttribute(ATTR_STACK_HIDDEN)
+-      );
+-      const target =
+-        rememberedValid && !remembered.hasAttribute(ATTR_STACK_HIDDEN)
+-          ? remembered
+-          : visibleTabs[0] ||
+-            (rememberedValid ? remembered : usableTabs[0]) ||
+-            null;
+-      if (!target) {
+-        return;
+-      }
+-      if (target.hasAttribute(ATTR_STACK_HIDDEN)) {
+-        this._expandStackForTab(target);
+-        this.ui?.render();
+-      }
+-      if (gBrowser.selectedTab !== target) {
+-        gBrowser.selectedTab = target;
+-      }
+-      this.lastTabByGroup.set(active.id, target);
+-      this.ui?.scheduleUpdate();
+-    });
+-  }
+-
+-  #dedupeMainGroups(newGroup = null) {
+-    const mainGroups = this.groups.filter(
+-      group =>
+-        group.isConnected &&
+-        (group.hasAttribute(PERSONAL_MAIN_GROUP) ||
+-          group.hasAttribute(PERSONAL_DEFAULT_LABEL))
+-    );
+-    if (mainGroups.length < 2) {
+-      return mainGroups[0] || null;
+-    }
+-    let keep;
+-    if (newGroup?.isConnected) {
+-      keep = mainGroups.find(group => group !== newGroup) || newGroup;
+-    } else {
+-      keep = mainGroups[0];
+-    }
+-    if (!keep?.isConnected) {
+-      return null;
+-    }
+-    let changed = false;
+-    for (const group of mainGroups) {
+-      if (group === keep || !group.isConnected) {
+-        continue;
+-      }
+-      if (this.#mergeDuplicateMainGroup(keep, group)) {
+-        changed = true;
+-      }
+-    }
+-    keep.setAttribute(PERSONAL_MAIN_GROUP, "true");
+-    if (changed) {
+-      this.ui?.scheduleUpdate();
+-    }
+-    return keep;
+-  }
+-
+-  #mergeDuplicateMainGroup(keep, duplicate) {
+-    if (!keep?.isConnected || !duplicate?.isConnected || keep === duplicate) {
+-      return false;
+-    }
+-    const movedTabs = [...duplicate.tabs];
+-    if (movedTabs.length) {
+-      this.suppressEvents++;
+-      try {
+-        keep.addTabs(movedTabs);
+-      } catch (error) {
+-        console.error(
+-          "PersonalTabGroups: cannot merge duplicate main group",
+-          error
+-        );
+-        return false;
+-      } finally {
+-        this.suppressEvents--;
+-      }
+-      this._sortPinnedTabs(keep);
+-    }
+-    if (this.activeGroup === duplicate) {
+-      this.activeGroup = keep;
+-    }
+-    this.lastTabByGroup.delete(duplicate.id);
+-    this.#removeGroupNode(duplicate);
+-    this.#ensureGroupAttrs(keep);
+-    keep.setAttribute(PERSONAL_MAIN_GROUP, "true");
+-    this.sync?.notifyLocalChange();
+-    return true;
+-  }
+-
+-  #handleTabGroupCreate(group) {
+-    if (!this.initialized || !group) {
+-      return;
+-    }
+-    queueMicrotask(() => {
+-      if (!group.isConnected) {
+-        return;
+-      }
+-      this.#ensureGroupAttrs(group);
+-      const keep = this.#dedupeMainGroups(
+-        group.hasAttribute(PERSONAL_MAIN_GROUP) ? group : null
+-      );
+-      const target = group.isConnected ? group : keep;
+-      if (target?.isConnected) {
+-        this.sync?.ensureGroupCloud(target);
+-      }
+-      if (
+-        !this.suppressEvents &&
+-        target?.isConnected &&
+-        target.tabs.length
+-      ) {
+-        this.activateGroup(target);
+-      } else {
+-        this.ui?.scheduleUpdate();
+-      }
+-      this._scheduleGroupMenuLabelCacheRefresh();
+-    });
+-  }
+-
+-  #handleTabGroupRemoved(group) {
+-    if (!this.initialized || this.suppressEvents) {
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    if (this.activeGroup === group) {
+-      const next =
+-        this.groups.find(item => item !== group && item.tabs.length) ||
+-        this.groups.find(item => item !== group);
+-      this.activeGroup = null;
+-      this.lastTabByGroup.delete(group.id);
+-      if (next) {
+-        this.activateGroup(next);
+-      } else {
+-        this.#createDefaultGroup();
+-      }
+-    }
+-    this._scheduleGroupMenuLabelCacheRefresh();
+-    this.ui?.scheduleUpdate();
+-  }
+-
+-  #handleTabGrouped(tab) {
+-    if (!this.initialized || !tab || this.suppressEvents) {
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    if (tab.group) {
+-      const group = tab.group;
+-      queueMicrotask(() => {
+-        if (
+-          this.initialized &&
+-          !this.suppressEvents &&
+-          group.isConnected
+-        ) {
+-          if (getTabStackId(tab) && cleanupGroupStacks(group)) {
+-            this.sync?.notifyLocalChange();
+-          }
+-          this.#removeClosePlaceholders(group, tab);
+-          if (this._needsContainerEnforcement(tab)) {
+-            this._enforceTabContainerPlacement(tab);
+-          }
+-          this.#updateGroupPresentation();
+-        }
+-      });
+-    }
+-    if (
+-      tab === gBrowser.selectedTab &&
+-      tab.group &&
+-      tab.group !== this.activeGroup
+-    ) {
+-      this.activateGroup(tab.group, { skipSelect: true });
+-    }
+-    this.ui?.scheduleUpdate();
+-  }
+-
+-  #handleTabUngrouped(tab) {
+-    if (!this.initialized || !tab || this.suppressEvents) {
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    let attempts = 0;
+-    const adopt = () => {
+-      if (!this.initialized || !tab?.isConnected || this.suppressEvents) {
+-        return;
+-      }
+-      if (
+-        attempts < 100 &&
+-        (tab._dragData || gBrowser.tabContainer.hasAttribute("movingtab"))
+-      ) {
+-        attempts++;
+-        window.setTimeout(adopt, 40);
+-        return;
+-      }
+-      if (this.#isGroupableTab(tab) && !tab.group) {
+-        const previousOrder = this._pendingMoveOrders.get(tab) || null;
+-        this.#adoptTab(tab);
+-        if (tab.group) {
+-          this._pendingMoveOrders.delete(tab);
+-          if (previousOrder) {
+-            this._restoreTabPositionFromOrder(tab.group, tab, previousOrder);
+-          }
+-          this._reconcileStackAfterMove(tab);
+-        }
+-      }
+-    };
+-    window.setTimeout(adopt, 40);
+-    this.ui?.scheduleUpdate();
+-  }
+-
+-  #handleTabGroupCollapse(group) {
+-    if (!this.switching && group === this.activeGroup && group.collapsed) {
+-      group.collapsed = false;
+-    }
+-  }
+-
+-  #adoptTab(tab) {
+-    if (!tab?.isConnected || tab.group || tab.closing) {
+-      return;
+-    }
+-    let group = this.activeGroup;
+-    let shouldActivate = false;
+-    const contextId = getTabContainerId(tab);
+-    if (
+-      !isPrivateTab(tab) &&
+-      contextId > 0 &&
+-      isContainersEnabled() &&
+-      isPublicContainerId(contextId)
+-    ) {
+-      group = this.getGroupForContainer(contextId);
+-      if (!group) {
+-        group = this.ensureContainerGroup(contextId);
+-        shouldActivate = true;
+-      }
+-      if (group && gBrowser.selectedTab === tab) {
+-        shouldActivate = true;
+-      }
+-    } else if (
+-      !isPrivateTab(tab) &&
+-      this.isContainerGroup(this.activeGroup)
+-    ) {
+-      // An ordinary (default-context) tab must never be mixed into a
+-      // container-bound group. Route it to an ordinary group instead.
+-      group = this._getOrCreateOrdinaryGroup();
+-      shouldActivate = gBrowser.selectedTab === tab;
+-    }
+-    if (!group?.isConnected) {
+-      group = this.groups[0];
+-      if (!this.activeGroup?.isConnected) {
+-        this.activeGroup = group;
+-      }
+-    }
+-    if (!group) {
+-      return;
+-    }
+-    let activateAfter = false;
+-    const previousStackId = getTabStackId(tab);
+-    if (previousStackId && !lookupStackById(group, previousStackId)) {
+-      setTabStackId(tab, "");
+-    }
+-    this.suppressEvents++;
+-    this.switching = true;
+-    try {
+-      group.addTabs([tab]);
+-      activateAfter = shouldActivate && group !== this.activeGroup;
+-    } catch (error) {
+-      console.error("PersonalTabGroups: cannot adopt tab", error);
+-    } finally {
+-      this.suppressEvents--;
+-      this.switching = false;
+-    }
+-    if (activateAfter && gBrowser.selectedTab === tab) {
+-      this.activateGroup(group, { skipSelect: true });
+-    }
+-    if (gBrowser.selectedTab === tab) {
+-      this.lastTabByGroup.set(group.id, tab);
+-    }
+-    if (tab.group === group) {
+-      this.#removeClosePlaceholders(group, tab);
+-    }
+-    this.sync?.notifyLocalChange();
+-    this.ui?.scheduleUpdate();
+-  }
+-
+-  #adoptTabsInto(group, tabs) {
+-    if (!group?.isConnected || !tabs?.length) {
+-      return;
+-    }
+-    let adopted = [];
+-    this.suppressEvents++;
+-    try {
+-      adopted = tabs.filter(tab => tab?.isConnected && !tab.group);
+-      group.addTabs(adopted);
+-      this._sortPinnedTabs(group);
+-    } catch (error) {
+-      console.error("PersonalTabGroups: cannot move orphan tabs", error);
+-    } finally {
+-      this.suppressEvents--;
+-    }
+-    if (adopted.length) {
+-      this.#removeClosePlaceholders(group, adopted[0]);
+-      this.sync?.notifyLocalChange();
+-    }
+-  }
+-
+-  #handleTabMove(tab, detail = null) {
+-    if (!this.initialized || this.suppressEvents) {
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    if (!tab?.group) {
+-      const pendingOrder = this._previousOrderForMove(tab, detail);
+-      if (pendingOrder) {
+-        this._pendingMoveOrders.set(tab, pendingOrder);
+-      }
+-      this.ui?.scheduleUpdate();
+-      return;
+-    }
+-    let attempts = 0;
+-    const run = () => {
+-      if (!this.initialized || !tab?.isConnected || !tab.group) {
+-        return;
+-      }
+-      if (
+-        attempts < 100 &&
+-        (tab._dragData || gBrowser.tabContainer.hasAttribute("movingtab"))
+-      ) {
+-        attempts++;
+-        window.setTimeout(run, 40);
+-        return;
+-      }
+-      if (this.suppressEvents) {
+-        return;
+-      }
+-      this.ui?.endTabDragCollapse?.();
+-      this._pendingMoveOrders.delete(tab);
+-      this.suppressEvents++;
+-      try {
+-        this._sortPinnedTabs(tab.group);
+-        this._reconcileStackAfterMove(tab);
+-      } finally {
+-        this.suppressEvents--;
+-      }
+-      this.ui?.scheduleUpdate();
+-    };
+-    queueMicrotask(run);
+-  }
+-
+   getContextCloseTabs(tab, direction) {
+     return getContextCloseTabs(tab, direction);
+   }
+@@ -1855,7 +849,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     return scope;
+   }
+ 
+-  #installMoveTabOverrides() {
++  _installMoveTabOverrides() {
+     if (this._originalMoveTabToStart) {
+       return;
+     }
+@@ -1885,7 +879,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     );
+   }
+ 
+-  #handleSplitViewCreated() {
++  _handleSplitViewCreated() {
+     // Pinned tabs (even personal-pinned ones) are not supported inside a
+     // Split View: keep the pinned rail and wrapper ordering unambiguous.
+     let changed = false;
+@@ -1959,7 +953,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     this.ui?.scheduleUpdate();
+   }
+ 
+-  #removeGroupNode(group) {
++  _removeGroupNode(group) {
+     if (!group?.isConnected) {
+       return;
+     }
+@@ -1974,14 +968,14 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     gBrowser.tabContainer._invalidateCachedTabs?.();
+   }
+ 
+-  #updateGroupPresentation() {
++  _updateGroupPresentation() {
+     const active = this.activeGroup;
+     if (!active?.isConnected) {
+       return;
+     }
+     for (const group of gBrowser.tabGroups) {
+       const isActive = group === active;
+-      this.#ensureGroupAttrs(group);
++      this._ensureGroupAttrs(group);
+       group.toggleAttribute(PERSONAL_ACTIVE, isActive);
+       group.toggleAttribute(PERSONAL_INACTIVE, !isActive);
+       if (group.collapsed !== !isActive) {
+@@ -2022,7 +1016,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     return tab;
+   }
+ 
+-  #createDefaultGroup(initialTabs = []) {
++  _createDefaultGroup(initialTabs = []) {
+     const group = this._addGroup(
+       initialTabs,
+       this.defaultGroupLabel,
+@@ -2049,7 +1043,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+       color,
+     });
+     if (group) {
+-      this.#ensureGroupAttrs(group);
++      this._ensureGroupAttrs(group);
+       group.setAttribute(PERSONAL_PINNED_TO_PANEL, "true");
+       if (tabs.some(tab => tab.hasAttribute(PERSONAL_PINNED))) {
+         this._sortPinnedTabs(group);
+@@ -2076,14 +1070,14 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+         this.lastTabByGroup.set(this.activeGroup.id, selected);
+       }
+       this.activeGroup = group;
+-      this.#updateGroupPresentation();
++      this._updateGroupPresentation();
+       this.bookmarks?.onActiveGroupChanged?.(group);
+       if (!skipSelect) {
+         let target = this.lastTabByGroup.get(group.id);
+         if (
+           !target?.isConnected ||
+           target.group !== group ||
+-          this.#isSpecialTab(target)
++          this._isSpecialTab(target)
+         ) {
+           target = group.tabs[0] || null;
+         }
+@@ -2122,7 +1116,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+ 
+   async groupTabsInNewGroup(tabs) {
+     const list = [...new Set(tabs || [])].filter(tab =>
+-      this.#isGroupableTab(tab)
++      this._isGroupableTab(tab)
+     );
+     if (!list.length) {
+       return null;
+@@ -2314,7 +1308,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     }
+     const candidates = [...new Set(tabs || [])].filter(
+       tab =>
+-        tab?.isConnected && tab.group !== target && this.#isGroupableTab(tab)
++        tab?.isConnected && tab.group !== target && this._isGroupableTab(tab)
+     );
+     if (!candidates.length) {
+       return false;
+@@ -2369,7 +1363,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+       this.switching = false;
+     }
+     if (movedTab) {
+-      this.#removeClosePlaceholders(target, movedTab);
++      this._removeClosePlaceholders(target, movedTab);
+     }
+     this.sync?.notifyLocalChange();
+     if (selectedMoved) {
+@@ -2494,7 +1488,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+           canceled = true;
+         } else {
+           if (group.isConnected) {
+-            this.#removeGroupNode(group);
++            this._removeGroupNode(group);
+           }
+           if (this.activeGroup === group) {
+             this.activeGroup = null;
+@@ -2511,9 +1505,9 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+         this.ui?.scheduleUpdate();
+         return false;
+       }
+-      const orphans = this.#getOrphanTabs();
++      const orphans = this._getOrphanTabs();
+       if (orphans.length) {
+-        this.#adoptTabsInto(target, orphans);
++        this._adoptTabsInto(target, orphans);
+       }
+       if ((wasActive || !this.activeGroup?.isConnected) && target?.isConnected) {
+         this.activateGroup(target);
+@@ -2540,7 +1534,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+         canceled = true;
+       } else {
+         if (group.isConnected) {
+-          this.#removeGroupNode(group);
++          this._removeGroupNode(group);
+         }
+         if (this.activeGroup === group) {
+           this.activeGroup = null;
+@@ -2558,7 +1552,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+       return false;
+     }
+ 
+-    const orphans = this.#getOrphanTabs();
++    const orphans = this._getOrphanTabs();
+     if (!this.activeGroup?.isConnected) {
+       // Deleting the active group always returns to the main/home group.
+       const next =
+@@ -2567,14 +1561,14 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+           : null;
+       if (next) {
+         if (orphans.length) {
+-          this.#adoptTabsInto(next, orphans);
++          this._adoptTabsInto(next, orphans);
+         }
+         this.activateGroup(next);
+       } else {
+-        this.#createDefaultGroup(orphans);
++        this._createDefaultGroup(orphans);
+       }
+     } else if (orphans.length) {
+-      this.#adoptTabsInto(this.activeGroup, orphans);
++      this._adoptTabsInto(this.activeGroup, orphans);
+       const selected = gBrowser.selectedTab;
+       if (selected?.group !== this.activeGroup) {
+         const target = this.activeGroup.tabs[0];
+@@ -2592,7 +1586,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+     if (!group?.isConnected) {
+       return;
+     }
+-    this.#removeGroupNode(group);
++    this._removeGroupNode(group);
+   }
+ 
+   ensureValidActiveGroupAfterSync() {
+@@ -2609,14 +1603,14 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+       if (next) {
+         this.activateGroup(next, { createPlaceholder: true });
+       } else {
+-        this.#createDefaultGroup();
++        this._createDefaultGroup();
+       }
+-      this.#updateGroupPresentation();
++      this._updateGroupPresentation();
+       return;
+     }
+     if (!active.tabs.length) {
+       this._keepGroupActiveWithTab(active);
+-      this.#updateGroupPresentation();
++      this._updateGroupPresentation();
+       return;
+     }
+     const selected = gBrowser.selectedTab;
+@@ -2633,7 +1627,7 @@ class PersonalTabGroupsManager extends PersonalTabGroupsContainersBase {
+         this.lastTabByGroup.set(active.id, target);
+       }
+     }
+-    this.#updateGroupPresentation();
++    this._updateGroupPresentation();
+   }
+ }
+ 
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 8578c4bba23a..655073e8f830 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -6,6 +6,7 @@ browser.jar:
+   content/browser/personal/personal-tab-groups.mjs       (content/personal-tab-groups.mjs)
+   content/browser/personal/personal-tab-groups-stacks.mjs (content/personal-tab-groups-stacks.mjs)
+   content/browser/personal/personal-tab-groups-containers.mjs (content/personal-tab-groups-containers.mjs)
++  content/browser/personal/personal-tab-groups-lifecycle.mjs (content/personal-tab-groups-lifecycle.mjs)
+   content/browser/personal/personal-tab-groups-context.mjs (content/personal-tab-groups-context.mjs)
+   content/browser/personal/personal-group-downloads.mjs  (content/personal-group-downloads.mjs)
+   content/browser/personal/personal-group-bookmarks.mjs  (content/personal-group-bookmarks.mjs)
