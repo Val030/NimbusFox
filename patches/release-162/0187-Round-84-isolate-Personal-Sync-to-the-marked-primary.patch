@@ -1,0 +1,315 @@
+From ae8d8425c6b1419c2f1edd06faa3a841599f6ec2 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 22:27:13 +0300
+Subject: [PATCH 187/187] Round 84: isolate Personal Sync to the marked primary
+ window
+
+Mark the primary browser window persistently in sessionstore and run Personal Sync only there. Remove ownership takeover so closing the primary window leaves extra windows local and never overwrites cloud groups. Show the existing local-window hint when Settings is opened in a local window.
+---
+ .../personal/content/personal-sync-owner.mjs  | 83 ++++++++++++++++++-
+ .../content/personal-sync-settings.mjs        | 23 ++++-
+ .../personal/content/personal-sync.mjs        | 70 ++++------------
+ .../content/personal-tab-groups-lifecycle.mjs |  5 ++
+ 4 files changed, 122 insertions(+), 59 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-sync-owner.mjs b/browser/components/personal/content/personal-sync-owner.mjs
+index 74937b47b082..c3f9144a6d9f 100644
+--- a/browser/components/personal/content/personal-sync-owner.mjs
++++ b/browser/components/personal/content/personal-sync-owner.mjs
+@@ -4,17 +4,98 @@
+ 
+ // Process-wide ownership flag and controller registry for Personal Sync.
+ // Imported without the `{ global: "current" }` option so all browser windows
+-// and the Settings page share one module instance. Only the first (primary)
++// and the Settings page share one module instance. Only the marked primary
+ // window runs sync; extra windows stay local. Settings reads the active
+ // controller from here and listens to the observer topic when it changes.
+ 
+ export const SYNC_CONTROLLER_CHANGED_TOPIC =
+   "personal-sync-controller-changed";
+ 
++const PRIMARY_WINDOW_KEY = "personal-sync-primary";
++const PRIMARY_WINDOW_CLAIMED_PREF =
++  "browser.personal.sync.primaryWindowClaimed";
++
++const { SessionStore } = ChromeUtils.importESModule(
++  "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs"
++);
++
+ let ownerToken = null;
+ let activeController = null;
+ let pendingAuthUrl = "";
+ 
++export function isPrimarySyncWindow(win) {
++  if (!win || win.closed) {
++    return false;
++  }
++  try {
++    return (
++      SessionStore.getCustomWindowValue(win, PRIMARY_WINDOW_KEY) === "true"
++    );
++  } catch (error) {
++    return false;
++  }
++}
++
++function hasPrimarySyncWindow() {
++  try {
++    for (const win of Services.wm.getEnumerator("navigator:browser")) {
++      if (isPrimarySyncWindow(win)) {
++        return true;
++      }
++    }
++  } catch (error) {
++    // Best-effort scan.
++  }
++  return false;
++}
++
++function markPrimarySyncWindow(win) {
++  try {
++    SessionStore.setCustomWindowValue(win, PRIMARY_WINDOW_KEY, "true");
++    return true;
++  } catch (error) {
++    return false;
++  }
++}
++
++function markPrimaryWindowClaimed() {
++  try {
++    if (
++      !Services.prefs.getBoolPref(PRIMARY_WINDOW_CLAIMED_PREF, false)
++    ) {
++      Services.prefs.setBoolPref(PRIMARY_WINDOW_CLAIMED_PREF, true);
++    }
++  } catch (error) {
++    // Ignore preference write failures.
++  }
++}
++
++export function ensurePrimarySyncWindowRole(win) {
++  if (isPrimarySyncWindow(win)) {
++    markPrimaryWindowClaimed();
++    return true;
++  }
++  if (!win || win.closed) {
++    return false;
++  }
++  try {
++    if (Services.prefs.getBoolPref(PRIMARY_WINDOW_CLAIMED_PREF, false)) {
++      return false;
++    }
++  } catch (error) {
++    // Fall back to the window marker check below.
++  }
++  if (hasPrimarySyncWindow()) {
++    markPrimaryWindowClaimed();
++    return false;
++  }
++  if (!markPrimarySyncWindow(win)) {
++    return false;
++  }
++  markPrimaryWindowClaimed();
++  return true;
++}
++
+ function notifyControllerChanged() {
+   try {
+     Services.obs.notifyObservers(null, SYNC_CONTROLLER_CHANGED_TOPIC);
+diff --git a/browser/components/personal/content/personal-sync-settings.mjs b/browser/components/personal/content/personal-sync-settings.mjs
+index 9f627e968f43..b3a2186f71cc 100644
+--- a/browser/components/personal/content/personal-sync-settings.mjs
++++ b/browser/components/personal/content/personal-sync-settings.mjs
+@@ -22,10 +22,13 @@ import {
+   renderVault,
+ } from "chrome://browser/content/personal/personal-sync-settings-templates.mjs";
+ 
+-const { SYNC_CONTROLLER_CHANGED_TOPIC, getSyncController } =
+-  ChromeUtils.importESModule(
+-    "chrome://browser/content/personal/personal-sync-owner.mjs"
+-  );
++const {
++  SYNC_CONTROLLER_CHANGED_TOPIC,
++  getSyncController,
++  isPrimarySyncWindow,
++} = ChromeUtils.importESModule(
++  "chrome://browser/content/personal/personal-sync-owner.mjs"
++);
+ 
+ const PANE_INTERNAL_NAME = "panePersonalSync";
+ 
+@@ -651,6 +654,18 @@ export class PersonalSyncSettings extends MozLitElement {
+ 
+   render() {
+     if (!this._syncAvailable || !this._status) {
++      const topChromeWindow =
++        window.browsingContext?.topChromeWindow || null;
++      if (topChromeWindow && !isPrimarySyncWindow(topChromeWindow)) {
++        return html`
++          <link rel="stylesheet" href="chrome://browser/content/personal/personal-sync-settings.css" />
++          <div class="sync-settings">
++            <div class="sync-banner sync-banner-info" role="status" data-l10n-id="personal-sync-other-window-hint">
++              Sync runs in the main browser window. Groups and tabs in this window stay local.
++            </div>
++          </div>
++        `;
++      }
+       return html`
+         <link rel="stylesheet" href="chrome://browser/content/personal/personal-sync-settings.css" />
+         <p class="sync-hint" data-l10n-id="personal-sync-unavailable">
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index ba35af45dd6e..6476420ce24b 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -30,8 +30,8 @@ const { AddonManager } = ChromeUtils.importESModule(
+ );
+ 
+ const {
+-  SYNC_CONTROLLER_CHANGED_TOPIC,
+   acquireSyncOwnership,
++  isPrimarySyncWindow,
+   registerSyncController,
+   releaseSyncOwnership,
+   unregisterSyncController,
+@@ -56,7 +56,7 @@ export class PersonalSync extends PersonalSyncCategoriesBase {
+     this.groupsKey = null;
+     this._initPromise = null;
+     this._ownerToken = null;
+-    this._ownershipObserver = null;
++    this._isPrimaryWindow = false;
+     this._destroyed = false;
+     this._applying = false;
+     this._syncRunning = false;
+@@ -104,11 +104,15 @@ export class PersonalSync extends PersonalSyncCategoriesBase {
+     if (this._initPromise) {
+       return this._initPromise;
+     }
++    this._isPrimaryWindow = isPrimarySyncWindow(window);
++    if (!this._isPrimaryWindow) {
++      this.active = false;
++      this._initPromise = Promise.resolve();
++      this.ready = this._initPromise;
++      return this._initPromise;
++    }
+     this.active = this.#acquireOwnership();
+     if (!this.active) {
+-      // Another browser window currently owns Personal Sync. Wait for it to
+-      // release ownership so this window can take over if the owner closes.
+-      this.#watchForOwnership();
+       this._initPromise = Promise.resolve();
+       this.ready = this._initPromise;
+       return this._initPromise;
+@@ -123,51 +127,6 @@ export class PersonalSync extends PersonalSyncCategoriesBase {
+     return this._initPromise;
+   }
+ 
+-  #watchForOwnership() {
+-    if (this._ownershipObserver) {
+-      return;
+-    }
+-    this._ownershipObserver = {
+-      observe: () => this.#tryTakeOverOwnership(),
+-    };
+-    Services.obs.addObserver(
+-      this._ownershipObserver,
+-      SYNC_CONTROLLER_CHANGED_TOPIC
+-    );
+-  }
+-
+-  #stopWatchingOwnership() {
+-    if (!this._ownershipObserver) {
+-      return;
+-    }
+-    try {
+-      Services.obs.removeObserver(
+-        this._ownershipObserver,
+-        SYNC_CONTROLLER_CHANGED_TOPIC
+-      );
+-    } catch (error) {
+-      // Ignore observer cleanup failures.
+-    }
+-    this._ownershipObserver = null;
+-  }
+-
+-  #tryTakeOverOwnership() {
+-    if (
+-      this.active ||
+-      this._destroyed ||
+-      Services.startup.shuttingDown ||
+-      this._ownerWindow?.closed
+-    ) {
+-      return;
+-    }
+-    if (!this.#acquireOwnership()) {
+-      return;
+-    }
+-    this.active = true;
+-    this.#stopWatchingOwnership();
+-    this.#startActive();
+-  }
+-
+   #acquireOwnership() {
+     const token = crypto.randomUUID();
+     if (!acquireSyncOwnership(token)) {
+@@ -478,7 +437,6 @@ export class PersonalSync extends PersonalSyncCategoriesBase {
+     }
+     this._destroyed = true;
+     this.active = false;
+-    this.#stopWatchingOwnership();
+     this._clearTimers();
+     this._cancelAuthFlow();
+     this._authFlow?.destroy();
+@@ -487,8 +445,7 @@ export class PersonalSync extends PersonalSyncCategoriesBase {
+     this.#detachWindowListeners();
+     this.#detachDataObservers();
+     this._listeners.clear();
+-    // Release ownership before notifying observers so another window can take
+-    // over synchronously when the controller-changed notification fires.
++    // Extra windows never take over group sync, so ownership is simply freed.
+     this.#releaseOwnership();
+     unregisterSyncController(this);
+   }
+@@ -621,6 +578,7 @@ export class PersonalSync extends PersonalSyncCategoriesBase {
+     }
+     return {
+       active: this.active,
++      isPrimaryWindow: this._isPrimaryWindow,
+       phase,
+       enabled: prefs.enabled,
+       paused,
+@@ -669,7 +627,11 @@ export class PersonalSync extends PersonalSyncCategoriesBase {
+   }
+ 
+   shouldSyncGroups() {
+-    return Boolean(getSyncPrefs().enabled && this.state?.vault);
++    return Boolean(
++      this._isPrimaryWindow &&
++        getSyncPrefs().enabled &&
++        this.state?.vault
++    );
+   }
+ 
+   #openSyncRequiredNotice() {
+diff --git a/browser/components/personal/content/personal-tab-groups-lifecycle.mjs b/browser/components/personal/content/personal-tab-groups-lifecycle.mjs
+index c55e4c423b32..3401ac4fe5c8 100644
+--- a/browser/components/personal/content/personal-tab-groups-lifecycle.mjs
++++ b/browser/components/personal/content/personal-tab-groups-lifecycle.mjs
+@@ -24,6 +24,10 @@ import {
+ } from "chrome://browser/content/personal/personal-containers.mjs";
+ import { PersonalTabGroupsContainersBase } from "chrome://browser/content/personal/personal-tab-groups-containers.mjs";
+ 
++const { ensurePrimarySyncWindowRole } = ChromeUtils.importESModule(
++  "chrome://browser/content/personal/personal-sync-owner.mjs"
++);
++
+ const PERSONAL_ACTIVE = "personal-active";
+ const PERSONAL_PINNED = "personal-pinned";
+ const PERSONAL_PINNED_TO_PANEL = "personal-pinned-to-panel";
+@@ -145,6 +149,7 @@ export class PersonalTabGroupsLifecycleBase extends PersonalTabGroupsContainersB
+       Services.obs.addObserver(this._localeObserver, "intl:app-locales-changed");
+     }
+     this.ui.scheduleUpdate();
++    ensurePrimarySyncWindowRole(window);
+     this.sync = new PersonalSync(this);
+     this.sync.init().catch(error => {
+       console.error("PersonalTabGroups: cannot initialize sync", error);
