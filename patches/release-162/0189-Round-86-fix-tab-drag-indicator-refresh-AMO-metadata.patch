@@ -1,0 +1,272 @@
+From 5a4c109b600c2c8f8a087a3e77b59e586641fa48 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 01:24:24 +0300
+Subject: [PATCH] Round 86: fix tab drag indicator, refresh AMO metadata,
+ reload after early stop
+
+Restore visual block shifts in personal tab drag so drop slots advance symmetrically forward and backward including folder blocks. Populate stale AMO metadata from a browser idle startup task, coalesce background repository checks, refresh about:addons views after update, and clear cache.lastUpdate on cache clear. Recompute reload command availability on stop and update reload button state so reload works after stopping a startup load early.
+---
+ browser/base/content/browser-commands.js      |  1 +
+ browser/base/content/browser.js               | 34 +++++++++++--------
+ browser/components/BrowserComponents.manifest |  1 +
+ .../personal/PersonalAddonsMetadata.sys.mjs   | 22 ++++++++++++
+ browser/components/personal/moz.build         |  1 +
+ .../tabbrowser/content/drag-and-drop.mjs      | 20 +++++++++--
+ .../extensions/content/aboutaddons.mjs        | 30 ++++++++++++++++
+ .../internal/AddonRepository.sys.mjs          | 17 +++++++++-
+ 8 files changed, 109 insertions(+), 17 deletions(-)
+ create mode 100644 browser/components/personal/PersonalAddonsMetadata.sys.mjs
+
+diff --git a/browser/base/content/browser-commands.js b/browser/base/content/browser-commands.js
+index 74fc0175f502..57412b144421 100644
+--- a/browser/base/content/browser-commands.js
++++ b/browser/base/content/browser-commands.js
+@@ -144,6 +144,7 @@ var BrowserCommands = {
+ 
+   stop() {
+     gBrowser.webNavigation.stop(Ci.nsIWebNavigation.STOP_ALL);
++    XULBrowserWindow._updateReloadCommandState(gBrowser.currentURI);
+   },
+ 
+   home(aEvent) {
+diff --git a/browser/base/content/browser.js b/browser/base/content/browser.js
+index 68319e4ff0fe..83bfd51251a3 100644
+--- a/browser/base/content/browser.js
++++ b/browser/base/content/browser.js
+@@ -2256,12 +2256,31 @@ var XULBrowserWindow = {
+           window.setCursor("auto");
+         }
+ 
++        this._updateReloadCommandState(gBrowser.currentURI);
+         this.stopCommand.setAttribute("disabled", "true");
+         CombinedStopReload.switchToReload(aRequest, aWebProgress);
+       }
+     }
+   },
+ 
++  _updateReloadCommandState(aLocationURI) {
++    const location = aLocationURI ? aLocationURI.spec : "";
++    // Empty location is for new tabs, otherwise reload function is enabled
++    // until the tab is refreshed.
++    if (
++      (location == "about:blank" &&
++        BrowserUIUtils.checkEmptyPageOrigin(gBrowser.selectedBrowser)) ||
++      location == "" ||
++      (location == "about:newtab" && !this.newTabPageEnabled) ||
++      location == "chrome://browser/content/blanktab.html" ||
++      window.browsingContext.isDocumentPiP
++    ) {
++      this.reloadCommand.setAttribute("disabled", "true");
++    } else {
++      this.reloadCommand.removeAttribute("disabled");
++    }
++  },
++
+   /**
+    * An nsIWebProgressListener method called by tabbrowser.  The `aIsSimulated`
+    * parameter is extra and not declared in nsIWebProgressListener, however; see
+@@ -2314,20 +2333,7 @@ var XULBrowserWindow = {
+     ) {
+       gTrustPanelHandler.resetIconForNavigation(aLocationURI);
+     }
+-    if (
+-      (location == "about:blank" &&
+-        BrowserUIUtils.checkEmptyPageOrigin(gBrowser.selectedBrowser)) ||
+-      location == "" ||
+-      (location == "about:newtab" && !this.newTabPageEnabled) ||
+-      location == "chrome://browser/content/blanktab.html" ||
+-      window.browsingContext.isDocumentPiP
+-    ) {
+-      // Second condition is for new tabs, otherwise
+-      // reload function is enabled until tab is refreshed.
+-      this.reloadCommand.setAttribute("disabled", "true");
+-    } else {
+-      this.reloadCommand.removeAttribute("disabled");
+-    }
++    this._updateReloadCommandState(aLocationURI);
+ 
+     let isSessionRestore = !!(
+       aFlags & Ci.nsIWebProgressListener.LOCATION_CHANGE_SESSION_STORE
+diff --git a/browser/components/BrowserComponents.manifest b/browser/components/BrowserComponents.manifest
+index 879f173469fc..e9c369f37900 100644
+--- a/browser/components/BrowserComponents.manifest
++++ b/browser/components/BrowserComponents.manifest
+@@ -196,6 +196,7 @@ category browser-window-delayed-startup resource://gre/modules/SandboxUtils.sys.
+ category browser-first-window-ready resource://gre/modules/SandboxUtils.sys.mjs SandboxUtils.observeContentSandboxPref
+ #endif
+ 
++category browser-idle-startup moz-src:///browser/components/personal/PersonalAddonsMetadata.sys.mjs PersonalAddonsMetadata.init
+ category browser-idle-startup moz-src:///browser/components/places/PlacesUIUtils.sys.mjs PlacesUIUtils.unblockToolbars
+ category browser-idle-startup resource:///modules/BuiltInThemes.sys.mjs BuiltInThemes.ensureBuiltInThemes
+ category browser-idle-startup resource://gre/modules/RFPHelper.sys.mjs RFPHelper.init
+diff --git a/browser/components/personal/PersonalAddonsMetadata.sys.mjs b/browser/components/personal/PersonalAddonsMetadata.sys.mjs
+new file mode 100644
+index 000000000000..88221c2d8652
+--- /dev/null
++++ b/browser/components/personal/PersonalAddonsMetadata.sys.mjs
+@@ -0,0 +1,22 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { AddonRepository } from "resource://gre/modules/addons/AddonRepository.sys.mjs";
++
++export var PersonalAddonsMetadata = {
++  init() {
++    if (
++      !AddonRepository.cacheEnabled ||
++      !AddonRepository.isMetadataStale()
++    ) {
++      return;
++    }
++    AddonRepository.backgroundUpdateCheck().catch(error => {
++      console.error(
++        "PersonalAddonsMetadata: failed to refresh add-on metadata",
++        error
++      );
++    });
++  },
++};
+diff --git a/browser/components/personal/moz.build b/browser/components/personal/moz.build
+index 31bb59b29478..4de38eea99e0 100644
+--- a/browser/components/personal/moz.build
++++ b/browser/components/personal/moz.build
+@@ -20,6 +20,7 @@ MOZ_SRC_FILES += [
+     "actors/PersonalYandexAuthParent.sys.mjs",
+     "actors/PersonalZoomChild.sys.mjs",
+     "actors/PersonalZoomParent.sys.mjs",
++    "PersonalAddonsMetadata.sys.mjs",
+     "PersonalLocalExtensions.sys.mjs",
+     "PersonalQrOverlay.sys.mjs",
+ ]
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index 072572efcca1..0a8bbebbf74c 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -3073,8 +3073,24 @@ export class TabDragAndDrop {
+           const baseEnd = vertical
+             ? rect.bottom - scrollDelta
+             : rect.right - scrollDelta;
+-          const start = layout.rtl ? -baseEnd : baseStart;
+-          const end = layout.rtl ? -baseStart : baseEnd;
++          let start = layout.rtl ? -baseEnd : baseStart;
++          let end = layout.rtl ? -baseStart : baseEnd;
++          let shift = 0;
++          if (
++            target > layout.fromIndex &&
++            index >= layout.fromIndex &&
++            index < target
++          ) {
++            shift = -layout.movingWidth;
++          } else if (
++            target < layout.fromIndex &&
++            index >= target &&
++            index < layout.fromIndex
++          ) {
++            shift = layout.movingWidth;
++          }
++          start += shift;
++          end += shift;
+           return [start, end];
+         };
+         const blockPassed = index => {
+diff --git a/toolkit/mozapps/extensions/content/aboutaddons.mjs b/toolkit/mozapps/extensions/content/aboutaddons.mjs
+index 172562cc22d8..113b82101e9d 100644
+--- a/toolkit/mozapps/extensions/content/aboutaddons.mjs
++++ b/toolkit/mozapps/extensions/content/aboutaddons.mjs
+@@ -24,9 +24,29 @@ const { XPCOMUtils } = ChromeUtils.importESModule(
+ 
+ const lazy = {};
+ ChromeUtils.defineESModuleGetters(lazy, {
++  AddonRepository: "resource://gre/modules/addons/AddonRepository.sys.mjs",
+   recordDetailsViewTelemetry: "chrome://global/content/ml/Utils.sys.mjs",
+ });
+ 
++function refreshMetadataIfStale(onUpdated) {
++  if (
++    !lazy.AddonRepository.cacheEnabled ||
++    !lazy.AddonRepository.isMetadataStale()
++  ) {
++    return;
++  }
++  lazy.AddonRepository.backgroundUpdateCheck().then(
++    () => {
++      if (onUpdated) {
++        onUpdated();
++      }
++    },
++    error => {
++      console.error("Failed to refresh add-on metadata", error);
++    }
++  );
++}
++
+ XPCOMUtils.defineLazyPreferenceGetter(
+   lazy,
+   "LIST_RECOMMENDATIONS_ENABLED",
+@@ -125,6 +145,11 @@ gViewController.defineView("list", async type => {
+   }
+ 
+   await list.render();
++  refreshMetadataIfStale(() => {
++    if (list.isConnected) {
++      list.render();
++    }
++  });
+ 
+   return frag;
+ });
+@@ -154,6 +179,11 @@ gViewController.defineView("detail", async param => {
+   card.setAddon(addon);
+   card.expand();
+   await card.render();
++  refreshMetadataIfStale(() => {
++    if (card.isConnected) {
++      card.render();
++    }
++  });
+   if (selectedTab === "preferences" && (await isAddonOptionsUIAllowed(addon))) {
+     card.showPrefs();
+   }
+diff --git a/toolkit/mozapps/extensions/internal/AddonRepository.sys.mjs b/toolkit/mozapps/extensions/internal/AddonRepository.sys.mjs
+index 28a343aa66d3..4af698f7468d 100644
+--- a/toolkit/mozapps/extensions/internal/AddonRepository.sys.mjs
++++ b/toolkit/mozapps/extensions/internal/AddonRepository.sys.mjs
+@@ -315,6 +315,8 @@ AddonSearchResult.prototype = {
+  * installed.
+  */
+ export var AddonRepository = {
++  _backgroundUpdateCheckPromise: null,
++
+   /**
+    * The homepage for visiting this repository. If the corresponding preference
+    * is not defined, defaults to about:blank.
+@@ -413,6 +415,7 @@ export var AddonRepository = {
+    * @return Promise{null} resolves when the database is deleted
+    */
+   _clearCache() {
++    Services.prefs.setIntPref(PREF_METADATA_LASTUPDATE, 0);
+     return AddonDatabase.delete().then(() =>
+       lazy.AddonManagerPrivate.updateAddonRepositoryData()
+     );
+@@ -648,7 +651,19 @@ export var AddonRepository = {
+    *
+    * @return Promise{null} Resolves when the metadata update is complete.
+    */
+-  async backgroundUpdateCheck() {
++  backgroundUpdateCheck() {
++    if (this._backgroundUpdateCheckPromise) {
++      return this._backgroundUpdateCheckPromise;
++    }
++    this._backgroundUpdateCheckPromise = this._runBackgroundUpdateCheck().finally(
++      () => {
++        this._backgroundUpdateCheckPromise = null;
++      }
++    );
++    return this._backgroundUpdateCheckPromise;
++  },
++
++  async _runBackgroundUpdateCheck() {
+     let shutter = (async () => {
+       if (this.appIsShuttingDown) {
+         logger.debug(
