@@ -1,7 +1,7 @@
 From 1840eef5d5692de6d296ea5c9a470188503a8c8d Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Mon, 21 Dec 2026 22:16:15 +0300
-Subject: [PATCH 076/168] Persist suspended tab state across session restore
+Subject: [PATCH 076/169] Persist suspended tab state across session restore
  and undo close
 
 ---

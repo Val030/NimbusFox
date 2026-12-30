@@ -1,7 +1,7 @@
 From 924cd7c95fe495d3e6fc9e1d41a9d5ba18ce6208 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Thu, 24 Dec 2026 22:21:43 +0300
-Subject: [PATCH 101/168] Use Chrome-like MousePosTracker hold zone, fix temp
+Subject: [PATCH 101/169] Use Chrome-like MousePosTracker hold zone, fix temp
  folder expand sizing and private/duplicate folder tab placement
 
 ---

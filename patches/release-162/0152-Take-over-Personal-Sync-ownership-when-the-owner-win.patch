@@ -1,7 +1,7 @@
 From 82aa78c99712c35759cf82b3c41327d1827867e4 Mon Sep 17 00:00:00 2001
 From: Personal Browser <browser@local>
 Date: Mon, 28 Dec 2026 17:44:49 +0300
-Subject: [PATCH 152/168] Take over Personal Sync ownership when the owner
+Subject: [PATCH 152/169] Take over Personal Sync ownership when the owner
  window closes
 
 ---

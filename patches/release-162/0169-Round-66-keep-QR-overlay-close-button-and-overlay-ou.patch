@@ -1,0 +1,37 @@
+From 3506e04b6060fe02aa52a5d9d0dc20503a4b85fa Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 03:12:05 +0300
+Subject: [PATCH 169/169] Round 66: keep QR overlay close button and overlay
+ out of classic scrollbars
+
+---
+ browser/components/personal/PersonalQrOverlay.sys.mjs | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/browser/components/personal/PersonalQrOverlay.sys.mjs b/browser/components/personal/PersonalQrOverlay.sys.mjs
+index 56397c023a4f..1c4401b6510f 100644
+--- a/browser/components/personal/PersonalQrOverlay.sys.mjs
++++ b/browser/components/personal/PersonalQrOverlay.sys.mjs
+@@ -428,8 +428,8 @@ export class PersonalQrOverlay {
+     Object.assign(host.style, {
+       position: "fixed",
+       inset: "0",
+-      width: "100vw",
+-      height: "100vh",
++      width: "100%",
++      height: "100%",
+       margin: "0",
+       padding: "0",
+       border: "0",
+@@ -535,8 +535,9 @@ export class PersonalQrOverlay {
+       return;
+     }
+     const view = this.doc.defaultView;
+-    const viewportWidth = view?.innerWidth || 0;
+-    const viewportHeight = view?.innerHeight || 0;
++    const root = this.doc.documentElement;
++    const viewportWidth = root?.clientWidth || view?.innerWidth || 0;
++    const viewportHeight = root?.clientHeight || view?.innerHeight || 0;
+     const frameX = box.x - FRAME_PADDING;
+     const frameY = box.y - FRAME_PADDING;
+     const frameW = box.width + FRAME_PADDING * 2;
