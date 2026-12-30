@@ -1,0 +1,534 @@
+From 96b9c93e203baaf00ac132d462954a45009918e2 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Wed, 30 Dec 2026 17:00:09 +0300
+Subject: [PATCH 172/172] Round 69: guard synced URLs and paths, encrypt local
+ sync state
+
+Validate synced tab and bookmark URLs, reject unsafe download directories, and encrypt the local groups/containers sync shadow with a key derived from the master key. Migrate the legacy plaintext shadow and keep it intact while sync is locked.
+---
+ .../content/personal-group-downloads.mjs      | 27 +++++-
+ .../content/personal-sync-bookmarks.mjs       | 57 ++++++++---
+ .../personal/content/personal-sync-groups.mjs | 10 +-
+ .../personal/content/personal-sync-store.mjs  | 97 ++++++++++++++++++-
+ .../content/personal-sync-validation.mjs      | 45 +++++++++
+ .../personal/content/personal-sync.mjs        | 19 ++--
+ browser/components/personal/jar.mn            |  1 +
+ 7 files changed, 226 insertions(+), 30 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-sync-validation.mjs
+
+diff --git a/browser/components/personal/content/personal-group-downloads.mjs b/browser/components/personal/content/personal-group-downloads.mjs
+index 2fca95f7c2bb..52db56cec9b7 100644
+--- a/browser/components/personal/content/personal-group-downloads.mjs
++++ b/browser/components/personal/content/personal-group-downloads.mjs
+@@ -4,8 +4,33 @@
+ 
+ export const ATTR_GROUP_DOWNLOAD_DIR = "personal-download-dir";
+ 
++export function isSafeDownloadDirPath(value) {
++  if (typeof value !== "string") {
++    return false;
++  }
++  const path = value.trim();
++  if (!path || /[\u0000-\u001f\u007f]/.test(path)) {
++    return false;
++  }
++  if (path.startsWith("\\\\") || path.startsWith("//")) {
++    return false;
++  }
++  if (/^[A-Za-z]:/.test(path)) {
++    if (!/^[A-Za-z]:[\\/]/.test(path)) {
++      return false;
++    }
++  } else if (!path.startsWith("/")) {
++    return false;
++  }
++  return !path.split(/[\\/]+/).some(segment => segment === "..");
++}
++
+ export function normalizeGroupDownloadDir(value) {
+-  return typeof value === "string" ? value.trim() : "";
++  if (typeof value !== "string") {
++    return "";
++  }
++  const dir = value.trim();
++  return dir && isSafeDownloadDirPath(dir) ? dir : "";
+ }
+ 
+ export function getGroupDownloadDir(group) {
+diff --git a/browser/components/personal/content/personal-sync-bookmarks.mjs b/browser/components/personal/content/personal-sync-bookmarks.mjs
+index 106ef9aad029..50f5332ee055 100644
+--- a/browser/components/personal/content/personal-sync-bookmarks.mjs
++++ b/browser/components/personal/content/personal-sync-bookmarks.mjs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ import { recordFields } from "chrome://browser/content/personal/personal-sync-records.mjs";
++import { sanitizeSyncedBookmarkUrl } from "chrome://browser/content/personal/personal-sync-validation.mjs";
+ 
+ const { PlacesUtils } = ChromeUtils.importESModule(
+   "resource://gre/modules/PlacesUtils.sys.mjs"
+@@ -295,7 +296,11 @@ export function createBookmarksAdapter() {
+         if (!type || ROOT_GUIDS.has(id)) {
+           return false;
+         }
+-        if (fields.kind === "bookmark" && !fields.url) {
++        const bookmarkUrl =
++          fields.kind === "bookmark"
++            ? sanitizeSyncedBookmarkUrl(fields.url)
++            : "";
++        if (fields.kind === "bookmark" && !bookmarkUrl) {
+           return false;
+         }
+         const parent = parentGuid || resolveParent(fields);
+@@ -316,11 +321,15 @@ export function createBookmarksAdapter() {
+           source: SOURCE_SYNC,
+         };
+         if (fields.kind === "bookmark") {
+-          info.url = fields.url;
++          info.url = bookmarkUrl;
+         }
+         try {
+           await PlacesUtils.bookmarks.insert(info);
+-          localMap.set(id, { ...fields, parentGuid: parent });
++          localMap.set(id, {
++            ...fields,
++            ...(fields.kind === "bookmark" ? { url: bookmarkUrl } : {}),
++            parentGuid: parent,
++          });
+           folderChildrenChanged.add(parent);
+           return true;
+         } catch (error) {
+@@ -378,7 +387,11 @@ export function createBookmarksAdapter() {
+         if (!type || ROOT_GUIDS.has(id)) {
+           return null;
+         }
+-        if (fields.kind === "bookmark" && !fields.url) {
++        const bookmarkUrl =
++          fields.kind === "bookmark"
++            ? sanitizeSyncedBookmarkUrl(fields.url)
++            : "";
++        if (fields.kind === "bookmark" && !bookmarkUrl) {
+           return null;
+         }
+         building.add(id);
+@@ -391,7 +404,7 @@ export function createBookmarksAdapter() {
+           lastModified: date,
+         };
+         if (fields.kind === "bookmark") {
+-          node.url = fields.url;
++          node.url = bookmarkUrl;
+         }
+         if (fields.kind === "folder") {
+           const childIds = missingChildrenByParent.get(id) || [];
+@@ -527,6 +540,13 @@ export function createBookmarksAdapter() {
+         if (ROOT_GUIDS.has(id)) {
+           continue;
+         }
++        const bookmarkUrl =
++          fields.kind === "bookmark"
++            ? sanitizeSyncedBookmarkUrl(fields.url)
++            : "";
++        if (fields.kind === "bookmark" && !bookmarkUrl) {
++          continue;
++        }
+         const local = localMap.get(id);
+         if (!local) {
+           continue;
+@@ -550,7 +570,7 @@ export function createBookmarksAdapter() {
+         const titleChanged =
+           fields.kind !== "separator" && local.title !== fields.title;
+         const urlChanged =
+-          fields.kind === "bookmark" && local.url !== fields.url;
++          fields.kind === "bookmark" && local.url !== bookmarkUrl;
+         if (!parentChanged && !titleChanged && !urlChanged) {
+           continue;
+         }
+@@ -558,8 +578,8 @@ export function createBookmarksAdapter() {
+         if (titleChanged) {
+           update.title = fields.title;
+         }
+-        if (urlChanged && fields.url) {
+-          update.url = fields.url;
++        if (urlChanged && bookmarkUrl) {
++          update.url = bookmarkUrl;
+         }
+         if (parentChanged) {
+           update.parentGuid = desiredParent;
+@@ -567,7 +587,11 @@ export function createBookmarksAdapter() {
+         }
+         try {
+           await PlacesUtils.bookmarks.update(update);
+-          localMap.set(id, { ...fields, parentGuid: desiredParent });
++          localMap.set(id, {
++            ...fields,
++            ...(fields.kind === "bookmark" ? { url: bookmarkUrl } : {}),
++            parentGuid: desiredParent,
++          });
+           if (parentChanged) {
+             folderChildrenChanged.add(desiredParent);
+             folderChildrenChanged.add(local.parentGuid);
+@@ -657,17 +681,24 @@ export function createBookmarksAdapter() {
+         if (fields.kind !== "bookmark" || !fields.url || !fields.tags?.length) {
+           continue;
+         }
+-        if (!tagsByURL.has(fields.url)) {
+-          tagsByURL.set(fields.url, new Set());
++        const bookmarkUrl = sanitizeSyncedBookmarkUrl(fields.url);
++        if (!bookmarkUrl) {
++          continue;
++        }
++        if (!tagsByURL.has(bookmarkUrl)) {
++          tagsByURL.set(bookmarkUrl, new Set());
+         }
+         for (const tag of fields.tags) {
+-          tagsByURL.get(fields.url).add(tag);
++          tagsByURL.get(bookmarkUrl).add(tag);
+         }
+       }
+       const urlsToCheck = new Set(tagsByURL.keys());
+       for (const fields of localMap.values()) {
+         if (fields.kind === "bookmark" && fields.url && fields.tags?.length) {
+-          urlsToCheck.add(fields.url);
++          const bookmarkUrl = sanitizeSyncedBookmarkUrl(fields.url);
++          if (bookmarkUrl) {
++            urlsToCheck.add(bookmarkUrl);
++          }
+         }
+       }
+       for (const url of urlsToCheck) {
+diff --git a/browser/components/personal/content/personal-sync-groups.mjs b/browser/components/personal/content/personal-sync-groups.mjs
+index 7000d5761275..dbb33ae61d44 100644
+--- a/browser/components/personal/content/personal-sync-groups.mjs
++++ b/browser/components/personal/content/personal-sync-groups.mjs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ import { tabsInOrder } from "chrome://browser/content/personal/personal-sync-engine.mjs";
++import { sanitizeSyncedTabUrl } from "chrome://browser/content/personal/personal-sync-validation.mjs";
+ import {
+   ATTR_GROUP_NO_SUSPEND,
+   ATTR_TAB_SUSPENDED,
+@@ -134,13 +135,15 @@ export function isSyncableTab(tab) {
+   if (containerId !== 0 && !isPublicContainerId(containerId)) {
+     return false;
+   }
++  const url = getTabSyncedUrl(tab);
+   return Boolean(
+     !tab.closing &&
+       !tab.hidden &&
+       tab.linkedBrowser &&
+       !tab.hasAttribute(ATTR_CLOSE_PLACEHOLDER) &&
+       !isPrivateTab(tab) &&
+-      !NON_SYNCED_URLS.has(getTabSyncedUrl(tab))
++      !NON_SYNCED_URLS.has(url) &&
++      sanitizeSyncedTabUrl(url)
+   );
+ }
+ 
+@@ -328,7 +331,7 @@ export function collectLocalSnapshot(manager) {
+       if (!syncId) {
+         continue;
+       }
+-      const url = getTabSyncedUrl(tab);
++      const url = sanitizeSyncedTabUrl(getTabSyncedUrl(tab));
+       if (!url) {
+         continue;
+       }
+@@ -675,7 +678,8 @@ async function reconcileGroupTabs(manager, group, record) {
+   const orderedEntries = [];
+   let processedSinceYield = 0;
+   for (const entry of desired) {
+-    const { syncId, url, pinned } = entry;
++    const { syncId, pinned } = entry;
++    const url = sanitizeSyncedTabUrl(entry.url);
+     const containerSyncId = String(
+       entry.containerId || record.group?.containerId || ""
+     );
+diff --git a/browser/components/personal/content/personal-sync-store.mjs b/browser/components/personal/content/personal-sync-store.mjs
+index e5ecd7863aad..a7c9c0b4670e 100644
+--- a/browser/components/personal/content/personal-sync-store.mjs
++++ b/browser/components/personal/content/personal-sync-store.mjs
+@@ -5,6 +5,9 @@
+ import {
+   base64ToBytesFromStorage,
+   bytesToBase64ForStorage,
++  decryptJson,
++  derivePurposeKey,
++  encryptJson,
+ } from "chrome://browser/content/personal/personal-sync-crypto.mjs";
+ import {
+   DEFAULT_YANDEX_AUTHORIZE_URL,
+@@ -25,6 +28,9 @@ import {
+ // Local preferences, profile state and Login Manager secrets for Personal Sync.
+ 
+ const STATE_FILENAME = "personal-sync-state.json";
++const STATE_VERSION = 2;
++const STATE_KEY_PURPOSE = "state";
++const STATE_AAD = "personal-sync/state/v1";
+ const LOGIN_ORIGIN = "https://personal-sync.invalid";
+ const SECRET_REALMS = {
+   yandex: "personal-sync:yandex-oauth",
+@@ -329,7 +335,7 @@ export function getSyncPrefs() {
+ 
+ function emptyState() {
+   return {
+-    version: 1,
++    version: STATE_VERSION,
+     deviceId: null,
+     vault: null,
+     groups: {},
+@@ -372,6 +378,8 @@ export class PersonalSyncStore {
+     this._state = null;
+     this._loaded = false;
+     this._writeChain = Promise.resolve();
++    this._stateKey = null;
++    this._pendingSealed = null;
+   }
+ 
+   get statePath() {
+@@ -390,9 +398,21 @@ export class PersonalSyncStore {
+     } catch (error) {
+       console.error("PersonalSync: cannot read state file", error);
+     }
++    const hasSealed = typeof raw?.sealed === "string" && raw.sealed.length > 0;
++    const hasLegacySensitive =
++      !hasSealed &&
++      Boolean(
++        (raw?.groups && typeof raw.groups === "object") ||
++          (raw?.containers && typeof raw.containers === "object")
++      );
++    this._pendingSealed = hasSealed ? raw.sealed : null;
+     this._state = normalizeState(raw);
++    if (hasSealed) {
++      this._state.groups = {};
++      this._state.containers = {};
++    }
+     this._loaded = true;
+-    let dirty = false;
++    let dirty = hasLegacySensitive;
+     if (!this._state.deviceId) {
+       this._state.deviceId = Services.uuid.generateUUID().toString();
+       dirty = true;
+@@ -407,15 +427,86 @@ export class PersonalSyncStore {
+     return this._state;
+   }
+ 
++  async setSensitiveStateKey(masterKeyBytes) {
++    if (!this._state) {
++      return;
++    }
++    this._stateKey = await derivePurposeKey(masterKeyBytes, STATE_KEY_PURPOSE);
++    if (this._pendingSealed) {
++      try {
++        const payload = await decryptJson(
++          this._pendingSealed,
++          this._stateKey,
++          STATE_AAD
++        );
++        if (payload && typeof payload === "object") {
++          if (payload.groups && typeof payload.groups === "object") {
++            this._state.groups = payload.groups;
++          }
++          if (payload.containers && typeof payload.containers === "object") {
++            this._state.containers = payload.containers;
++          }
++        }
++      } catch (error) {
++        console.error("PersonalSync: cannot decrypt state shadow", error);
++      }
++      this._pendingSealed = null;
++    }
++    await this.saveState();
++  }
++
++  clearSensitiveState() {
++    this._stateKey = null;
++    this._pendingSealed = null;
++    if (this._state) {
++      this._state.groups = {};
++      this._state.containers = {};
++    }
++  }
++
++  async #serializeState() {
++    const state = this._state;
++    const snapshot = {
++      version: STATE_VERSION,
++      deviceId: state.deviceId || null,
++      vault: state.vault || null,
++      lastSyncAt: Number.isFinite(state.lastSyncAt) ? state.lastSyncAt : 0,
++      lastError: state.lastError || null,
++      paused: Boolean(state.paused),
++    };
++    if (this._stateKey) {
++      const sealed = await encryptJson(
++        {
++          version: 1,
++          groups:
++            state.groups && typeof state.groups === "object"
++              ? state.groups
++              : {},
++          containers:
++            state.containers && typeof state.containers === "object"
++              ? state.containers
++              : {},
++        },
++        this._stateKey,
++        STATE_AAD
++      );
++      this._pendingSealed = sealed;
++      snapshot.sealed = sealed;
++    } else if (this._pendingSealed) {
++      snapshot.sealed = this._pendingSealed;
++    }
++    return JSON.stringify(snapshot);
++  }
++
+   async saveState() {
+     if (!this._state) {
+       return;
+     }
+-    const snapshot = JSON.stringify(this._state);
+     this._writeChain = this._writeChain
+       .catch(() => {})
+       .then(async () => {
+         try {
++          const snapshot = await this.#serializeState();
+           await IOUtils.writeUTF8(this.statePath, snapshot, {
+             tmpPath: `${this.statePath}.tmp`,
+           });
+diff --git a/browser/components/personal/content/personal-sync-validation.mjs b/browser/components/personal/content/personal-sync-validation.mjs
+new file mode 100644
+index 000000000000..0c6204640916
+--- /dev/null
++++ b/browser/components/personal/content/personal-sync-validation.mjs
+@@ -0,0 +1,45 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++const SYNCED_ABOUT_URLS = new Set([
++  "about:blank",
++  "about:newtab",
++  "about:home",
++  "about:welcome",
++]);
++
++function parseHttpUrl(value) {
++  if (typeof value !== "string") {
++    return null;
++  }
++  const trimmed = value.trim();
++  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
++    return null;
++  }
++  let parsed;
++  try {
++    parsed = new URL(trimmed);
++  } catch (error) {
++    return null;
++  }
++  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
++    return null;
++  }
++  return trimmed;
++}
++
++export function sanitizeSyncedTabUrl(value) {
++  if (typeof value !== "string") {
++    return "";
++  }
++  const trimmed = value.trim();
++  if (SYNCED_ABOUT_URLS.has(trimmed)) {
++    return trimmed;
++  }
++  return parseHttpUrl(trimmed) || "";
++}
++
++export function sanitizeSyncedBookmarkUrl(value) {
++  return parseHttpUrl(value) || "";
++}
+diff --git a/browser/components/personal/content/personal-sync.mjs b/browser/components/personal/content/personal-sync.mjs
+index f57d1b736bbd..af88b64405ad 100644
+--- a/browser/components/personal/content/personal-sync.mjs
++++ b/browser/components/personal/content/personal-sync.mjs
+@@ -365,6 +365,7 @@ export class PersonalSync {
+           const key = await this.store.getRememberedMasterKey();
+           if (key) {
+             this.masterKeyBytes = key;
++            await this.store.setSensitiveStateKey(key);
+             this.groupsKey = await deriveGroupsKey(key);
+             await this.#loadCategoriesShadow();
+             this.markGroupsCloudByDefault();
+@@ -1769,6 +1770,7 @@ export class PersonalSync {
+           const key = await this.store.getRememberedMasterKey();
+           if (key) {
+             this.masterKeyBytes = key;
++            await this.store.setSensitiveStateKey(key);
+             this.groupsKey = await deriveGroupsKey(key);
+             await this.#loadCategoriesShadow();
+           }
+@@ -1905,6 +1907,8 @@ export class PersonalSync {
+     this.state.paused = false;
+     this._lastError = null;
+     this.masterKeyBytes = created.masterKeyBytes;
++    this.store.clearSensitiveState();
++    await this.store.setSensitiveStateKey(created.masterKeyBytes);
+     this.groupsKey = await deriveGroupsKey(created.masterKeyBytes);
+     await this.#removeCategoriesShadowFile();
+     this._categoriesKey = await derivePurposeKey(
+@@ -1970,6 +1974,7 @@ export class PersonalSync {
+ 
+   async #activateUnlockedKey(bytes) {
+     this.masterKeyBytes = bytes;
++    await this.store.setSensitiveStateKey(bytes);
+     this.groupsKey = await deriveGroupsKey(bytes);
+     await this.#loadCategoriesShadow();
+     setSyncPrefBool(SYNC_PREFS.enabled, true);
+@@ -2249,6 +2254,7 @@ export class PersonalSync {
+     }
+     setSyncPrefBool(SYNC_PREFS.enabled, false);
+     this.masterKeyBytes = null;
++    this.store.clearSensitiveState();
+     this.groupsKey = null;
+     this._categoriesShadow = null;
+     this._categoriesKey = null;
+@@ -3523,6 +3529,9 @@ export class PersonalSync {
+       return { ok: false, code: "not-ready" };
+     }
+     this.markGroupsCloudByDefault();
++    if (!this.masterKeyBytes) {
++      return { ok: false, code: "locked" };
++    }
+     const containersEnabled = isContainersEnabled();
+     let containersLocalChanged = false;
+     let localChanged = false;
+@@ -3555,16 +3564,6 @@ export class PersonalSync {
+       this.#emit();
+       return { ok: false, code: normalized.code, error: this._lastError };
+     }
+-    if (!this.masterKeyBytes) {
+-      if (localChanged || containersLocalChanged) {
+-        try {
+-          await this.store.saveState();
+-        } catch (error) {
+-          // Ignore state save failure here; the next sync retries.
+-        }
+-      }
+-      return { ok: false, code: "locked" };
+-    }
+ 
+     let categoryLocalChanged = false;
+     let hasUninitializedCategories = false;
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 0688db58d1a5..a661528d9517 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -39,6 +39,7 @@ browser.jar:
+   content/browser/personal/personal-cloud.svg            (content/personal-cloud.svg)
+   content/browser/personal/personal-cloud-off.svg        (content/personal-cloud-off.svg)
+   content/browser/personal/personal-sync-crypto.mjs      (content/personal-sync-crypto.mjs)
++  content/browser/personal/personal-sync-validation.mjs  (content/personal-sync-validation.mjs)
+   content/browser/personal/personal-sync-store.mjs       (content/personal-sync-store.mjs)
+   content/browser/personal/personal-sync-yandex.mjs      (content/personal-sync-yandex.mjs)
+   content/browser/personal/personal-sync-yandex-auth.mjs (content/personal-sync-yandex-auth.mjs)
