@@ -199,3 +199,4 @@
 0199-Round-96-restore-member-drag-overlap-keep-hold-after-drop-and-sync-underline.patch
 0200-Round-97-reapply-width-freeze-after-dragend-reset-and-sync-underline.patch
 0201-Round-98-keep-underline-overlay-full-during-drop-transforms-and-use-DOM-order.patch
+0202-Round-99-preserve-empty-folder-slot-across-sync-restore.patch
