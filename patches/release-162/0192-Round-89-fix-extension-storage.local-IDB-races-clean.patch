@@ -1,0 +1,207 @@
+From 84d201037aa412655eed6a82159b7ddf89bd8c59 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 04:43:21 +0300
+Subject: [PATCH] Round 89: fix extension storage.local IDB races, clean up
+ panel fonts and folder underline
+
+Queue IndexedDB requests synchronously in ExtensionStorageIDB get/set/remove/clear so transactions stay active and no longer intermittently fail with TransactionInactiveError, which could prevent uBlock from loading settings and context menu entries. Keep 13px only on live translation, permissions and trust panels, and remove the expanded folder underline overlap that caused a darker double-layer seam.
+---
+ .../personal/content/personal-groups.css      |   1 -
+ .../personal/content/personal-ui-font.css     |  15 +--
+ .../extensions/ExtensionStorageIDB.sys.mjs    | 102 ++++++++++--------
+ 3 files changed, 57 insertions(+), 61 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index af956620163b..01b6931449ba 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1911,7 +1911,6 @@ tab-group
+ #tabbrowser-tabs[orient="horizontal"]
+   tab-group
+   > .personal-stack-header-expanded::after {
+-  inset-inline-end: -1px;
+   border-end-end-radius: 0;
+ }
+ 
+diff --git a/browser/components/personal/content/personal-ui-font.css b/browser/components/personal/content/personal-ui-font.css
+index 291463b96153..0f22bc67414e 100644
+--- a/browser/components/personal/content/personal-ui-font.css
++++ b/browser/components/personal/content/personal-ui-font.css
+@@ -34,23 +34,12 @@ tooltip {
+   font-size: var(--personal-native-menu-font-size);
+ }
+ 
+-/* Remaining chrome panels that pin themselves to `font: menu`. */
++/* Live chrome panels that pin themselves to `font: menu`. */
+ #select-translations-panel,
+ #full-page-translations-panel,
+ .translations-panel-view,
+-#identity-popup,
+ #permission-popup,
+-#trustpanel-popup,
+-#protections-popup,
+-.tab-group-editor-panel,
+-.tab-note-editor-panel,
+-#customization-uidensity-menu,
+-#selection-more-actions-panel > .panel-subview-body,
+-#ask-chat-shortcuts,
+-.tab-note-preview-container,
+-#smartwindow-monitor-panel,
+-#smartwindow-group-tabs-panel,
+-#smartwindow-group-tabs-flyout {
++#trustpanel-popup {
+   font-size: var(--personal-native-menu-font-size);
+ }
+ 
+diff --git a/toolkit/components/extensions/ExtensionStorageIDB.sys.mjs b/toolkit/components/extensions/ExtensionStorageIDB.sys.mjs
+index 62f98863ec17..1f00f6e9b659 100644
+--- a/toolkit/components/extensions/ExtensionStorageIDB.sys.mjs
++++ b/toolkit/components/extensions/ExtensionStorageIDB.sys.mjs
+@@ -349,30 +349,33 @@ export class ExtensionStorageLocalIDB extends IndexedDB {
+       serialize = (name, anonymizedName, value) => value;
+     }
+ 
+-    for (let key of Object.keys(items)) {
+-      try {
+-        let oldValue = await objectStore.get(key);
+-
+-        await objectStore.put(items[key], key);
+-
++    // Queue all requests synchronously so the transaction stays active.
++    const keys = Object.keys(items);
++    const getPromises = keys.map(key => objectStore.get(key));
++    const putPromises = keys.map(key => objectStore.put(items[key], key));
++    try {
++      const oldValues = await Promise.all(getPromises);
++      for (let i = 0; i < keys.length; i++) {
++        const key = keys[i];
++        const oldValue = oldValues[i];
+         changes[key] = {
+           oldValue:
+             oldValue && serialize(`old/${key}`, `old/<anonymized>`, oldValue),
+           newValue: serialize(`new/${key}`, `new/<anonymized>`, items[key]),
+         };
+         changed = true;
+-      } catch (err) {
+-        transactionCompleted.catch(() => {
+-          // We ignore this rejection because we are explicitly aborting the transaction,
+-          // the transaction.error will be null, and we throw the original error below.
+-        });
+-        transaction.abort();
+-
+-        throw err;
+       }
+-    }
++      await Promise.all(putPromises);
++      await transactionCompleted;
++    } catch (err) {
++      transactionCompleted.catch(() => {
++        // We ignore this rejection because we are explicitly aborting the transaction,
++        // the transaction.error will be null, and we throw the original error below.
++      });
++      transaction.abort();
+ 
+-    await transactionCompleted;
++      throw err;
++    }
+ 
+     return changed ? changes : null;
+   }
+@@ -406,21 +409,24 @@ export class ExtensionStorageLocalIDB extends IndexedDB {
+ 
+     const result = {};
+ 
+-    // Retrieve all the stored data using a cursor when browser.storage.local.get()
+-    // has been called with no keys.
++    const objectStore = this.objectStore(IDB_DATA_STORENAME);
+     if (keys == null) {
+-      const cursor = await this.objectStore(
+-        IDB_DATA_STORENAME,
+-        "readonly"
+-      ).openCursor();
+-      while (!cursor.done) {
+-        result[cursor.key] = cursor.value;
+-        await cursor.continue();
++      // Queue both reads synchronously so the transaction stays active.
++      const keysPromise = objectStore.getAllKeys();
++      const valuesPromise = objectStore.getAll();
++      const [storedKeys, storedValues] = await Promise.all([
++        keysPromise,
++        valuesPromise,
++      ]);
++      for (let i = 0; i < storedKeys.length; i++) {
++        result[storedKeys[i]] = storedValues[i];
+       }
+     } else {
+-      const objectStore = this.objectStore(IDB_DATA_STORENAME);
+-      for (let key of keys) {
+-        const storedValue = await objectStore.get(key);
++      // Queue all reads synchronously so the transaction stays active.
++      const values = await Promise.all(keys.map(key => objectStore.get(key)));
++      for (let i = 0; i < keys.length; i++) {
++        const key = keys[i];
++        const storedValue = values[i];
+         if (storedValue === undefined) {
+           if (defaultValues && defaultValues[key] !== undefined) {
+             result[key] = defaultValues[key];
+@@ -491,22 +497,18 @@ export class ExtensionStorageLocalIDB extends IndexedDB {
+ 
+     const objectStore = this.objectStore(IDB_DATA_STORENAME, "readwrite");
+ 
+-    let promises = [];
+-
+-    for (let key of keys) {
+-      promises.push(
+-        objectStore.getKey(key).then(async foundKey => {
+-          if (foundKey === key) {
+-            changed = true;
+-            changes[key] = { oldValue: await objectStore.get(key) };
+-            return objectStore.delete(key);
+-          }
+-        })
+-      );
++    // Queue reads and deletes synchronously so the transaction stays active.
++    const getPromises = keys.map(key => objectStore.get(key));
++    const deletePromises = keys.map(key => objectStore.delete(key));
++    const oldValues = await Promise.all(getPromises);
++    await Promise.all(deletePromises);
++    for (let i = 0; i < keys.length; i++) {
++      if (oldValues[i] !== undefined) {
++        changed = true;
++        changes[keys[i]] = { oldValue: oldValues[i] };
++      }
+     }
+ 
+-    await Promise.all(promises);
+-
+     return changed ? changes : null;
+   }
+ 
+@@ -523,13 +525,19 @@ export class ExtensionStorageLocalIDB extends IndexedDB {
+     const objectStore = this.objectStore(IDB_DATA_STORENAME, "readwrite");
+ 
+     try {
+-      const cursor = await objectStore.openCursor();
+-      while (!cursor.done) {
+-        changes[cursor.key] = { oldValue: cursor.value };
++      // Queue reads and clear synchronously so the transaction stays active.
++      const keysPromise = objectStore.getAllKeys();
++      const valuesPromise = objectStore.getAll();
++      const clearPromise = objectStore.clear();
++      const [keys, values] = await Promise.all([
++        keysPromise,
++        valuesPromise,
++        clearPromise,
++      ]);
++      for (let i = 0; i < keys.length; i++) {
++        changes[keys[i]] = { oldValue: values[i] };
+         changed = true;
+-        await cursor.continue();
+       }
+-      await objectStore.clear();
+     } catch (err) {
+       // Error names expected to be raised on known corrupted storage
+       // issues that storage.local.clear method may be hitting.
+-- 
+2.56.1.windows.1
+
