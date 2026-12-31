@@ -1,0 +1,93 @@
+From 3d5a86024e54d18bff37b53669c9afad4fbb9ff9 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 20:29:01 +0300
+Subject: [PATCH] Round 97: reapply width freeze after dragend reset and sync
+ underline
+
+---
+ .../personal/content/personal-groups-drag.mjs | 45 ++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/browser/components/personal/content/personal-groups-drag.mjs b/browser/components/personal/content/personal-groups-drag.mjs
+index 3b199d3b239d..2e69f38c6a03 100644
+--- a/browser/components/personal/content/personal-groups-drag.mjs
++++ b/browser/components/personal/content/personal-groups-drag.mjs
+@@ -915,6 +915,7 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+         ? this._stackWidthFreeze
+         : null;
+     this._tabDragPreservedFreeze = preservedFreeze;
++    this._tabDragResumedFreeze = null;
+     if (preservedFreeze) {
+       this._stopStackWidthFreezeHold();
+     }
+@@ -964,9 +965,27 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+     // Tab drags never collapse folders; only the source folder keeps its
+     // static member underline during a member reorder.
+     this._tabDragCollapsedStacks.clear();
++    const syncResumedFreeze = freeze => {
++      if (!freeze || this._stackWidthFreeze !== freeze) {
++        return;
++      }
++      this._reapplyStackWidthFreezeStyles(freeze);
++      if (this._memberDragUnderline) {
++        this._syncMemberDragUnderlineOverlay(this._memberDragUnderline);
++      }
++      this._updateStackUnderlines();
++      this._queueStackUnderlineUpdate();
++    };
+     const preservedFreeze = this._tabDragPreservedFreeze;
+     if (preservedFreeze) {
+       this._tabDragPreservedFreeze = null;
++      if (
++        this._stackWidthFreeze === preservedFreeze &&
++        !preservedFreeze.releaseRequested
++      ) {
++        this._tabDragResumedFreeze = preservedFreeze;
++        syncResumedFreeze(preservedFreeze);
++      }
+       const pointerX = Number.isFinite(event?.clientX)
+         ? event.clientX
+         : window.MousePosTracker?._x;
+@@ -980,7 +999,7 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+         ) {
+           return;
+         }
+-        this._reapplyStackWidthFreezeStyles(preservedFreeze);
++        syncResumedFreeze(preservedFreeze);
+         this._startStackWidthFreezeHold();
+         if (Number.isFinite(pointerX) && Number.isFinite(pointerY)) {
+           this._noteStackHoldPointer(pointerX, pointerY);
+@@ -988,6 +1007,30 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+           this._releaseStackWidthFreeze({ animate: true });
+         }
+       });
++    } else if (this._tabDragResumedFreeze) {
++      const resumedFreeze = this._tabDragResumedFreeze;
++      if (
++        this._stackWidthFreeze === resumedFreeze &&
++        !resumedFreeze.releaseRequested
++      ) {
++        syncResumedFreeze(resumedFreeze);
++        queueMicrotask(() => {
++          if (
++            this._stackWidthFreeze === resumedFreeze &&
++            !resumedFreeze.releaseRequested
++          ) {
++            syncResumedFreeze(resumedFreeze);
++          }
++        });
++      } else {
++        this._tabDragResumedFreeze = null;
++      }
++      if (
++        type === "dragend" ||
++        (!type && !this._memberDragUnderline?.settling)
++      ) {
++        this._tabDragResumedFreeze = null;
++      }
+     }
+   }
+ 
+-- 
+2.56.1.windows.1
+

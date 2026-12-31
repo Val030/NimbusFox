@@ -197,3 +197,4 @@
 0197-Round-94-stabilize-folder-hold-and-fix-member-drag.patch
 0198-Round-95-preserve-folder-hold-through-drag-and-second-expand.patch
 0199-Round-96-restore-member-drag-overlap-keep-hold-after-drop-and-sync-underline.patch
+0200-Round-97-reapply-width-freeze-after-dragend-reset-and-sync-underline.patch
