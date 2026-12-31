@@ -1,0 +1,148 @@
+From 8969db4e0799e90862be751019c028c90bb366f7 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 18:28:59 +0300
+Subject: [PATCH] Round 95: preserve folder hold through member drag and second
+ expand
+
+---
+ .../personal/content/personal-groups-drag.mjs | 29 +++++++++-
+ .../content/personal-groups-freeze.mjs        | 56 +++++++++++--------
+ 2 files changed, 61 insertions(+), 24 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-drag.mjs b/browser/components/personal/content/personal-groups-drag.mjs
+index 7ca7cdac8666..a148264e864b 100644
+--- a/browser/components/personal/content/personal-groups-drag.mjs
++++ b/browser/components/personal/content/personal-groups-drag.mjs
+@@ -850,7 +850,23 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+       return;
+     }
+     this._hideMemberDragUnderline();
+-    this._finishAllLayoutAnimations();
++    const activeFreeze = this._stackWidthFreeze;
++    const preserveWidthFreeze = Boolean(
++      activeFreeze &&
++        !activeFreeze.releaseRequested &&
++        this._freezeIsConsistent(activeFreeze)
++    );
++    this._finishAllLayoutAnimations({ preserveWidthFreeze });
++    const preservedFreeze =
++      preserveWidthFreeze &&
++      this._stackWidthFreeze &&
++      !this._stackWidthFreeze.releaseRequested
++        ? this._stackWidthFreeze
++        : null;
++    this._tabDragPreservedFreeze = preservedFreeze;
++    if (preservedFreeze) {
++      this._stopStackWidthFreezeHold();
++    }
+     const sourceGroup = tab.group;
+     const sourceStackId = getTabStackId(tab);
+     this._tabDragSource = {
+@@ -897,6 +913,17 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+     // Tab drags never collapse folders; only the source folder keeps its
+     // static member underline during a member reorder.
+     this._tabDragCollapsedStacks.clear();
++    const preservedFreeze = this._tabDragPreservedFreeze;
++    if (preservedFreeze) {
++      this._tabDragPreservedFreeze = null;
++      queueMicrotask(() => {
++        if (this._stackWidthFreeze !== preservedFreeze) {
++          return;
++        }
++        this._reapplyStackWidthFreezeStyles(preservedFreeze);
++        this._releaseStackWidthFreeze({ animate: true });
++      });
++    }
+   }
+ 
+   _attachToolbarStackCreateItem() {
+diff --git a/browser/components/personal/content/personal-groups-freeze.mjs b/browser/components/personal/content/personal-groups-freeze.mjs
+index 437f879b07cf..697d0fa015ef 100644
+--- a/browser/components/personal/content/personal-groups-freeze.mjs
++++ b/browser/components/personal/content/personal-groups-freeze.mjs
+@@ -476,12 +476,11 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     return items;
+   }
+ 
+-  _freezeWidthItem(freeze, item) {
++  _applyFreezeWidthItem(freeze, item) {
+     const element = item.element;
+     if (!element?.isConnected) {
+       return;
+     }
+-    item.snapshot = this._captureInlineStyle(element);
+     const style = element.style;
+     style.transition = "none";
+     style.flex = "0 0 auto";
+@@ -499,6 +498,26 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     }
+   }
+ 
++  _freezeWidthItem(freeze, item) {
++    const element = item.element;
++    if (!element?.isConnected) {
++      return;
++    }
++    item.snapshot = this._captureInlineStyle(element);
++    this._applyFreezeWidthItem(freeze, item);
++  }
++
++  _reapplyStackWidthFreezeStyles(freeze = this._stackWidthFreeze) {
++    if (!freeze) {
++      return;
++    }
++    for (const item of freeze.items) {
++      if (item.element?.isConnected && !item.element.closing) {
++        this._applyFreezeWidthItem(freeze, item);
++      }
++    }
++  }
++
+   _restoreInlineStyleSmooth(element, snapshot) {
+     const transition = snapshot?.transition ?? "";
+     this._restoreInlineStyle(element, snapshot);
+@@ -566,32 +585,23 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       freeze = null;
+     }
+     if (expanding) {
+-      if (
++      let reuseFreeze = Boolean(
+         freeze &&
+-        freeze.group === group &&
+-        !freeze.releaseRequested &&
+-        this._freezeMatchesLayout(freeze) &&
+-        this._freezeIsConsistent(freeze)
+-      ) {
++          freeze.group === group &&
++          !freeze.releaseRequested &&
++          this._freezeMatchesLayout(freeze) &&
++          this._freezeIsConsistent(freeze)
++      );
++      if (reuseFreeze) {
+         const heldSize = this._getHeldTabSize(freeze);
+         if (!heldSize) {
+           this._releaseStackWidthFreeze({ immediate: true, force: true });
+-          return;
+-        }
+-        if (freeze.stackId !== stack.id) {
+-          const naturalWidth = this._measureNaturalExpandWidth(
+-            group,
+-            stack,
+-            vertical,
+-            freeze
+-          );
+-          if (naturalWidth && heldSize > naturalWidth + 0.5) {
+-            // The held width cannot fit the newly visible tabs; release the
+-            // hold and let the folder expand to its natural flex width.
+-            this._releaseStackWidthFreeze({ immediate: true, force: true });
+-            return;
+-          }
++          freeze = null;
++          reuseFreeze = false;
+         }
++      }
++      if (reuseFreeze) {
++        const heldSize = this._getHeldTabSize(freeze);
+         // Keep the active hold while opening a folder so widths stay stable
+         // across folder toggles; members animate from 0 to the held width.
+         freeze.header = header;
