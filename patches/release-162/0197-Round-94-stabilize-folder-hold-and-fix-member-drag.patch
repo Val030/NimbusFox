@@ -1,0 +1,223 @@
+From e5ba821d669cdaae2d9f6ca3e15e3b722de09fa7 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 17:18:27 +0300
+Subject: [PATCH] Round 94: stabilize folder hold and fix member tab drag
+
+---
+ .../content/personal-groups-animations.mjs    | 20 ++++++--
+ .../personal/content/personal-groups-drag.mjs |  1 +
+ .../content/personal-groups-freeze.mjs        | 39 ++++++++++++++-
+ .../tabbrowser/content/drag-and-drop.mjs      | 50 +++++++++++--------
+ 4 files changed, 84 insertions(+), 26 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-animations.mjs b/browser/components/personal/content/personal-groups-animations.mjs
+index 2ec13220da85..2685f20ef75b 100644
+--- a/browser/components/personal/content/personal-groups-animations.mjs
++++ b/browser/components/personal/content/personal-groups-animations.mjs
+@@ -27,6 +27,7 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+         }
+       }
+     }
++    const freeze = this._stackWidthFreeze;
+     for (const item of record.items) {
+       try {
+         item.animation?.cancel();
+@@ -34,13 +35,17 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+         // The animation may already be finished.
+       }
+       if (item.tab?.isConnected) {
+-        this._restoreInlineStyleSmooth(item.tab, item.snapshot);
++        const frozen =
++          freeze && this._freezeItemForElement(item.tab, freeze);
++        const snapshot = frozen
++          ? item.snapshot
++          : item.cleanSnapshot || item.snapshot;
++        this._restoreInlineStyleSmooth(item.tab, snapshot);
+         if (!shouldHide) {
+           item.tab.removeAttribute(ATTR_STACK_HIDDEN);
+         }
+       }
+     }
+-    const freeze = this._stackWidthFreeze;
+     gBrowser.tabContainer._invalidateCachedTabs?.();
+     this._restoreFrozenScroll(freeze);
+     this._maybeReleaseDeferredStackWidthFreeze();
+@@ -602,6 +607,10 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+     const easing = "cubic-bezier(0.2, 0, 0, 1)";
+     for (const { tab, size } of measured) {
+       const snapshot = this._captureInlineStyle(tab);
++      const freezeItem = this._freezeItemForElement(tab);
++      const cleanSnapshot = freezeItem?.snapshot
++        ? { ...freezeItem.snapshot }
++        : { ...snapshot };
+       const style = tab.style;
+       style.transition = "none";
+       style.flex = "0 0 auto";
+@@ -678,7 +687,7 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+       } catch (error) {
+         animation = null;
+       }
+-      record.items.push({ tab, snapshot, animation, size });
++      record.items.push({ tab, snapshot, cleanSnapshot, animation, size });
+     }
+     if (!record.items.some(item => item.animation)) {
+       this._finishStackAnimation(key);
+@@ -966,6 +975,11 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+       this._startStackAnimation(item);
+     }
+     this._maybeReleaseDeferredStackWidthFreeze();
++    const activeFreeze = this._stackWidthFreeze;
++    if (activeFreeze && !activeFreeze.releaseRequested) {
++      this._syncStackWidthFreezeLayout(activeFreeze);
++      this._scheduleStackWidthFreezeLayoutSync();
++    }
+     this._updateStackUnderlines();
+   }
+ }
+diff --git a/browser/components/personal/content/personal-groups-drag.mjs b/browser/components/personal/content/personal-groups-drag.mjs
+index 56f1c13e7ac3..7ca7cdac8666 100644
+--- a/browser/components/personal/content/personal-groups-drag.mjs
++++ b/browser/components/personal/content/personal-groups-drag.mjs
+@@ -750,6 +750,7 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+       window.clearTimeout(current.settleTimer);
+       current.settleTimer = 0;
+     }
++    this._updateStackUnderlines();
+     current.overlay.remove();
+     for (const element of current.elements) {
+       element.removeAttribute("personal-stack-underline-hidden");
+diff --git a/browser/components/personal/content/personal-groups-freeze.mjs b/browser/components/personal/content/personal-groups-freeze.mjs
+index da40ea42ad82..437f879b07cf 100644
+--- a/browser/components/personal/content/personal-groups-freeze.mjs
++++ b/browser/components/personal/content/personal-groups-freeze.mjs
+@@ -326,7 +326,13 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     if (!tabs) {
+       return null;
+     }
+-    return { width: tabs.clientWidth, height: tabs.clientHeight };
++    const host = tabs.parentElement;
++    let width = host ? host.clientWidth : tabs.clientWidth;
++    const rail = document.getElementById("personal-pinned-rail");
++    if (rail && rail.getClientRects().length) {
++      width -= rail.getBoundingClientRect().width;
++    }
++    return { width, height: tabs.clientHeight };
+   }
+ 
+   _freezeMatchesLayout(freeze) {
+@@ -340,6 +346,35 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     );
+   }
+ 
++  _syncStackWidthFreezeLayout(freeze = this._stackWidthFreeze) {
++    if (!freeze || freeze.releaseRequested) {
++      return;
++    }
++    const layout = this._getTabStripLayoutSize();
++    if (!layout) {
++      return;
++    }
++    freeze.stripWidth = layout.width;
++    freeze.stripHeight = layout.height;
++  }
++
++  _scheduleStackWidthFreezeLayoutSync() {
++    const freeze = this._stackWidthFreeze;
++    if (
++      !freeze ||
++      freeze.releaseRequested ||
++      this._stackWidthFreezeSyncRaf
++    ) {
++      return;
++    }
++    this._stackWidthFreezeSyncRaf = window.requestAnimationFrame(() => {
++      this._stackWidthFreezeSyncRaf = 0;
++      if (this._stackWidthFreeze === freeze) {
++        this._syncStackWidthFreezeLayout(freeze);
++      }
++    });
++  }
++
+   _installTabCloseWidthFreeze(group, vertical, items) {
+     const layout = this._getTabStripLayoutSize();
+     const next = {
+@@ -585,7 +620,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       }
+       if (freeze) {
+         this._releaseStackWidthFreeze({ immediate: true, force: true });
+-        return;
++        freeze = null;
+       }
+       // Fresh expand with no active hold: capture the current visible widths
+       // before the folder toggles so the strip does not snap while member tabs
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index 0a8bbebbf74c..d6520fe6d044 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -3256,6 +3256,7 @@ export class TabDragAndDrop {
+         tabSize: draggedRect[size],
+         fromIndex: members.indexOf(draggedTab),
+         startTabScreen: draggedTab[screenAxis],
++        lastSwitchPointer: null,
+       };
+       dragData.personalStackDropIndex =
+         dragData.personalStackLayout.fromIndex;
+@@ -3282,30 +3283,37 @@ export class TabDragAndDrop {
+       }
+     }
+ 
+-    const currentStart = layout.startTabScreen + translate;
+-    const currentEnd = currentStart + layout.tabSize;
+-    const overlaps = layout.slots.map(slot =>
+-      Math.max(
+-        0,
+-        Math.min(currentEnd, slot.end) - Math.max(currentStart, slot.start)
+-      )
+-    );
+-    let maxOverlap = -Infinity;
+-    let maxIndex = layout.fromIndex;
+-    for (let index = 0; index < overlaps.length; index++) {
+-      if (overlaps[index] > maxOverlap) {
+-        maxOverlap = overlaps[index];
+-        maxIndex = index;
++    const rtl = !vertical && this._rtlMode;
++    const logical = value => (rtl ? -value : value);
++    const pointerLogical = logical(pointerPos);
++    let desiredIndex = 0;
++    for (let index = 0; index < layout.slots.length; index++) {
++      if (index === layout.fromIndex) {
++        continue;
++      }
++      const slot = layout.slots[index];
++      const center = logical((slot.start + slot.end) / 2);
++      if (center < pointerLogical) {
++        desiredIndex++;
+       }
+     }
+     const previousIndex = dragData.personalStackDropIndex;
+-    let desiredIndex = maxIndex;
+-    if (
+-      previousIndex != null &&
+-      overlaps[previousIndex] != null &&
+-      overlaps[previousIndex] >= maxOverlap - 0.5
+-    ) {
+-      desiredIndex = previousIndex;
++    if (desiredIndex !== previousIndex) {
++      const hysteresis = Math.min(
++        DROP_TARGET_HYSTERESIS_MAX_PX,
++        Math.max(
++          DROP_TARGET_HYSTERESIS_MIN_PX,
++          layout.tabSize * DROP_TARGET_HYSTERESIS_RATIO
++        )
++      );
++      if (
++        layout.lastSwitchPointer != null &&
++        Math.abs(pointerPos - layout.lastSwitchPointer) < hysteresis
++      ) {
++        desiredIndex = previousIndex;
++      } else {
++        layout.lastSwitchPointer = pointerPos;
++      }
+     }
+     dragData.personalStackDropIndex = desiredIndex;
+ 
