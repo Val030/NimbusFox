@@ -1,0 +1,219 @@
+From bd6fcf918fe45780b29bcc1e0fb27a4ce8e54263 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 12:16:28 +0300
+Subject: [PATCH] Round 91: stabilize folder width hold and remove underline
+ seam
+
+Skip the expand fit-check when reopening the same folder so a stale or slightly larger held width cannot drop the hold and cause a momentary width jump; invalidate stale holds when the tab strip layout size changes and defer the first consistency check for freshly prepared holds. Use an opaque underline color mixed with the tab strip background so overlapping tab underline segments no longer show a color seam.
+---
+ .../content/personal-groups-animations.mjs    | 11 ++++
+ .../content/personal-groups-freeze.mjs        | 57 +++++++++++++++----
+ .../personal/content/personal-groups.css      |  8 +--
+ 3 files changed, 60 insertions(+), 16 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-animations.mjs b/browser/components/personal/content/personal-groups-animations.mjs
+index 11ec002615ae..c4cc14bc1363 100644
+--- a/browser/components/personal/content/personal-groups-animations.mjs
++++ b/browser/components/personal/content/personal-groups-animations.mjs
+@@ -620,6 +620,7 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+     if (
+       pendingFreeze &&
+       !pendingFreeze.releaseRequested &&
++      !pendingFreeze.skipConsistencyOnce &&
+       !this._freezeIsConsistent(pendingFreeze)
+     ) {
+       this._releaseStackWidthFreeze({ immediate: true, force: true });
+@@ -854,6 +855,16 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+     if (hiddenChanged) {
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+     }
++    const checkedFreeze = this._stackWidthFreeze;
++    if (checkedFreeze?.skipConsistencyOnce) {
++      checkedFreeze.skipConsistencyOnce = false;
++      if (
++        !checkedFreeze.releaseRequested &&
++        !this._freezeIsConsistent(checkedFreeze)
++      ) {
++        this._releaseStackWidthFreeze({ immediate: true, force: true });
++      }
++    }
+     if (animationsToStart.length) {
+       const startingKeys = new Set(animationsToStart.map(item => item.key));
+       for (const key of [...(this._stackAnimations?.keys() || [])]) {
+diff --git a/browser/components/personal/content/personal-groups-freeze.mjs b/browser/components/personal/content/personal-groups-freeze.mjs
+index cff30c2b9e70..a0c72cb1f509 100644
+--- a/browser/components/personal/content/personal-groups-freeze.mjs
++++ b/browser/components/personal/content/personal-groups-freeze.mjs
+@@ -321,7 +321,27 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     }
+   }
+ 
++  _getTabStripLayoutSize() {
++    const tabs = gBrowser.tabContainer;
++    if (!tabs) {
++      return null;
++    }
++    return { width: tabs.clientWidth, height: tabs.clientHeight };
++  }
++
++  _freezeMatchesLayout(freeze) {
++    const layout = this._getTabStripLayoutSize();
++    if (!layout) {
++      return true;
++    }
++    return (
++      freeze.stripWidth === layout.width &&
++      freeze.stripHeight === layout.height
++    );
++  }
++
+   _installTabCloseWidthFreeze(group, vertical, items) {
++    const layout = this._getTabStripLayoutSize();
+     const next = {
+       reason: "tab-close",
+       group,
+@@ -335,6 +355,8 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       releaseNoAnimate: false,
+       windowWidth: window.outerWidth,
+       windowHeight: window.outerHeight,
++      stripWidth: layout?.width ?? null,
++      stripHeight: layout?.height ?? null,
+       scrollLeft:
+         gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
+     };
+@@ -487,7 +509,8 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     }
+     if (
+       freeze.windowWidth !== window.outerWidth ||
+-      freeze.windowHeight !== window.outerHeight
++      freeze.windowHeight !== window.outerHeight ||
++      !this._freezeMatchesLayout(freeze)
+     ) {
+       this._releaseStackWidthFreeze({ immediate: true });
+     }
+@@ -512,6 +535,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+         freeze &&
+         freeze.group === group &&
+         !freeze.releaseRequested &&
++        this._freezeMatchesLayout(freeze) &&
+         this._freezeIsConsistent(freeze)
+       ) {
+         const heldSize = this._getHeldTabSize(freeze);
+@@ -519,17 +543,19 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+           this._releaseStackWidthFreeze({ immediate: true, force: true });
+           return;
+         }
+-        const naturalWidth = this._measureNaturalExpandWidth(
+-          group,
+-          stack,
+-          vertical,
+-          freeze
+-        );
+-        if (naturalWidth && heldSize > naturalWidth + 0.5) {
+-          // The held width cannot fit the newly visible tabs; release the
+-          // hold and let the folder expand to its natural flex width.
+-          this._releaseStackWidthFreeze({ immediate: true, force: true });
+-          return;
++        if (freeze.stackId !== stack.id) {
++          const naturalWidth = this._measureNaturalExpandWidth(
++            group,
++            stack,
++            vertical,
++            freeze
++          );
++          if (naturalWidth && heldSize > naturalWidth + 0.5) {
++            // The held width cannot fit the newly visible tabs; release the
++            // hold and let the folder expand to its natural flex width.
++            this._releaseStackWidthFreeze({ immediate: true, force: true });
++            return;
++          }
+         }
+         // Keep the active hold while opening a folder so widths stay stable
+         // across folder toggles; members animate from 0 to the held width.
+@@ -539,6 +565,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+         freeze.releaseRequested = false;
+         freeze.releaseNoAnimate = false;
+         freeze.expanding = true;
++        freeze.skipConsistencyOnce = true;
+         for (const tab of this._getTempStackMemberTabs(group, stack.id)) {
+           if (
+             !tab?.isConnected ||
+@@ -564,6 +591,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     if (
+       freeze &&
+       freeze.group === group &&
++      this._freezeMatchesLayout(freeze) &&
+       this._freezeIsConsistent(freeze)
+     ) {
+       freeze.header = header;
+@@ -572,6 +600,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       freeze.releaseRequested = false;
+       freeze.releaseNoAnimate = false;
+       freeze.expanding = false;
++      freeze.skipConsistencyOnce = true;
+       this._startStackWidthFreezeHold();
+       return;
+     }
+@@ -587,6 +616,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       mode,
+       vertical
+     );
++    const layout = this._getTabStripLayoutSize();
+     const next = {
+       reason: "stack",
+       group,
+@@ -598,8 +628,11 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       items: [],
+       releaseRequested: false,
+       releaseNoAnimate: false,
++      skipConsistencyOnce: true,
+       windowWidth: window.outerWidth,
+       windowHeight: window.outerHeight,
++      stripWidth: layout?.width ?? null,
++      stripHeight: layout?.height ?? null,
+       scrollLeft:
+         gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
+     };
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index a36eabf59369..63d6b7c1a6c5 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1864,7 +1864,7 @@ tab-group > .personal-stack-header.personal-stack-header-dragging {
+   background-color: color-mix(
+     in srgb,
+     var(--personal-stack-color) 88%,
+-    transparent
++    var(--lwt-accent-color, #2b2a33)
+   );
+ }
+ 
+@@ -1903,7 +1903,7 @@ tab-group
+   background-color: color-mix(
+     in srgb,
+     var(--personal-stack-color) 88%,
+-    transparent
++    var(--lwt-accent-color, #2b2a33)
+   );
+   pointer-events: none;
+ }
+@@ -1983,7 +1983,7 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   background-color: color-mix(
+     in srgb,
+     var(--personal-stack-color) 88%,
+-    transparent
++    var(--lwt-accent-color, #2b2a33)
+   );
+   pointer-events: none;
+ }
+@@ -2028,7 +2028,7 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   background-color: color-mix(
+     in srgb,
+     var(--personal-stack-color) 88%,
+-    transparent
++    var(--lwt-accent-color, #2b2a33)
+   );
+   pointer-events: none;
+ }
+-- 
+2.56.1.windows.1
+
