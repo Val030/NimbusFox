@@ -1,0 +1,71 @@
+From 1f116958180a32677037977f1d19445d6e956a82 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 10:47:42 +0300
+Subject: [PATCH] Round 90: place folder underline below folder and tab
+ backgrounds
+
+Anchor the horizontal folder header underline below the header and the member-tab underline to the bottom edge of the tab background, so the line sits entirely in the tab strip margin over a uniform toolbar background without a background strip beneath it or translucent halo bleed. Align the member drag underline overlay with the static line.
+---
+ .../personal/content/personal-groups-drag.mjs         | 11 +----------
+ .../components/personal/content/personal-groups.css   | 10 ++++++++--
+ 2 files changed, 9 insertions(+), 12 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-drag.mjs b/browser/components/personal/content/personal-groups-drag.mjs
+index 4c6984659976..1499bfc31531 100644
+--- a/browser/components/personal/content/personal-groups-drag.mjs
++++ b/browser/components/personal/content/personal-groups-drag.mjs
+@@ -708,22 +708,13 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+       overlay.style.height = `${Math.max(0, Math.round(bottom - top))}px`;
+       overlay.style.borderEndEndRadius = `${thickness / 2}px`;
+     } else {
+-      const distance = parsePx(
+-        headerAfter.bottom,
+-        parsePx(
+-          headerStyle.getPropertyValue(
+-            "--tab-group-line-toolbar-border-distance"
+-          ),
+-          1
+-        )
+-      );
+       const radius = parsePx(
+         headerStyle.getPropertyValue("--tab-border-radius"),
+         8
+       );
+       const left = firstRect.left;
+       const right = lastRect.right - Math.max(0, radius) / 2;
+-      const top = firstRect.bottom - distance - thickness;
++      const top = firstRect.bottom;
+       overlay.style.left = `${left}px`;
+       overlay.style.top = `${top}px`;
+       overlay.style.width = `${Math.max(0, right - left)}px`;
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 01b6931449ba..a36eabf59369 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1908,6 +1908,13 @@ tab-group
+   pointer-events: none;
+ }
+ 
++#tabbrowser-tabs[orient="horizontal"]
++  tab-group
++  > .personal-stack-header::after {
++  inset-block-start: 100%;
++  inset-block-end: auto;
++}
++
+ #tabbrowser-tabs[orient="horizontal"]
+   tab-group
+   > .personal-stack-header-expanded::after {
+@@ -1969,8 +1976,7 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+   z-index: 4;
+   inset-inline: calc(-1 * var(--tab-margin-overflow-clip, 2px));
+   inset-block-end: calc(
+-    var(--tab-margin-block, 0px) +
+-      var(--tab-group-line-toolbar-border-distance, 1px)
++    var(--tab-margin-block, 0px) - var(--personal-stack-underline-height)
+   );
+   height: var(--personal-stack-underline-height);
+   border-radius: 0;
+-- 
+2.56.1.windows.1
+
