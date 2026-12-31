@@ -1,0 +1,305 @@
+From d07af6738ff1c03ebb8913ec57c87de26fc3dac8 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 19:59:05 +0300
+Subject: [PATCH] Round 96: restore member drag overlap, keep hold after drop
+ and sync underline
+
+---
+ .../content/personal-groups-animations.mjs    |   3 +-
+ .../personal/content/personal-groups-drag.mjs | 145 +++++++++++++-----
+ .../content/personal-groups-freeze.mjs        |   2 +
+ .../tabbrowser/content/drag-and-drop.mjs      |  49 +++---
+ 4 files changed, 130 insertions(+), 69 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-animations.mjs b/browser/components/personal/content/personal-groups-animations.mjs
+index 2685f20ef75b..2b982bc64d19 100644
+--- a/browser/components/personal/content/personal-groups-animations.mjs
++++ b/browser/components/personal/content/personal-groups-animations.mjs
+@@ -57,7 +57,8 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+     return Boolean(
+       this._stackAnimations?.size ||
+         this._tempCollapseRecords?.size ||
+-        this._stackDropAnimations?.size
++        this._stackDropAnimations?.size ||
++        this._tabSettleAnimations?.length
+     );
+   }
+ 
+diff --git a/browser/components/personal/content/personal-groups-drag.mjs b/browser/components/personal/content/personal-groups-drag.mjs
+index a148264e864b..3b199d3b239d 100644
+--- a/browser/components/personal/content/personal-groups-drag.mjs
++++ b/browser/components/personal/content/personal-groups-drag.mjs
+@@ -644,6 +644,82 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+     }
+   }
+ 
++  _positionMemberDragUnderlineOverlay(overlay, header, lastMember, vertical) {
++    if (!overlay || !header?.isConnected || !lastMember?.isConnected) {
++      return false;
++    }
++    const firstRect = header.getBoundingClientRect();
++    const lastRect = lastMember.getBoundingClientRect();
++    const firstSize = vertical ? firstRect.height : firstRect.width;
++    const lastSize = vertical ? lastRect.height : lastRect.width;
++    if (firstSize <= 0.5 || lastSize <= 0.5) {
++      return false;
++    }
++    const headerStyle = getComputedStyle(header);
++    const headerAfter = getComputedStyle(header, "::after");
++    const parsePx = (value, fallback) => {
++      const parsed = parseFloat(value);
++      return Number.isFinite(parsed) ? parsed : fallback;
++    };
++    const thickness = Math.max(
++      2,
++      parsePx(vertical ? headerAfter.width : headerAfter.height, 3)
++    );
++    if (vertical) {
++      const marginBlock = parsePx(
++        headerStyle.getPropertyValue("--tab-margin-block-vertical"),
++        2
++      );
++      const top = firstRect.top;
++      const bottom = lastRect.bottom - marginBlock;
++      overlay.style.left = `${Math.round(firstRect.left)}px`;
++      overlay.style.top = `${Math.round(top)}px`;
++      overlay.style.width = `${Math.round(thickness)}px`;
++      overlay.style.height = `${Math.max(0, Math.round(bottom - top))}px`;
++      overlay.style.borderEndEndRadius = `${thickness / 2}px`;
++    } else {
++      const radius = parsePx(
++        headerStyle.getPropertyValue("--tab-border-radius"),
++        8
++      );
++      const left = firstRect.left;
++      const right = lastRect.right - Math.max(0, radius) / 2;
++      const top = firstRect.bottom;
++      overlay.style.left = `${left}px`;
++      overlay.style.top = `${top}px`;
++      overlay.style.width = `${Math.max(0, right - left)}px`;
++    }
++    return true;
++  }
++
++  _syncMemberDragUnderlineOverlay(current) {
++    const overlay = current?.overlay;
++    const header = current?.elements?.[0];
++    if (!overlay?.isConnected || !header?.isConnected) {
++      return;
++    }
++    const vertical = this._isVerticalMode();
++    const members = (current.elements || []).slice(1);
++    let lastMember = null;
++    for (const member of members) {
++      if (!member?.isConnected) {
++        continue;
++      }
++      const rect = member.getBoundingClientRect();
++      if ((vertical ? rect.height : rect.width) > 0.5) {
++        lastMember = member;
++      }
++    }
++    if (lastMember) {
++      this._positionMemberDragUnderlineOverlay(
++        overlay,
++        header,
++        lastMember,
++        vertical
++      );
++    }
++  }
++
+   _showMemberDragUnderline(group, stackId) {
+     this._hideMemberDragUnderline();
+     if (!group?.isConnected || !stackId) {
+@@ -671,22 +747,8 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+       return;
+     }
+     const lastMember = members[members.length - 1];
+-    const firstRect = header.getBoundingClientRect();
+-    const lastRect = lastMember.getBoundingClientRect();
+-    if (firstRect.width <= 0.5 || lastRect.width <= 0.5) {
+-      return;
+-    }
+     const vertical = this._isVerticalMode();
+     const headerStyle = getComputedStyle(header);
+-    const headerAfter = getComputedStyle(header, "::after");
+-    const parsePx = (value, fallback) => {
+-      const parsed = parseFloat(value);
+-      return Number.isFinite(parsed) ? parsed : fallback;
+-    };
+-    const thickness = Math.max(
+-      2,
+-      parsePx(vertical ? headerAfter.width : headerAfter.height, 3)
+-    );
+     const overlay = h("div", {
+       class: "personal-stack-underline-overlay",
+       "aria-hidden": "true",
+@@ -696,29 +758,13 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+       headerStyle.getPropertyValue("--personal-stack-color") ||
+         "var(--tab-group-blue, #5e6a77)"
+     );
+-    if (vertical) {
+-      const marginBlock = parsePx(
+-        headerStyle.getPropertyValue("--tab-margin-block-vertical"),
+-        2
+-      );
+-      const top = firstRect.top;
+-      const bottom = lastRect.bottom - marginBlock;
+-      overlay.style.left = `${Math.round(firstRect.left)}px`;
+-      overlay.style.top = `${Math.round(top)}px`;
+-      overlay.style.width = `${Math.round(thickness)}px`;
+-      overlay.style.height = `${Math.max(0, Math.round(bottom - top))}px`;
+-      overlay.style.borderEndEndRadius = `${thickness / 2}px`;
+-    } else {
+-      const radius = parsePx(
+-        headerStyle.getPropertyValue("--tab-border-radius"),
+-        8
+-      );
+-      const left = firstRect.left;
+-      const right = lastRect.right - Math.max(0, radius) / 2;
+-      const top = firstRect.bottom;
+-      overlay.style.left = `${left}px`;
+-      overlay.style.top = `${top}px`;
+-      overlay.style.width = `${Math.max(0, right - left)}px`;
++    if (!this._positionMemberDragUnderlineOverlay(
++      overlay,
++      header,
++      lastMember,
++      vertical
++    )) {
++      return;
+     }
+     this._mountLayer(overlay);
+     const elements = [header, ...members];
+@@ -795,9 +841,14 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+       }
+       frames++;
+       const elapsed = performance.now() - started;
+-      const settling =
++      const transformsSettling =
+         current.group?.isConnected &&
+         this._areUnderlineTabsSettling(current);
++      const widthSettling = Boolean(this._tabSettleAnimations?.length);
++      if (!transformsSettling && widthSettling) {
++        this._syncMemberDragUnderlineOverlay(current);
++      }
++      const settling = transformsSettling || widthSettling;
+       if (settling) {
+         stableFrames = 0;
+       } else {
+@@ -916,12 +967,26 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+     const preservedFreeze = this._tabDragPreservedFreeze;
+     if (preservedFreeze) {
+       this._tabDragPreservedFreeze = null;
++      const pointerX = Number.isFinite(event?.clientX)
++        ? event.clientX
++        : window.MousePosTracker?._x;
++      const pointerY = Number.isFinite(event?.clientY)
++        ? event.clientY
++        : window.MousePosTracker?._y;
+       queueMicrotask(() => {
+-        if (this._stackWidthFreeze !== preservedFreeze) {
++        if (
++          this._stackWidthFreeze !== preservedFreeze ||
++          preservedFreeze.releaseRequested
++        ) {
+           return;
+         }
+         this._reapplyStackWidthFreezeStyles(preservedFreeze);
+-        this._releaseStackWidthFreeze({ animate: true });
++        this._startStackWidthFreezeHold();
++        if (Number.isFinite(pointerX) && Number.isFinite(pointerY)) {
++          this._noteStackHoldPointer(pointerX, pointerY);
++        } else {
++          this._releaseStackWidthFreeze({ animate: true });
++        }
+       });
+     }
+   }
+diff --git a/browser/components/personal/content/personal-groups-freeze.mjs b/browser/components/personal/content/personal-groups-freeze.mjs
+index 697d0fa015ef..342b3da745b4 100644
+--- a/browser/components/personal/content/personal-groups-freeze.mjs
++++ b/browser/components/personal/content/personal-groups-freeze.mjs
+@@ -554,6 +554,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+         this._restoreInlineStyleSmooth(record.element, record.snapshot);
+       }
+     }
++    this._queueStackUnderlineUpdate?.();
+   }
+ 
+   _maybeReleaseStackWidthFreezeForResize() {
+@@ -972,6 +973,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     for (const animation of animations) {
+       animation.play();
+     }
++    this._queueStackUnderlineUpdate?.();
+     const finished = records
+       .map(record =>
+         record.animation
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index d6520fe6d044..1bf26d87a026 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -3283,37 +3283,30 @@ export class TabDragAndDrop {
+       }
+     }
+ 
+-    const rtl = !vertical && this._rtlMode;
+-    const logical = value => (rtl ? -value : value);
+-    const pointerLogical = logical(pointerPos);
+-    let desiredIndex = 0;
+-    for (let index = 0; index < layout.slots.length; index++) {
+-      if (index === layout.fromIndex) {
+-        continue;
+-      }
+-      const slot = layout.slots[index];
+-      const center = logical((slot.start + slot.end) / 2);
+-      if (center < pointerLogical) {
+-        desiredIndex++;
++    const currentStart = layout.startTabScreen + translate;
++    const currentEnd = currentStart + layout.tabSize;
++    const overlaps = layout.slots.map(slot =>
++      Math.max(
++        0,
++        Math.min(currentEnd, slot.end) - Math.max(currentStart, slot.start)
++      )
++    );
++    let maxOverlap = -Infinity;
++    let maxIndex = layout.fromIndex;
++    for (let index = 0; index < overlaps.length; index++) {
++      if (overlaps[index] > maxOverlap) {
++        maxOverlap = overlaps[index];
++        maxIndex = index;
+       }
+     }
+     const previousIndex = dragData.personalStackDropIndex;
+-    if (desiredIndex !== previousIndex) {
+-      const hysteresis = Math.min(
+-        DROP_TARGET_HYSTERESIS_MAX_PX,
+-        Math.max(
+-          DROP_TARGET_HYSTERESIS_MIN_PX,
+-          layout.tabSize * DROP_TARGET_HYSTERESIS_RATIO
+-        )
+-      );
+-      if (
+-        layout.lastSwitchPointer != null &&
+-        Math.abs(pointerPos - layout.lastSwitchPointer) < hysteresis
+-      ) {
+-        desiredIndex = previousIndex;
+-      } else {
+-        layout.lastSwitchPointer = pointerPos;
+-      }
++    let desiredIndex = maxIndex;
++    if (
++      previousIndex != null &&
++      overlaps[previousIndex] != null &&
++      overlaps[previousIndex] >= maxOverlap - 0.5
++    ) {
++      desiredIndex = previousIndex;
+     }
+     dragData.personalStackDropIndex = desiredIndex;
+ 
+-- 
+2.56.1.windows.1
+
