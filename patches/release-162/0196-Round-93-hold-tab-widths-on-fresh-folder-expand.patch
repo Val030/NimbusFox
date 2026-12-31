@@ -1,0 +1,87 @@
+From a38f84d9abf9c51d5c2650fca7ddc192e8d4b45d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 14:38:37 +0300
+Subject: [PATCH] Round 93: hold tab widths on fresh folder expand
+
+---
+ .../content/personal-groups-freeze.mjs        | 66 +++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/browser/components/personal/content/personal-groups-freeze.mjs b/browser/components/personal/content/personal-groups-freeze.mjs
+index a0c72cb1f509..da40ea42ad82 100644
+--- a/browser/components/personal/content/personal-groups-freeze.mjs
++++ b/browser/components/personal/content/personal-groups-freeze.mjs
+@@ -585,7 +585,73 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       }
+       if (freeze) {
+         this._releaseStackWidthFreeze({ immediate: true, force: true });
++        return;
++      }
++      // Fresh expand with no active hold: capture the current visible widths
++      // before the folder toggles so the strip does not snap while member tabs
++      // animate in. The hold is released smoothly when the pointer leaves.
++      const freshMode = "all";
++      const freshItems = this._getStackFreezeItems(
++        group,
++        stack.id,
++        header,
++        freshMode,
++        vertical
++      );
++      if (!freshItems.length) {
++        return;
+       }
++      const freshLayout = this._getTabStripLayoutSize();
++      const freshFreeze = {
++        reason: "stack",
++        group,
++        stackId: stack.id,
++        header,
++        vertical,
++        mode: freshMode,
++        expanding: true,
++        items: [],
++        releaseRequested: false,
++        releaseNoAnimate: false,
++        skipConsistencyOnce: true,
++        windowWidth: window.outerWidth,
++        windowHeight: window.outerHeight,
++        stripWidth: freshLayout?.width ?? null,
++        stripHeight: freshLayout?.height ?? null,
++        scrollLeft:
++          gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
++      };
++      for (const item of freshItems) {
++        this._freezeWidthItem(freshFreeze, item);
++        freshFreeze.items.push(item);
++      }
++      const freshHeldSize = this._getHeldTabSize(freshFreeze);
++      if (!freshHeldSize) {
++        for (const item of freshFreeze.items) {
++          this._restoreInlineStyle(item.element, item.snapshot);
++        }
++        return;
++      }
++      for (const tab of this._getTempStackMemberTabs(group, stack.id)) {
++        if (
++          !tab?.isConnected ||
++          tab.closing ||
++          tab.pinned ||
++          tab.hasAttribute("personal-pinned") ||
++          freshFreeze.items.some(item => item.element === tab)
++        ) {
++          continue;
++        }
++        const item = {
++          element: tab,
++          size: freshHeldSize,
++          snapshot: null,
++        };
++        this._freezeWidthItem(freshFreeze, item);
++        freshFreeze.items.push(item);
++      }
++      this._stackWidthFreeze = freshFreeze;
++      this._startStackWidthFreezeHold();
+       return;
+     }
+     if (
