@@ -1,0 +1,68 @@
+From 5cc9ce1b976caebd789f7945df1995781463cc9c Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 03:32:11 +0300
+Subject: [PATCH] Round 88: larger fonts in remaining chrome panels, seamless
+ folder underline
+
+Raise remaining chrome panels pinned to font: menu to 13px and inherit the font in the select-translations textarea. Remove the rounded end of expanded folder underlines and overlap the first tab underline by 1px.
+---
+ .../personal/content/personal-groups.css      |  7 ++++++
+ .../personal/content/personal-ui-font.css     | 24 +++++++++++++++++++
+ 2 files changed, 31 insertions(+)
+
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 2a6386c557d0..af956620163b 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1908,6 +1908,13 @@ tab-group
+   pointer-events: none;
+ }
+ 
++#tabbrowser-tabs[orient="horizontal"]
++  tab-group
++  > .personal-stack-header-expanded::after {
++  inset-inline-end: -1px;
++  border-end-end-radius: 0;
++}
++
+ .personal-stack-header-empty::after {
+   display: none;
+ }
+diff --git a/browser/components/personal/content/personal-ui-font.css b/browser/components/personal/content/personal-ui-font.css
+index 88bcebd210d1..291463b96153 100644
+--- a/browser/components/personal/content/personal-ui-font.css
++++ b/browser/components/personal/content/personal-ui-font.css
+@@ -34,6 +34,30 @@ tooltip {
+   font-size: var(--personal-native-menu-font-size);
+ }
+ 
++/* Remaining chrome panels that pin themselves to `font: menu`. */
++#select-translations-panel,
++#full-page-translations-panel,
++.translations-panel-view,
++#identity-popup,
++#permission-popup,
++#trustpanel-popup,
++#protections-popup,
++.tab-group-editor-panel,
++.tab-note-editor-panel,
++#customization-uidensity-menu,
++#selection-more-actions-panel > .panel-subview-body,
++#ask-chat-shortcuts,
++.tab-note-preview-container,
++#smartwindow-monitor-panel,
++#smartwindow-group-tabs-panel,
++#smartwindow-group-tabs-flyout {
++  font-size: var(--personal-native-menu-font-size);
++}
++
++#select-translations-panel-text-area {
++  font: inherit;
++}
++
+ /* Section headers inside panels used --font-size-small (0.867rem of the 12px
+  * root); recompute them from the enlarged panel font to keep the hierarchy. */
+ .cui-widget-panel .subview-subheader,
+-- 
+2.56.1.windows.1
+
