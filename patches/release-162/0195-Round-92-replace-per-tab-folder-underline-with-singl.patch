@@ -1,0 +1,335 @@
+From 1f2528d9a8dbc3e401760043660a7b48089f18a0 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Thu, 31 Dec 2026 13:04:18 +0300
+Subject: [PATCH 195/195] Round 92: replace per-tab folder underline with
+ single folder line
+
+---
+ .../content/personal-groups-animations.mjs    |  90 ++++++++++++++
+ .../personal/content/personal-groups-drag.mjs |   2 +
+ .../personal/content/personal-groups-ui.mjs   |   2 +
+ .../personal/content/personal-groups.css      | 113 +-----------------
+ 4 files changed, 98 insertions(+), 109 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-animations.mjs b/browser/components/personal/content/personal-groups-animations.mjs
+index c4cc14bc1363..2ec13220da85 100644
+--- a/browser/components/personal/content/personal-groups-animations.mjs
++++ b/browser/components/personal/content/personal-groups-animations.mjs
+@@ -44,6 +44,92 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+     gBrowser.tabContainer._invalidateCachedTabs?.();
+     this._restoreFrozenScroll(freeze);
+     this._maybeReleaseDeferredStackWidthFreeze();
++    this._updateStackUnderlines();
++    this._queueStackUnderlineUpdate();
++  }
++
++  _hasActiveStackMotion() {
++    return Boolean(
++      this._stackAnimations?.size ||
++        this._tempCollapseRecords?.size ||
++        this._stackDropAnimations?.size
++    );
++  }
++
++  _queueStackUnderlineUpdate() {
++    if (this._stackUnderlineRaf) {
++      return;
++    }
++    this._stackUnderlineRaf = window.requestAnimationFrame(() => {
++      this._stackUnderlineRaf = 0;
++      if (window.closed) {
++        return;
++      }
++      this._updateStackUnderlines();
++      if (this._hasActiveStackMotion()) {
++        this._queueStackUnderlineUpdate();
++      }
++    });
++  }
++
++  _updateStackUnderlines() {
++    if (!this._stackHeaders?.size) {
++      return;
++    }
++    const vertical = this._isVerticalMode();
++    for (const header of this._stackHeaders.values()) {
++      if (!header?.isConnected) {
++        continue;
++      }
++      const stackId = header.dataset.stackId;
++      const group = header.parentNode;
++      if (!stackId || !group) {
++        header.style.removeProperty("--personal-stack-underline-extra");
++        continue;
++      }
++      let lastMember = null;
++      for (const tab of group.tabs || []) {
++        if (
++          tab.parentNode !== group ||
++          getTabStackId(tab) !== stackId ||
++          tab.closing ||
++          tab.hidden ||
++          tab.hasAttribute(ATTR_STACK_HIDDEN)
++        ) {
++          continue;
++        }
++        lastMember = tab;
++      }
++      if (!lastMember) {
++        header.style.removeProperty("--personal-stack-underline-extra");
++        continue;
++      }
++      const headerRect = header.getBoundingClientRect();
++      const lastRect = lastMember.getBoundingClientRect();
++      if (headerRect.width <= 0.5 || lastRect.width <= 0.5) {
++        header.style.removeProperty("--personal-stack-underline-extra");
++        continue;
++      }
++      const style = getComputedStyle(header);
++      let extra = 0;
++      if (vertical) {
++        const marginBlock =
++          parseFloat(style.getPropertyValue("--tab-margin-block-vertical")) ||
++          2;
++        extra = lastRect.bottom - marginBlock - headerRect.bottom;
++      } else {
++        const radius =
++          parseFloat(style.getPropertyValue("--tab-border-radius")) || 8;
++        extra =
++          style.direction === "rtl"
++            ? headerRect.left - (lastRect.left + radius / 2)
++            : lastRect.right - radius / 2 - headerRect.right;
++      }
++      header.style.setProperty(
++        "--personal-stack-underline-extra",
++        `${Math.max(0, extra).toFixed(2)}px`
++      );
++    }
+   }
+ 
+   _finishAllStackAnimations() {
+@@ -263,6 +349,7 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+       }
+     }
+     gBrowser.tabContainer._invalidateCachedTabs?.();
++    this._updateStackUnderlines();
+     return record;
+   }
+ 
+@@ -415,6 +502,7 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+       }
+       this._tempStackAnimating.add(key);
+       this._tempCollapseRecords.set(key, record);
++      this._queueStackUnderlineUpdate();
+       started.add(key);
+       Promise.all(
+         animations.map(animation =>
+@@ -509,6 +597,7 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+     }
+     const record = { key, direction, items: [] };
+     this._stackAnimations.set(key, record);
++    this._queueStackUnderlineUpdate();
+     const duration = STACK_COLLAPSE_DURATION_MS;
+     const easing = "cubic-bezier(0.2, 0, 0, 1)";
+     for (const { tab, size } of measured) {
+@@ -877,5 +966,6 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+       this._startStackAnimation(item);
+     }
+     this._maybeReleaseDeferredStackWidthFreeze();
++    this._updateStackUnderlines();
+   }
+ }
+diff --git a/browser/components/personal/content/personal-groups-drag.mjs b/browser/components/personal/content/personal-groups-drag.mjs
+index 1499bfc31531..56f1c13e7ac3 100644
+--- a/browser/components/personal/content/personal-groups-drag.mjs
++++ b/browser/components/personal/content/personal-groups-drag.mjs
+@@ -444,6 +444,7 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+         // Ignore animations when the platform does not support WAAPI.
+       }
+     }
++    this._queueStackUnderlineUpdate();
+   }
+ 
+   _onStackPointerUp(event) {
+@@ -753,6 +754,7 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+     for (const element of current.elements) {
+       element.removeAttribute("personal-stack-underline-hidden");
+     }
++    this._queueStackUnderlineUpdate();
+   }
+ 
+   _areUnderlineTabsSettling(current) {
+diff --git a/browser/components/personal/content/personal-groups-ui.mjs b/browser/components/personal/content/personal-groups-ui.mjs
+index 21b8937c9e25..9ea2dc4e487d 100644
+--- a/browser/components/personal/content/personal-groups-ui.mjs
++++ b/browser/components/personal/content/personal-groups-ui.mjs
+@@ -34,6 +34,7 @@ export class PersonalGroupsUI extends PersonalGroupsPinnedBase {
+     this._stackWidthFreeze = null;
+     this._tabSettleAnimations = null;
+     this._stackDropAnimations = new Set();
++    this._stackUnderlineRaf = 0;
+     this._pendingTransitionRestores = new Map();
+     this._tabStripHover = false;
+     this._tabStripHoverHandlers = null;
+@@ -344,6 +345,7 @@ export class PersonalGroupsUI extends PersonalGroupsPinnedBase {
+       this._renderPinnedRail();
+       this._queueScrollButtonsUpdate();
+       this.#updateTabSeparators();
++      this._queueStackUnderlineUpdate();
+     });
+     const observe = element => {
+       if (element) {
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 63d6b7c1a6c5..09b1c60fd42a 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1868,10 +1868,7 @@ tab-group > .personal-stack-header.personal-stack-header-dragging {
+   );
+ }
+ 
+-tab-group > .personal-stack-header[personal-stack-underline-hidden]::after,
+-tab-group
+-  > .tabbrowser-tab[personal-stack-edge][personal-stack-underline-hidden]
+-  > .tab-stack::before {
++tab-group > .personal-stack-header[personal-stack-underline-hidden]::after {
+   display: none !important;
+ }
+ 
+@@ -1913,12 +1910,7 @@ tab-group
+   > .personal-stack-header::after {
+   inset-block-start: 100%;
+   inset-block-end: auto;
+-}
+-
+-#tabbrowser-tabs[orient="horizontal"]
+-  tab-group
+-  > .personal-stack-header-expanded::after {
+-  border-end-end-radius: 0;
++  inset-inline-end: calc(-1 * var(--personal-stack-underline-extra, 0px));
+ }
+ 
+ .personal-stack-header-empty::after {
+@@ -1963,112 +1955,16 @@ tab-group
+   height: 1.1em;
+ }
+ 
+-tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+-  position: relative;
+-}
+-
+-#tabbrowser-tabs[orient="horizontal"]
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge]
+-  > .tab-stack::before {
+-  content: "";
+-  position: absolute;
+-  z-index: 4;
+-  inset-inline: calc(-1 * var(--tab-margin-overflow-clip, 2px));
+-  inset-block-end: calc(
+-    var(--tab-margin-block, 0px) - var(--personal-stack-underline-height)
+-  );
+-  height: var(--personal-stack-underline-height);
+-  border-radius: 0;
+-  background-color: color-mix(
+-    in srgb,
+-    var(--personal-stack-color) 88%,
+-    var(--lwt-accent-color, #2b2a33)
+-  );
+-  pointer-events: none;
+-}
+-
+-#tabbrowser-tabs[orient="horizontal"]
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge="last"]
+-  > .tab-stack::before,
+-#tabbrowser-tabs[orient="horizontal"]
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge="only"]
+-  > .tab-stack::before {
+-  inset-inline-end: calc(
+-    var(--tab-border-radius, 8px) / 2 - var(--tab-margin-overflow-clip, 2px)
+-  );
+-  border-start-end-radius: calc(var(--personal-stack-underline-height) / 2);
+-  border-end-end-radius: calc(var(--personal-stack-underline-height) / 2);
+-}
+-
+ #tabbrowser-tabs[orient="vertical"]
+   tab-group
+   > .personal-stack-header::after {
+   inset-block: 0;
++  inset-block-end: calc(-1 * var(--personal-stack-underline-extra, 0px));
+   inset-inline: auto auto;
+   inset-inline-start: 0;
+   width: var(--personal-stack-underline-height);
+   height: auto;
+   border-start-end-radius: 0;
+-  border-end-end-radius: 0;
+-}
+-
+-#tabbrowser-tabs[orient="vertical"]
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge]
+-  > .tab-stack::before {
+-  content: "";
+-  position: absolute;
+-  z-index: 4;
+-  inset-block: calc(-1 * var(--tab-margin-block-vertical, 2px));
+-  inset-inline-start: calc(6px - var(--space-medium, 0px));
+-  width: var(--personal-stack-underline-height);
+-  background-color: color-mix(
+-    in srgb,
+-    var(--personal-stack-color) 88%,
+-    var(--lwt-accent-color, #2b2a33)
+-  );
+-  pointer-events: none;
+-}
+-
+-#tabbrowser-tabs[orient="vertical"]:not([expanded])
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge]
+-  > .tab-stack::before {
+-  inset-inline-start: 6px;
+-}
+-
+-#tabbrowser-tabs[orient="vertical"][expanded]
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge]:not([dragtarget]) {
+-  overflow-clip-margin: max(
+-    var(--tab-margin-overflow-clip, 2px),
+-    calc(var(--space-medium, 0px) - 6px + 1px)
+-  );
+-}
+-
+-#tabbrowser-tabs[orient="vertical"]
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge="first"]
+-  > .tab-stack::before,
+-#tabbrowser-tabs[orient="vertical"]
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge="only"]
+-  > .tab-stack::before {
+-  inset-block-start: calc(-1 * var(--tab-margin-block-vertical, 2px));
+-}
+-
+-#tabbrowser-tabs[orient="vertical"]
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge="last"]
+-  > .tab-stack::before,
+-#tabbrowser-tabs[orient="vertical"]
+-  tab-group
+-  > .tabbrowser-tab[personal-stack-edge="only"]
+-  > .tab-stack::before {
+-  inset-block-end: var(--tab-margin-block-vertical, 2px);
+   border-end-start-radius: 0;
+   border-end-end-radius: calc(var(--personal-stack-underline-height) / 2);
+ }
+@@ -2079,8 +1975,7 @@ tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack {
+     color: CanvasText;
+   }
+ 
+-  .personal-stack-header::after,
+-  #tabbrowser-tabs tab-group > .tabbrowser-tab[personal-stack-edge] > .tab-stack::before {
++  .personal-stack-header::after {
+     background-color: Highlight;
+   }
+ }

@@ -21,7 +21,7 @@ NimbusFox is a personal browser fork based on **Mozilla Firefox Release 162.0.1*
 
 | Path | Contents |
 |---|---|
-| `patches/release-162/` | 194 cumulative patches against Firefox `FIREFOX_162_0_1_RELEASE` and `series` (apply in order) |
+| `patches/release-162/` | 195 cumulative patches against Firefox `FIREFOX_162_0_1_RELEASE` and `series` (apply in order) |
 | `scripts/` | patch/build/langpack/add-on/browser helper scripts (PowerShell, relative paths) |
 | `configs/mozconfig` | artifact build configuration (official branding, `obj-artifact-build`) |
 | `locales/ru/` | Russian langpack override files |
