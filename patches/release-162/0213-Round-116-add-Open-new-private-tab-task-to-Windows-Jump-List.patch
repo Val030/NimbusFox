@@ -1,0 +1,63 @@
+From b883f5bd77fe527c8cd6d0290bb066bd8ca2fe9e Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 18:35:26 +0300
+Subject: [PATCH] Round 116: add Open new private tab task to Windows Jump List
+
+---
+ .../en-US/chrome/browser/taskbar.properties   |  2 ++
+ browser/modules/WindowsJumpLists.sys.mjs      | 19 +++++++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/browser/locales/en-US/chrome/browser/taskbar.properties b/browser/locales/en-US/chrome/browser/taskbar.properties
+index d838e2a2e398..d6736fffcda7 100644
+--- a/browser/locales/en-US/chrome/browser/taskbar.properties
++++ b/browser/locales/en-US/chrome/browser/taskbar.properties
+@@ -4,6 +4,8 @@
+ 
+ taskbar.tasks.newTab.label=Open new tab
+ taskbar.tasks.newTab.description=Open a new browser tab.
++taskbar.tasks.newPrivateTab.label=Open new private tab
++taskbar.tasks.newPrivateTab.description=Open a new tab in a private window.
+ taskbar.tasks.newWindow.label=Open new window
+ taskbar.tasks.newWindow.description=Open a new browser window.
+ taskbar.tasks.newPrivateWindow.label=New private window
+diff --git a/browser/modules/WindowsJumpLists.sys.mjs b/browser/modules/WindowsJumpLists.sys.mjs
+index ef07aa9bfa53..69e703aedb78 100644
+--- a/browser/modules/WindowsJumpLists.sys.mjs
++++ b/browser/modules/WindowsJumpLists.sys.mjs
+@@ -117,6 +117,23 @@ var tasksCfg = [
+   },
+ ];
+ 
++// Open new private tab
++let privateTabTask = {
++  get title() {
++    return _getString("taskbar.tasks.newPrivateTab.label");
++  },
++  get description() {
++    return _getString("taskbar.tasks.newPrivateTab.description");
++  },
++  // Reuses the existing -private-window handler: with a URL parameter it opens
++  // a new tab in an existing private window, or a new private window with that
++  // URL when none exists.
++  args: ["-private-window", "about:blank"],
++  iconIndex: 4, // Private browsing mode icon
++  open: true,
++  close: true,
++};
++
+ // Open new private window
+ let privateWindowTask = {
+   get title() {
+@@ -351,6 +368,8 @@ export var WinTaskbarJumpList = {
+     }
+ 
+     if (lazy.PrivateBrowsingUtils.enabled) {
++      // Keep the tab tasks together (new tab, new private tab), then windows.
++      tasksCfg.splice(1, 0, privateTabTask);
+       tasksCfg.push(privateWindowTask);
+     }
+     // Store our task list config data
+-- 
+2.56.1.windows.1
+
