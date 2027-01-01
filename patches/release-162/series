@@ -201,3 +201,4 @@
 0201-Round-98-keep-underline-overlay-full-during-drop-transforms-and-use-DOM-order.patch
 0202-Round-99-preserve-empty-folder-slot-across-sync-restore.patch
 0203-Round-106-preserve-tab-strip-scroll-anchor-during-width-settle.patch
+0204-Round-107-smooth-folder-collapse-scroll-clamp-with-scroll-spacer.patch
