@@ -1,0 +1,473 @@
+From 8e9266ebbe4028f8a07416b97a84a7854727f67e Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 12:33:24 +0300
+Subject: [PATCH] Round 109: port scroll anchor and collapse spacer to vertical
+ tabs
+
+---
+ .../content/personal-groups-animations.mjs    |  61 ++++--
+ .../content/personal-groups-freeze.mjs        | 184 ++++++++++++------
+ 2 files changed, 169 insertions(+), 76 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-animations.mjs b/browser/components/personal/content/personal-groups-animations.mjs
+index 97ce133e7f95..074be5b5fcd8 100644
+--- a/browser/components/personal/content/personal-groups-animations.mjs
++++ b/browser/components/personal/content/personal-groups-animations.mjs
+@@ -545,13 +545,26 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+       if (!freeze) {
+         return;
+       }
++      const vertical = Boolean(freeze.vertical);
++      const current = vertical ? scrollbox.scrollTop : scrollbox.scrollLeft;
+       if (this._stackAnimations?.size || freeze.reason !== "stack") {
+-        if (scrollbox.scrollLeft !== freeze.scrollLeft) {
+-          scrollbox.scrollTo({ left: freeze.scrollLeft, behavior: "instant" });
++        const target = vertical
++          ? freeze.scrollTop ?? 0
++          : freeze.scrollLeft ?? 0;
++        if (current !== target) {
++          scrollbox.scrollTo(
++            vertical
++              ? { top: target, behavior: "instant" }
++              : { left: target, behavior: "instant" }
++          );
+         }
+         return;
+       }
+-      freeze.scrollLeft = scrollbox.scrollLeft;
++      if (vertical) {
++        freeze.scrollTop = current;
++      } else {
++        freeze.scrollLeft = current;
++      }
+     };
+     scrollbox.addEventListener("scroll", this._freezeScrollGuard);
+   }
+@@ -561,8 +574,18 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+       return;
+     }
+     const scrollbox = gBrowser.tabContainer.arrowScrollbox?.scrollbox;
+-    if (scrollbox && scrollbox.scrollLeft !== freeze.scrollLeft) {
+-      scrollbox.scrollTo({ left: freeze.scrollLeft, behavior: "instant" });
++    if (!scrollbox) {
++      return;
++    }
++    const vertical = Boolean(freeze.vertical);
++    const current = vertical ? scrollbox.scrollTop : scrollbox.scrollLeft;
++    const target = vertical ? freeze.scrollTop ?? 0 : freeze.scrollLeft ?? 0;
++    if (current !== target) {
++      scrollbox.scrollTo(
++        vertical
++          ? { top: target, behavior: "instant" }
++          : { left: target, behavior: "instant" }
++      );
+     }
+   }
+ 
+@@ -612,27 +635,33 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+       }
+       return;
+     }
+-    if (direction === "collapse" && !vertical && freeze) {
++    if (direction === "collapse" && freeze) {
+       const stackGroup = tabs.find(tab => tab?.isConnected)?.parentNode;
+       const scrollbox = gBrowser.tabContainer?.arrowScrollbox?.scrollbox;
+-      const scrollLeft = Math.max(
+-        scrollbox?.scrollLeft ?? 0,
+-        freeze.scrollLeft ?? 0
+-      );
++      const currentOffset = vertical
++        ? scrollbox?.scrollTop ?? 0
++        : scrollbox?.scrollLeft ?? 0;
++      const frozenOffset = vertical
++        ? freeze.scrollTop ?? 0
++        : freeze.scrollLeft ?? 0;
++      const scrollOffset = Math.max(currentOffset, frozenOffset);
+       if (
+         stackGroup &&
+         freeze.group === stackGroup &&
+-        scrollLeft > 0.5
++        scrollOffset > 0.5
+       ) {
+-        let width = 0;
++        let size = 0;
+         for (const item of measured) {
+           const computed = getComputedStyle(item.tab);
+-          width +=
++          size +=
+             item.size +
+-            (parseFloat(computed.marginInlineStart) || 0) +
+-            (parseFloat(computed.marginInlineEnd) || 0);
++            (vertical
++              ? (parseFloat(computed.marginBlockStart) || 0) +
++                (parseFloat(computed.marginBlockEnd) || 0)
++              : (parseFloat(computed.marginInlineStart) || 0) +
++                (parseFloat(computed.marginInlineEnd) || 0));
+         }
+-        this._attachStackScrollSpacer(freeze, key, width);
++        this._attachStackScrollSpacer(freeze, key, size);
+       }
+     }
+     const record = { key, direction, items: [] };
+diff --git a/browser/components/personal/content/personal-groups-freeze.mjs b/browser/components/personal/content/personal-groups-freeze.mjs
+index b964d2c638a5..380b61db9615 100644
+--- a/browser/components/personal/content/personal-groups-freeze.mjs
++++ b/browser/components/personal/content/personal-groups-freeze.mjs
+@@ -394,6 +394,8 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       stripHeight: layout?.height ?? null,
+       scrollLeft:
+         gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
++      scrollTop:
++        gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollTop ?? 0,
+     };
+     for (const item of items) {
+       this._freezeWidthItem(next, item);
+@@ -538,16 +540,33 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     });
+   }
+ 
+-  _attachStackScrollSpacer(freeze, key, width) {
+-    if (!freeze || !key || !Number.isFinite(width) || width <= 0.5) {
++  _syncFreezeScrollOffset(freeze) {
++    if (!freeze) {
++      return;
++    }
++    const scrollbox = gBrowser.tabContainer?.arrowScrollbox?.scrollbox;
++    if (!scrollbox) {
++      return;
++    }
++    freeze.scrollLeft = scrollbox.scrollLeft;
++    freeze.scrollTop = scrollbox.scrollTop;
++  }
++
++  _attachStackScrollSpacer(freeze, key, size) {
++    if (!freeze || !key || !Number.isFinite(size) || size <= 0.5) {
+       return;
+     }
+     const group = freeze.group;
+     if (!group?.isConnected) {
+       return;
+     }
++    const vertical = Boolean(freeze.vertical);
+     let spacer = freeze.scrollSpacer;
+-    if (!spacer?.element?.isConnected || spacer.group !== group) {
++    if (
++      !spacer?.element?.isConnected ||
++      spacer.group !== group ||
++      spacer.vertical !== vertical
++    ) {
+       const element = group.ownerDocument.createElement("div");
+       element.className = "personal-stack-scroll-spacer";
+       element.setAttribute("aria-hidden", "true");
+@@ -557,21 +576,28 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       style.flexGrow = "0";
+       style.flexShrink = "0";
+       style.flexBasis = "auto";
+-      style.width = "0px";
+-      style.minWidth = "0px";
+-      style.maxWidth = "0px";
+-      style.height = "1px";
++      if (vertical) {
++        style.height = "0px";
++        style.minHeight = "0px";
++        style.maxHeight = "0px";
++        style.width = "1px";
++      } else {
++        style.width = "0px";
++        style.minWidth = "0px";
++        style.maxWidth = "0px";
++        style.height = "1px";
++      }
+       style.pointerEvents = "none";
+       style.visibility = "hidden";
+       const overflow = [...group.children].find(child =>
+         child.classList?.contains("tab-group-overflow-count-container")
+       );
+       group.insertBefore(element, overflow || null);
+-      spacer = { element, group, widths: new Map() };
++      spacer = { element, group, vertical, sizes: new Map() };
+       freeze.scrollSpacer = spacer;
+     }
+-    spacer.widths.set(key, width);
+-    this._syncStackScrollSpacerWidth(freeze);
++    spacer.sizes.set(key, size);
++    this._syncStackScrollSpacerSize(freeze);
+   }
+ 
+   _detachStackScrollSpacer(freeze, key) {
+@@ -579,31 +605,37 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     if (!spacer) {
+       return;
+     }
+-    spacer.widths.delete(key);
+-    if (spacer.widths.size) {
+-      this._syncStackScrollSpacerWidth(freeze);
++    spacer.sizes.delete(key);
++    if (spacer.sizes.size) {
++      this._syncStackScrollSpacerSize(freeze);
+     } else {
+       this._removeStackScrollSpacer(freeze);
+     }
+   }
+ 
+-  _syncStackScrollSpacerWidth(freeze) {
++  _syncStackScrollSpacerSize(freeze) {
+     const spacer = freeze?.scrollSpacer;
+     if (!spacer?.element?.isConnected) {
+       return;
+     }
+-    let width = 0;
+-    for (const value of spacer.widths.values()) {
+-      width += value;
++    let size = 0;
++    for (const value of spacer.sizes.values()) {
++      size += value;
+     }
+-    if (width <= 0.5) {
++    if (size <= 0.5) {
+       this._removeStackScrollSpacer(freeze);
+       return;
+     }
+     const style = spacer.element.style;
+-    style.width = `${width}px`;
+-    style.minWidth = `${width}px`;
+-    style.maxWidth = `${width}px`;
++    if (spacer.vertical) {
++      style.height = `${size}px`;
++      style.minHeight = `${size}px`;
++      style.maxHeight = `${size}px`;
++    } else {
++      style.width = `${size}px`;
++      style.minWidth = `${size}px`;
++      style.maxWidth = `${size}px`;
++    }
+   }
+ 
+   _removeStackScrollSpacer(freeze) {
+@@ -625,14 +657,23 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     if (!element?.isConnected || !scrollbox?.isConnected) {
+       return;
+     }
+-    const delta = element.getBoundingClientRect().left - anchor.left;
++    const rect = element.getBoundingClientRect();
++    const delta =
++      (anchor.vertical ? rect.top : rect.left) - anchor.position;
+     if (Math.abs(delta) < 0.25) {
+       return;
+     }
+-    scrollbox.scrollTo({
+-      left: scrollbox.scrollLeft + delta,
+-      behavior: "instant",
+-    });
++    if (anchor.vertical) {
++      scrollbox.scrollTo({
++        top: scrollbox.scrollTop + delta,
++        behavior: "instant",
++      });
++    } else {
++      scrollbox.scrollTo({
++        left: scrollbox.scrollLeft + delta,
++        behavior: "instant",
++      });
++    }
+   }
+ 
+   _startTabSettleAnchor(anchor) {
+@@ -748,9 +789,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+         freeze.releaseNoAnimate = false;
+         freeze.expanding = true;
+         freeze.skipConsistencyOnce = true;
+-        freeze.scrollLeft =
+-          gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ??
+-          freeze.scrollLeft;
++        this._syncFreezeScrollOffset(freeze);
+         for (const tab of this._getTempStackMemberTabs(group, stack.id)) {
+           if (
+             !tab?.isConnected ||
+@@ -805,6 +844,8 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+         stripHeight: freshLayout?.height ?? null,
+         scrollLeft:
+           gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
++        scrollTop:
++          gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollTop ?? 0,
+       };
+       for (const item of freshItems) {
+         this._freezeWidthItem(freshFreeze, item);
+@@ -852,9 +893,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       freeze.releaseNoAnimate = false;
+       freeze.expanding = false;
+       freeze.skipConsistencyOnce = true;
+-      freeze.scrollLeft =
+-        gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ??
+-        freeze.scrollLeft;
++      this._syncFreezeScrollOffset(freeze);
+       this._startStackWidthFreezeHold();
+       return;
+     }
+@@ -889,6 +928,8 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       stripHeight: layout?.height ?? null,
+       scrollLeft:
+         gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ?? 0,
++      scrollTop:
++        gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollTop ?? 0,
+     };
+     for (const item of items) {
+       this._freezeWidthItem(next, item);
+@@ -952,28 +993,35 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     }
+     this._stackWidthFreeze = null;
+     this._finishTabSettleAnimations();
++    const vertical = freeze.vertical;
+     const scrollbox = gBrowser.tabContainer?.arrowScrollbox?.scrollbox;
+-    const savedScrollLeft = scrollbox ? scrollbox.scrollLeft : null;
+-    const restoreScrollLeft = () => {
+-      if (
+-        scrollbox &&
+-        Number.isFinite(savedScrollLeft) &&
+-        scrollbox.scrollLeft !== savedScrollLeft
+-      ) {
+-        scrollbox.scrollTo({ left: savedScrollLeft, behavior: "instant" });
++    const savedScroll = scrollbox
++      ? vertical
++        ? scrollbox.scrollTop
++        : scrollbox.scrollLeft
++      : null;
++    const restoreScroll = () => {
++      if (!scrollbox || !Number.isFinite(savedScroll)) {
++        return;
++      }
++      if (vertical) {
++        if (scrollbox.scrollTop !== savedScroll) {
++          scrollbox.scrollTo({ top: savedScroll, behavior: "instant" });
++        }
++      } else if (scrollbox.scrollLeft !== savedScroll) {
++        scrollbox.scrollTo({ left: savedScroll, behavior: "instant" });
+       }
+     };
+     const spacer = freeze.scrollSpacer?.element?.isConnected
+       ? freeze.scrollSpacer
+       : null;
+     const spacerElement = spacer?.element || null;
+-    let spacerWidth = 0;
++    let spacerSize = 0;
+     if (spacer) {
+-      for (const value of spacer.widths.values()) {
+-        spacerWidth += value;
++      for (const value of spacer.sizes.values()) {
++        spacerSize += value;
+       }
+     }
+-    const vertical = freeze.vertical;
+     const freezeItems = new Map(
+       freeze.items
+         .filter(item => item.element?.isConnected)
+@@ -1024,12 +1072,14 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       freeze.header,
+       ...items.map(item => item.element),
+     ].find(element => element?.isConnected && element.getClientRects().length);
++    const anchorRect = anchorElement?.getBoundingClientRect();
+     const settleAnchor =
+       scrollbox && anchorElement
+         ? {
+             element: anchorElement,
+             scrollbox,
+-            left: anchorElement.getBoundingClientRect().left,
++            vertical,
++            position: vertical ? anchorRect.top : anchorRect.left,
+             raf: 0,
+           }
+         : null;
+@@ -1045,7 +1095,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+         }
+       }
+       this._removeStackScrollSpacer(freeze);
+-      restoreScrollLeft();
++      restoreScroll();
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+@@ -1068,13 +1118,13 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     const changed =
+       items.some(
+         item => item.after > 0.5 && Math.abs(item.after - item.before) >= 0.5
+-      ) || Boolean(spacerElement && spacerWidth > 0.5);
++      ) || Boolean(spacerElement && spacerSize > 0.5);
+     if (!changed) {
+       for (const item of items) {
+         this._restoreInlineStyleSmooth(item.element, item.snapshot);
+       }
+       this._removeStackScrollSpacer(freeze);
+-      restoreScrollLeft();
++      restoreScroll();
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+@@ -1150,7 +1200,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+         animations.push(animation);
+       }
+     }
+-    if (spacerElement && spacerWidth > 0.5) {
++    if (spacerElement && spacerSize > 0.5) {
+       const style = spacerElement.style;
+       style.display = "";
+       style.transition = "none";
+@@ -1158,15 +1208,29 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       style.flexGrow = "0";
+       style.flexShrink = "0";
+       style.flexBasis = "auto";
+-      style.width = "0px";
+-      style.minWidth = "0px";
+-      style.maxWidth = "0px";
+-      const from = {
+-        width: `${spacerWidth}px`,
+-        minWidth: `${spacerWidth}px`,
+-        maxWidth: `${spacerWidth}px`,
+-      };
+-      const to = { width: "0px", minWidth: "0px", maxWidth: "0px" };
++      let from = null;
++      let to = null;
++      if (vertical) {
++        style.height = "0px";
++        style.minHeight = "0px";
++        style.maxHeight = "0px";
++        from = {
++          height: `${spacerSize}px`,
++          minHeight: `${spacerSize}px`,
++          maxHeight: `${spacerSize}px`,
++        };
++        to = { height: "0px", minHeight: "0px", maxHeight: "0px" };
++      } else {
++        style.width = "0px";
++        style.minWidth = "0px";
++        style.maxWidth = "0px";
++        from = {
++          width: `${spacerSize}px`,
++          minWidth: `${spacerSize}px`,
++          maxWidth: `${spacerSize}px`,
++        };
++        to = { width: "0px", minWidth: "0px", maxWidth: "0px" };
++      }
+       let animation = null;
+       try {
+         animation = spacerElement.animate([from, to], {
+@@ -1191,7 +1255,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     }
+     if (!records.length) {
+       this._removeStackScrollSpacer(freeze);
+-      restoreScrollLeft();
++      restoreScroll();
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+@@ -1199,7 +1263,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     for (const animation of animations) {
+       animation.play();
+     }
+-    restoreScrollLeft();
++    restoreScroll();
+     this._startTabSettleAnchor(settleAnchor);
+     this._applyTabSettleAnchor();
+     this._queueStackUnderlineUpdate?.();
+-- 
+2.56.1.windows.1
+
