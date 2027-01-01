@@ -1,0 +1,111 @@
+From fcbed9d0acb5f3fdf2f373c51a37c5d1c27ea531 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 18:24:19 +0300
+Subject: [PATCH] Round 115: remove dead native context menu items from
+ NimbusFox settings registry
+
+---
+ .../content/personal-context-menus-data.mjs   | 19 -------------------
+ 1 file changed, 19 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-context-menus-data.mjs b/browser/components/personal/content/personal-context-menus-data.mjs
+index a8136c549d06..c289f9b63734 100644
+--- a/browser/components/personal/content/personal-context-menus-data.mjs
++++ b/browser/components/personal/content/personal-context-menus-data.mjs
+@@ -36,8 +36,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "personal-qr-scan-page", l10nId: "personal-qr-scan-page", fallback: "Scan QR code on page" },
+       { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+       { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+-      { id: "context-sendpagetodevice", l10nId: "main-context-menu-send-to-device-2", fallback: "Send to Device" },
+-      { id: "context-bidi-page-direction-toggle", l10nId: "main-context-menu-bidi-switch-page", fallback: "Switch Page Direction" },
+       { id: "context-personal-translator", l10nId: "personal-context-menu-item-translator", fallback: "Translator…" },
+       { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+       { id: "context_personalExcludeDomainPage", l10nId: "personal-tab-context-exclude-domain", fallback: "Do not suspend example.com", args: {"domain": "example.com"} },
+@@ -57,7 +55,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-openlinkinusercontext-menu", l10nId: "main-context-menu-open-link-container-tab", fallback: "Open Link in New Container Tab" },
+       { id: "context-openlink", l10nId: "main-context-menu-open-link-new-window", fallback: "Open Link in New Window" },
+       { id: "context-openlinkprivate", l10nId: "main-context-menu-open-link-new-private-window", fallback: "Open Link in New Private Window" },
+-      { id: "context-openlinksmartwindow", l10nId: "main-context-menu-open-link-new-smart-window", fallback: "Open Link in New Smart Window" },
+       { id: "context-previewlink", l10nId: "main-context-menu-preview-link", fallback: "Preview Link" },
+       { id: "context-bookmarklink", l10nId: "main-context-menu-bookmark-link-2", fallback: "Bookmark Link…" },
+       { id: "context-savelink", l10nId: "main-context-menu-save-link", fallback: "Save Link As…" },
+@@ -65,9 +62,7 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-copyphone", l10nId: "main-context-menu-copy-phone", fallback: "Copy Phone Number" },
+       { id: "context-copylink", l10nId: "main-context-menu-copy-link-simple", fallback: "Copy Link" },
+       { id: "context-stripOnShareLink", l10nId: "main-context-menu-copy-clean-link", fallback: "Copy Clean Link" },
+-      { id: "context-sendlinktodevice", l10nId: "main-context-menu-link-send-to-device", fallback: "Send Link to Device" },
+       { id: "context-searchselect", l10nId: "personal-context-menu-item-search", fallback: "Search with…" },
+-      { id: "context-searchselect-private", l10nId: "personal-context-menu-item-search-private", fallback: "Search in private window with…" },
+       { id: "context-translate-selection", l10nId: "main-context-menu-translate-selection", fallback: "Translate Selection…" },
+       { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+       { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+@@ -85,8 +80,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-copyimage-contents", l10nId: "main-context-menu-image-copy", fallback: "Copy Image" },
+       { id: "context-copyimage", l10nId: "main-context-menu-image-copy-link", fallback: "Copy Image Link" },
+       { id: "context-sendimage", l10nId: "main-context-menu-image-email", fallback: "Email Image…" },
+-      { id: "context-imagetext", l10nId: "main-context-menu-image-copy-text", fallback: "Copy Text From Image" },
+-      { id: "context-viewimageinfo", l10nId: "main-context-menu-image-info", fallback: "View Image Info" },
+       { id: "context-viewimagedesc", l10nId: "main-context-menu-image-desc", fallback: "View Description" },
+       { id: "context-visual-search", l10nId: "personal-context-menu-item-visual-search", fallback: "Search image with…" },
+       { id: "context-setDesktopBackground", l10nId: "main-context-menu-image-set-image-as-background", fallback: "Set Image as Desktop Background…" },
+@@ -138,14 +131,12 @@ export const CONTEXT_MENU_GROUPS = [
+     parentL10nId: "personal-context-menus-parent-page",
+     items: [
+       { id: "context-searchselect", l10nId: "personal-context-menu-item-search", fallback: "Search with…" },
+-      { id: "context-searchselect-private", l10nId: "personal-context-menu-item-search-private", fallback: "Search in private window with…" },
+       { id: "context-print-selection", l10nId: "main-context-menu-print-selection-2", fallback: "Print Selection…" },
+       { id: "context-translate-selection", l10nId: "main-context-menu-translate-selection", fallback: "Translate Selection…" },
+       { id: "context-copy-link-to-highlight", l10nId: "text-action-copy-link-to-highlight-2", fallback: "Copy Link to Highlight" },
+       { id: "context-copy-clean-link-to-highlight", l10nId: "text-action-copy-clean-link-to-highlight-2", fallback: "Copy Clean Link to Highlight" },
+       { id: "context-remove-highlight", l10nId: "text-action-remove-highlight-2", fallback: "Remove Highlight" },
+       { id: "context-viewpartialsource-selection", l10nId: "main-context-menu-view-selection-source", fallback: "View Selection Source" },
+-      { id: "context-turn-on-highlight-menu", l10nId: "main-context-menu-turn-on-actions-menu", fallback: "Turn On Actions Menu" },
+       { id: "context-copy", l10nId: "text-action-copy", fallback: "Copy" },
+       { id: "context-selectall", l10nId: "text-action-select-all", fallback: "Select All" },
+       { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
+@@ -166,7 +157,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-paste", l10nId: "text-action-paste", fallback: "Paste" },
+       { id: "context-paste-no-formatting", l10nId: "text-action-paste-no-formatting", fallback: "Paste Without Formatting" },
+       { id: "context-delete", l10nId: "text-action-delete", fallback: "Delete" },
+-      { id: "context-bidi-text-direction-toggle", l10nId: "main-context-menu-bidi-switch-text", fallback: "Switch Text Direction" },
+       { id: "context-selectall", l10nId: "text-action-select-all", fallback: "Select All" },
+       { id: "context-add-engine", l10nId: "main-context-menu-add-engine", fallback: "Add Search Engine" },
+       { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+@@ -256,17 +246,11 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context_moveSplitViewToNewGroup", l10nId: "tab-context-move-split-view-to-new-group", fallback: "Move Split View to New Group", args: {"splitViewCount": 1} },
+       { id: "context_moveTabToGroup", l10nId: "tab-context-move-tab-to-group", fallback: "Move Tab to Group", args: {"tabCount": 1} },
+       { id: "context_moveTabToGroupNewGroup", l10nId: "tab-context-new-group", fallback: "New Group" },
+-      { id: "context_moveTabToSavedGroup", l10nId: "tab-context-move-tab-to-group-saved-groups", fallback: "Closed Groups" },
+-      { id: "context_addTabToGroup", l10nId: "tab-context-add-tab-to-group", fallback: "Add Tab to Group", args: {"tabCount": 1} },
+-      { id: "context_addTabToGroupNewGroup", l10nId: "tab-context-add-tab-to-group-new-group", fallback: "New Group" },
+-      { id: "context_addTabToSavedGroup", l10nId: "tab-context-add-tab-to-group-closed-groups", fallback: "Closed Groups" },
+       { id: "context_personalStackNew", l10nId: "personal-stack-tab-context-new", fallback: "Create folder" },
+       { id: "context_personalStackCreate", l10nId: "personal-stack-tab-context-create", fallback: "Put in folder…" },
+       { id: "context_personalStackAddTab", l10nId: "personal-stack-tab-context-add-tab", fallback: "New Tab in Folder", args: {"name": "…"} },
+       { id: "context_personalStackMove", l10nId: "personal-stack-tab-context-move", fallback: "Move to folder" },
+       { id: "context_personalStackRemove", l10nId: "personal-stack-tab-context-remove", fallback: "Remove from folder" },
+-      { id: "context_ungroupTab", l10nId: "tab-context-ungroup-tab", fallback: "Ungroup Tab", args: {"groupCount": 1} },
+-      { id: "context_ungroupSplitView", l10nId: "tab-context-ungroup-tab", fallback: "Ungroup Split View", args: {"groupCount": 1} },
+       { id: "context_moveTabToSplitView", l10nId: "tab-context-open-in-split-view", fallback: "Open in Split View" },
+       { id: "context_separateSplitView", l10nId: "tab-context-separate-split-view", fallback: "Separate Split View" },
+       { id: "context_reverseSplitView", l10nId: "tab-context-reverse-split-view", fallback: "Reverse Tabs" },
+@@ -289,8 +273,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context_askChat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+       { id: "context_bookmarkSelectedTabs", l10nId: "bookmark-selected-tabs", fallback: "Bookmark Tabs…" },
+       { id: "context_bookmarkTab", l10nId: "tab-context-bookmark-tab", fallback: "Bookmark Tab…" },
+-      { id: "context_addNote", l10nId: "tab-context-add-note", fallback: "Add Note" },
+-      { id: "context_editNote", l10nId: "tab-context-edit-note", fallback: "Edit Note" },
+       { id: "context_moveTabOptions", l10nId: "tab-context-move-tabs", fallback: "Move Tab", args: {"tabCount": 1} },
+       { id: "context_shareTab", l10nId: "tab-context-share-url", fallback: "Share" },
+       { id: "context_moveToStart", l10nId: "move-to-start", fallback: "Move to Start" },
+@@ -402,7 +384,6 @@ export const CONTEXT_MENU_SHARED_IDS = new Set([
+   "context-inspect",
+   "context-inspect-a11y",
+   "context-searchselect",
+-  "context-searchselect-private",
+   "context-selectall",
+   "context-take-screenshot",
+   "context-translate-selection",
+-- 
+2.56.1.windows.1
+

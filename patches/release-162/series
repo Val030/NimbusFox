@@ -209,3 +209,4 @@
 0209-Round-112-keep-full-page-translate-button-in-translator-mode-using-page-language.patch
 0210-Round-113-translator-full-page-button-uses-the-language-pair-selected-in-the-panel.patch
 0211-Round-114-enable-native-AI-chat-context-menu-add-NimbusFox-toggle-and-remove-ghost-AI-menu-items.patch
+0212-Round-115-remove-dead-native-context-menu-items-from-NimbusFox-settings-registry.patch
