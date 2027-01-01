@@ -215,3 +215,4 @@
 0215-Round-118-fix-tab-close-scroll-snap-split-view-folder-drops-and-folder-drag-animation.patch
 0216-Round-119-preserve-folder-width-hold-during-split-view-drag.patch
 0217-Round-122-release-PersonalSyncSettings-observers-and-subscription-on-preferences-tab-close.patch
+0218-Round-123-release-NimbusFox-preferences-widget-observers-on-tab-close.patch

@@ -1,0 +1,181 @@
+From 55f5b338c12494c1779f363766d716cbd92e8ede Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Sat, 2 Jan 2027 00:18:17 +0300
+Subject: [PATCH] Round 123: release NimbusFox preferences widget observers on
+ tab close
+
+---
+ .../nimbus-fox-context-menus.mjs              | 23 +++++++++++--
+ .../nimbus-fox-local-extensions.mjs           | 23 +++++++++++--
+ .../nimbus-fox-memory-guard.mjs               | 33 +++++++++++++++----
+ 3 files changed, 68 insertions(+), 11 deletions(-)
+
+diff --git a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
+index 41d6dc64fc1c..40d4b95c59ae 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-context-menus/nimbus-fox-context-menus.mjs
+@@ -39,18 +39,33 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+     this._marked = new Set();
+     this._open = new Set();
+     this._prefObserver = null;
++    this._lifecycleAttached = false;
+   }
+ 
+   connectedCallback() {
+     super.connectedCallback();
++    if (!this._lifecycleAttached) {
++      this._lifecycleAttached = true;
++      this._prefObserver = () => this.#loadConfig();
++      Services.prefs.addObserver(PREF_CONTEXT_MENUS_CONFIG, this._prefObserver);
++      window.addEventListener("pagehide", this._onPageHide);
++      window.addEventListener("unload", this._onPageHide);
++    }
+     this.#loadConfig();
+-    this._prefObserver = () => this.#loadConfig();
+-    Services.prefs.addObserver(PREF_CONTEXT_MENUS_CONFIG, this._prefObserver);
+     this.#loadLabels();
+   }
+ 
+   disconnectedCallback() {
+     super.disconnectedCallback();
++    this.#detachLifecycle();
++  }
++
++  #detachLifecycle() {
++    if (this._lifecycleAttached) {
++      this._lifecycleAttached = false;
++      window.removeEventListener("pagehide", this._onPageHide);
++      window.removeEventListener("unload", this._onPageHide);
++    }
+     if (this._prefObserver) {
+       try {
+         Services.prefs.removeObserver(
+@@ -64,6 +79,10 @@ export class NimbusFoxContextMenus extends MozBaseInputElement {
+     }
+   }
+ 
++  _onPageHide = () => {
++    this.#detachLifecycle();
++  };
++
+   inputStylesTemplate() {
+     return html`<link
+       rel="stylesheet"
+diff --git a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
+index 26a4815aa827..93847960cae4 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-local-extensions/nimbus-fox-local-extensions.mjs
+@@ -72,21 +72,36 @@ export class NimbusFoxLocalExtensions extends MozBaseInputElement {
+     this._copyTimer = null;
+     this._observer = null;
+     this._refreshQueued = false;
++    this._lifecycleAttached = false;
+   }
+ 
+   connectedCallback() {
+     super.connectedCallback();
+-    this._observer = () => this.#queueRefresh();
+-    Services.obs.addObserver(this._observer, PersonalLocalExtensions.obsTopic);
++    if (!this._lifecycleAttached) {
++      this._lifecycleAttached = true;
++      this._observer = () => this.#queueRefresh();
++      Services.obs.addObserver(this._observer, PersonalLocalExtensions.obsTopic);
++      window.addEventListener("pagehide", this._onPageHide);
++      window.addEventListener("unload", this._onPageHide);
++    }
+     this.#refresh();
+   }
+ 
+   disconnectedCallback() {
+     super.disconnectedCallback();
++    this.#detachLifecycle();
++  }
++
++  #detachLifecycle() {
+     if (this._copyTimer) {
+       clearTimeout(this._copyTimer);
+       this._copyTimer = null;
+     }
++    if (this._lifecycleAttached) {
++      this._lifecycleAttached = false;
++      window.removeEventListener("pagehide", this._onPageHide);
++      window.removeEventListener("unload", this._onPageHide);
++    }
+     if (this._observer) {
+       Services.obs.removeObserver(
+         this._observer,
+@@ -96,6 +111,10 @@ export class NimbusFoxLocalExtensions extends MozBaseInputElement {
+     }
+   }
+ 
++  _onPageHide = () => {
++    this.#detachLifecycle();
++  };
++
+   inputStylesTemplate() {
+     return html`<link
+       rel="stylesheet"
+diff --git a/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs b/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs
+index a1feb43b3c76..acf8929f4fbd 100644
+--- a/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs
++++ b/browser/components/preferences/widgets/nimbus-fox-memory-guard/nimbus-fox-memory-guard.mjs
+@@ -42,6 +42,7 @@ export class NimbusFoxMemoryGuard extends MozBaseInputElement {
+     this._customMb = 1024;
+     this._totalBytes = 0;
+     this._prefObserver = () => this.#refreshFromPrefs();
++    this._lifecycleAttached = false;
+   }
+ 
+   inputStylesTemplate() {
+@@ -53,19 +54,33 @@ export class NimbusFoxMemoryGuard extends MozBaseInputElement {
+ 
+   connectedCallback() {
+     super.connectedCallback?.();
+-    this._totalBytes = this.#readTotalBytes();
+-    for (const pref of [
+-      PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
+-      PREF_TAB_SUSPEND_MEMORY_GUARD_MODE,
+-      PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
+-    ]) {
+-      Services.prefs.addObserver(pref, this._prefObserver);
++    if (!this._lifecycleAttached) {
++      this._lifecycleAttached = true;
++      for (const pref of [
++        PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
++        PREF_TAB_SUSPEND_MEMORY_GUARD_MODE,
++        PREF_TAB_SUSPEND_MEMORY_GUARD_CUSTOM_THRESHOLD_MB,
++      ]) {
++        Services.prefs.addObserver(pref, this._prefObserver);
++      }
++      window.addEventListener("pagehide", this._onPageHide);
++      window.addEventListener("unload", this._onPageHide);
+     }
++    this._totalBytes = this.#readTotalBytes();
+     this.#refreshFromPrefs();
+   }
+ 
+   disconnectedCallback() {
+     super.disconnectedCallback?.();
++    this.#detachLifecycle();
++  }
++
++  #detachLifecycle() {
++    if (this._lifecycleAttached) {
++      this._lifecycleAttached = false;
++      window.removeEventListener("pagehide", this._onPageHide);
++      window.removeEventListener("unload", this._onPageHide);
++    }
+     for (const pref of [
+       PREF_TAB_SUSPEND_MEMORY_GUARD_ENABLED,
+       PREF_TAB_SUSPEND_MEMORY_GUARD_MODE,
+@@ -79,6 +94,10 @@ export class NimbusFoxMemoryGuard extends MozBaseInputElement {
+     }
+   }
+ 
++  _onPageHide = () => {
++    this.#detachLifecycle();
++  };
++
+   #readTotalBytes() {
+     try {
+       const utils = Cc["@mozilla.org/ml-utils;1"].getService(Ci.nsIMLUtils);
