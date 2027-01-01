@@ -1,0 +1,66 @@
+From 9b40e8d527a63eb2e6843dc446f43ebbaa9b9ca2 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 23:07:51 +0300
+Subject: [PATCH] Round 122: release PersonalSyncSettings observers and
+ subscription on preferences tab close
+
+---
+ .../content/personal-sync-settings.mjs        | 33 +++++++++++++++----
+ 1 file changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-sync-settings.mjs b/browser/components/personal/content/personal-sync-settings.mjs
+index b3a2186f71cc..fe12f43bc06b 100644
+--- a/browser/components/personal/content/personal-sync-settings.mjs
++++ b/browser/components/personal/content/personal-sync-settings.mjs
+@@ -70,25 +70,44 @@ export class PersonalSyncSettings extends MozLitElement {
+     this._syncAvailable = false;
+     this._otherWindow = false;
+     this._refreshingRemote = false;
++    this._lifecycleAttached = false;
+   }
+ 
+   connectedCallback() {
+     super.connectedCallback();
+-    Services.obs.addObserver(this._onControllerChanged, SYNC_CONTROLLER_CHANGED_TOPIC);
+-    document.addEventListener("paneshown", this._onPaneShown);
++    if (!this._lifecycleAttached) {
++      this._lifecycleAttached = true;
++      Services.obs.addObserver(this._onControllerChanged, SYNC_CONTROLLER_CHANGED_TOPIC);
++      document.addEventListener("paneshown", this._onPaneShown);
++      window.addEventListener("pagehide", this._onPageHide);
++      window.addEventListener("unload", this._onPageHide);
++    }
+     this._bindController();
+   }
+ 
+   disconnectedCallback() {
+     super.disconnectedCallback();
+-    Services.obs.removeObserver(
+-      this._onControllerChanged,
+-      SYNC_CONTROLLER_CHANGED_TOPIC
+-    );
+-    document.removeEventListener("paneshown", this._onPaneShown);
++    this._detachLifecycle();
++  }
++
++  _detachLifecycle() {
++    if (this._lifecycleAttached) {
++      this._lifecycleAttached = false;
++      Services.obs.removeObserver(
++        this._onControllerChanged,
++        SYNC_CONTROLLER_CHANGED_TOPIC
++      );
++      document.removeEventListener("paneshown", this._onPaneShown);
++      window.removeEventListener("pagehide", this._onPageHide);
++      window.removeEventListener("unload", this._onPageHide);
++    }
+     this._unbindController();
+   }
+ 
++  _onPageHide = () => {
++    this._detachLifecycle();
++  };
++
+   _onControllerChanged = () => {
+     this._bindController();
+   };

@@ -214,3 +214,4 @@
 0214-Round-117-private-tab-Jump-List-opens-about-privatebrowsing-and-updates-at-startup.patch
 0215-Round-118-fix-tab-close-scroll-snap-split-view-folder-drops-and-folder-drag-animation.patch
 0216-Round-119-preserve-folder-width-hold-during-split-view-drag.patch
+0217-Round-122-release-PersonalSyncSettings-observers-and-subscription-on-preferences-tab-close.patch
