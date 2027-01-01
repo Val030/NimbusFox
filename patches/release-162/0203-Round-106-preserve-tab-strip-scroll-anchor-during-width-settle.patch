@@ -1,0 +1,162 @@
+From 49957e37f0eeb612b05976fae17342f996a7f3e5 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 09:57:59 +0300
+Subject: [PATCH] Round 106: preserve tab strip scroll anchor during width
+ settle
+
+---
+ .../content/personal-groups-freeze.mjs        | 85 +++++++++++++++++++
+ 1 file changed, 85 insertions(+)
+
+diff --git a/browser/components/personal/content/personal-groups-freeze.mjs b/browser/components/personal/content/personal-groups-freeze.mjs
+index 342b3da745b4..60a6a84889a5 100644
+--- a/browser/components/personal/content/personal-groups-freeze.mjs
++++ b/browser/components/personal/content/personal-groups-freeze.mjs
+@@ -538,10 +538,63 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     });
+   }
+ 
++  _applyTabSettleAnchor() {
++    const anchor = this._tabSettleAnchor;
++    if (!anchor) {
++      return;
++    }
++    const element = anchor.element;
++    const scrollbox = anchor.scrollbox;
++    if (!element?.isConnected || !scrollbox?.isConnected) {
++      return;
++    }
++    const delta = element.getBoundingClientRect().left - anchor.left;
++    if (Math.abs(delta) < 0.25) {
++      return;
++    }
++    scrollbox.scrollTo({
++      left: scrollbox.scrollLeft + delta,
++      behavior: "instant",
++    });
++  }
++
++  _startTabSettleAnchor(anchor) {
++    this._stopTabSettleAnchor();
++    if (!anchor?.element?.isConnected || !anchor.scrollbox?.isConnected) {
++      return;
++    }
++    this._tabSettleAnchor = anchor;
++    const step = () => {
++      if (this._tabSettleAnchor !== anchor) {
++        return;
++      }
++      anchor.raf = 0;
++      if (!this._tabSettleAnimations?.length) {
++        return;
++      }
++      this._applyTabSettleAnchor();
++      anchor.raf = window.requestAnimationFrame(step);
++    };
++    anchor.raf = window.requestAnimationFrame(step);
++  }
++
++  _stopTabSettleAnchor() {
++    const anchor = this._tabSettleAnchor;
++    if (!anchor) {
++      return;
++    }
++    if (anchor.raf) {
++      window.cancelAnimationFrame(anchor.raf);
++    }
++    anchor.raf = 0;
++    this._tabSettleAnchor = null;
++  }
++
+   _finishTabSettleAnimations() {
+     const records = this._tabSettleAnimations;
+     this._tabSettleAnimations = null;
+     if (!records?.length) {
++      this._stopTabSettleAnchor();
+       return;
+     }
+     for (const record of records) {
+@@ -554,6 +607,8 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+         this._restoreInlineStyleSmooth(record.element, record.snapshot);
+       }
+     }
++    this._applyTabSettleAnchor();
++    this._stopTabSettleAnchor();
+     this._queueStackUnderlineUpdate?.();
+   }
+ 
+@@ -810,6 +865,17 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     }
+     this._stackWidthFreeze = null;
+     this._finishTabSettleAnimations();
++    const scrollbox = gBrowser.tabContainer?.arrowScrollbox?.scrollbox;
++    const savedScrollLeft = scrollbox ? scrollbox.scrollLeft : null;
++    const restoreScrollLeft = () => {
++      if (
++        scrollbox &&
++        Number.isFinite(savedScrollLeft) &&
++        scrollbox.scrollLeft !== savedScrollLeft
++      ) {
++        scrollbox.scrollTo({ left: savedScrollLeft, behavior: "instant" });
++      }
++    };
+     const vertical = freeze.vertical;
+     const freezeItems = new Map(
+       freeze.items
+@@ -856,6 +922,19 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+         after: 0,
+       };
+     });
++    const anchorElement = [
++      freeze.header,
++      ...items.map(item => item.element),
++    ].find(element => element?.isConnected && element.getClientRects().length);
++    const settleAnchor =
++      scrollbox && anchorElement
++        ? {
++            element: anchorElement,
++            scrollbox,
++            left: anchorElement.getBoundingClientRect().left,
++            raf: 0,
++          }
++        : null;
+     const shouldAnimate =
+       animate &&
+       !immediate &&
+@@ -867,6 +946,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+           this._restoreInlineStyleSmooth(item.element, item.snapshot);
+         }
+       }
++      restoreScrollLeft();
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+@@ -890,6 +970,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       for (const item of items) {
+         this._restoreInlineStyleSmooth(item.element, item.snapshot);
+       }
++      restoreScrollLeft();
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+@@ -966,6 +1047,7 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       }
+     }
+     if (!records.length) {
++      restoreScrollLeft();
+       gBrowser.tabContainer._invalidateCachedTabs?.();
+       return;
+     }
+@@ -973,6 +1055,9 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+     for (const animation of animations) {
+       animation.play();
+     }
++    restoreScrollLeft();
++    this._startTabSettleAnchor(settleAnchor);
++    this._applyTabSettleAnchor();
+     this._queueStackUnderlineUpdate?.();
+     const finished = records
+       .map(record =>
+-- 
+2.56.1.windows.1
+

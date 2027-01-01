@@ -200,3 +200,4 @@
 0200-Round-97-reapply-width-freeze-after-dragend-reset-and-sync-underline.patch
 0201-Round-98-keep-underline-overlay-full-during-drop-transforms-and-use-DOM-order.patch
 0202-Round-99-preserve-empty-folder-slot-across-sync-restore.patch
+0203-Round-106-preserve-tab-strip-scroll-anchor-during-width-settle.patch
