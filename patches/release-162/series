@@ -208,3 +208,4 @@
 0208-Round-111-fix-translator-menu-label-Russian-default-target-hide-full-page-button-and-keep-panel-open.patch
 0209-Round-112-keep-full-page-translate-button-in-translator-mode-using-page-language.patch
 0210-Round-113-translator-full-page-button-uses-the-language-pair-selected-in-the-panel.patch
+0211-Round-114-enable-native-AI-chat-context-menu-add-NimbusFox-toggle-and-remove-ghost-AI-menu-items.patch

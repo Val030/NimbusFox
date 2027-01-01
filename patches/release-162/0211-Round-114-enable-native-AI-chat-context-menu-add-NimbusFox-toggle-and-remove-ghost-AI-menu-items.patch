@@ -1,0 +1,279 @@
+From 45c60d8d07f01dc7c38235a4dac2a7dfe7327341 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 17:23:05 +0300
+Subject: [PATCH] Round 114: enable native AI chat context menu, add NimbusFox
+ toggle and remove ghost AI menu items
+
+---
+ browser/base/content/browser-main.js          |  1 +
+ .../personal/content/personal-ai-chat.mjs     | 91 +++++++++++++++++++
+ .../content/personal-context-menus-data.mjs   |  8 --
+ browser/components/personal/jar.mn            |  1 +
+ .../preferences/config/nimbus-fox.mjs         | 23 +++++
+ browser/locales/en-US/browser/personal.ftl    |  5 +-
+ 6 files changed, 120 insertions(+), 9 deletions(-)
+ create mode 100644 browser/components/personal/content/personal-ai-chat.mjs
+
+diff --git a/browser/base/content/browser-main.js b/browser/base/content/browser-main.js
+index f7a0535010c6..ee76c63ba014 100644
+--- a/browser/base/content/browser-main.js
++++ b/browser/base/content/browser-main.js
+@@ -30,6 +30,7 @@
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-tab-suspension.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-mouse-gestures.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-context-menus.mjs", { global: "current" });
++  ChromeUtils.importESModule("chrome://browser/content/personal/personal-ai-chat.mjs", { global: "current" }).initPersonalAiChat();
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-page-color-scheme.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-qr.mjs", { global: "current" });
+   ChromeUtils.importESModule("chrome://browser/content/personal/personal-default-browser.mjs", { global: "current" });
+diff --git a/browser/components/personal/content/personal-ai-chat.mjs b/browser/components/personal/content/personal-ai-chat.mjs
+new file mode 100644
+index 000000000000..f8b0a41f6991
+--- /dev/null
++++ b/browser/components/personal/content/personal-ai-chat.mjs
+@@ -0,0 +1,91 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++const PREF_CHAT_ENABLED = "browser.ml.chat.enabled";
++const PREF_CHAT_PAGE = "browser.ml.chat.page";
++const PREF_CHAT_MENU = "browser.ml.chat.menu";
++const PREF_SIDEBAR_TOOLS = "sidebar.main.tools";
++const PREF_SIDEBAR_REVAMP = "sidebar.revamp";
++const PREF_SIDEBAR_USED = "sidebar.new-sidebar.has-used";
++const PREF_AI_CHAT_MIGRATED = "browser.personal.aiChat.menuMigrated";
++
++/**
++ * Makes sure the native sidebar chatbot tool is present when the revamped
++ * sidebar is used, otherwise GenAI hides all "Ask AI" context menu items.
++ */
++export function ensureAiChatSidebarTool() {
++  if (!Services.prefs.getBoolPref(PREF_SIDEBAR_REVAMP, true)) {
++    return;
++  }
++  const rawTools = Services.prefs.getStringPref(PREF_SIDEBAR_TOOLS, "");
++  const tools = rawTools
++    .split(",")
++    .map(tool => tool.trim())
++    .filter(Boolean);
++  if (tools.includes("aichat")) {
++    return;
++  }
++  // A fresh profile has no tools yet and SidebarManager will populate the
++  // default launcher tools (which already include "aichat") on startup.
++  if (!tools.length && !Services.prefs.getBoolPref(PREF_SIDEBAR_USED, false)) {
++    return;
++  }
++  tools.push("aichat");
++  Services.prefs.setStringPref(PREF_SIDEBAR_TOOLS, tools.join(","));
++}
++
++/**
++ * Whether the native "Ask an AI Chatbot" context menu item can actually be
++ * shown with the current prefs.
++ *
++ * @returns {boolean}
++ */
++export function isAiChatContextMenuAvailable() {
++  if (
++    !Services.prefs.getBoolPref(PREF_CHAT_ENABLED, true) ||
++    !Services.prefs.getBoolPref(PREF_CHAT_PAGE, true)
++  ) {
++    return false;
++  }
++  if (!Services.prefs.getBoolPref(PREF_SIDEBAR_REVAMP, true)) {
++    return true;
++  }
++  return Services.prefs
++    .getStringPref(PREF_SIDEBAR_TOOLS, "")
++    .split(",")
++    .map(tool => tool.trim())
++    .includes("aichat");
++}
++
++/**
++ * Enables or disables the native AI chatbot context menu feature.
++ *
++ * @param {boolean} enabled
++ */
++export function setAiChatContextMenuEnabled(enabled) {
++  if (enabled) {
++    Services.prefs.setBoolPref(PREF_CHAT_ENABLED, true);
++    Services.prefs.setBoolPref(PREF_CHAT_PAGE, true);
++    Services.prefs.setBoolPref(PREF_CHAT_MENU, true);
++    ensureAiChatSidebarTool();
++  } else {
++    Services.prefs.setBoolPref(PREF_CHAT_ENABLED, false);
++    Services.prefs.setBoolPref(PREF_CHAT_PAGE, false);
++    Services.prefs.setBoolPref(PREF_CHAT_MENU, false);
++  }
++}
++
++/**
++ * One-time migration so existing NimbusFox profiles get the native AI chat
++ * context menu item enabled (and the sidebar tool restored if it was removed).
++ * After that, the user's choice in the NimbusFox settings or the native
++ * "Remove AI Chatbot" item is respected.
++ */
++export function initPersonalAiChat() {
++  if (Services.prefs.getBoolPref(PREF_AI_CHAT_MIGRATED, false)) {
++    return;
++  }
++  setAiChatContextMenuEnabled(true);
++  Services.prefs.setBoolPref(PREF_AI_CHAT_MIGRATED, true);
++}
+diff --git a/browser/components/personal/content/personal-context-menus-data.mjs b/browser/components/personal/content/personal-context-menus-data.mjs
+index b54728ecfa8d..a8136c549d06 100644
+--- a/browser/components/personal/content/personal-context-menus-data.mjs
++++ b/browser/components/personal/content/personal-context-menus-data.mjs
+@@ -40,7 +40,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-bidi-page-direction-toggle", l10nId: "main-context-menu-bidi-switch-page", fallback: "Switch Page Direction" },
+       { id: "context-personal-translator", l10nId: "personal-context-menu-item-translator", fallback: "Translator…" },
+       { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+-      { id: "context-create-aitab", l10nId: "personal-context-menu-item-create-ai-tab", fallback: "Create AI tab" },
+       { id: "context_personalExcludeDomainPage", l10nId: "personal-tab-context-exclude-domain", fallback: "Do not suspend example.com", args: {"domain": "example.com"} },
+       { id: "context_personalSuspendPageTab", l10nId: "personal-tab-context-suspend", fallback: "Suspend Tab" },
+     ],
+@@ -70,7 +69,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-searchselect", l10nId: "personal-context-menu-item-search", fallback: "Search with…" },
+       { id: "context-searchselect-private", l10nId: "personal-context-menu-item-search-private", fallback: "Search in private window with…" },
+       { id: "context-translate-selection", l10nId: "main-context-menu-translate-selection", fallback: "Translate Selection…" },
+-      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+       { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+       { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+     ],
+@@ -94,7 +92,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-setDesktopBackground", l10nId: "main-context-menu-image-set-image-as-background", fallback: "Set Image as Desktop Background…" },
+       { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
+       { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
+-      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+       { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+       { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+     ],
+@@ -131,7 +128,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-media-eme-learnmore", l10nId: "main-context-menu-eme-learn-more", fallback: "Learn more about DRM…" },
+       { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
+       { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
+-      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+       { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+       { id: "context-inspect-a11y", l10nId: "main-context-menu-inspect-a11y-properties2", fallback: "Inspect Accessibility Properties" },
+     ],
+@@ -152,7 +148,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-turn-on-highlight-menu", l10nId: "main-context-menu-turn-on-actions-menu", fallback: "Turn On Actions Menu" },
+       { id: "context-copy", l10nId: "text-action-copy", fallback: "Copy" },
+       { id: "context-selectall", l10nId: "text-action-select-all", fallback: "Select All" },
+-      { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+       { id: "context-take-screenshot", l10nId: "main-context-menu-take-screenshot", fallback: "Take Screenshot" },
+       { id: "context-use-mini-window", l10nId: "main-context-menu-use-mini-window", fallback: "Move Section to Mini Window" },
+       { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+@@ -292,8 +287,6 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context_duplicateTabs", l10nId: "duplicate-tabs", fallback: "Duplicate Tabs" },
+       { id: "context_togglePrivateTab", l10nId: "personal-tab-context-toggle-private", fallback: "Make Tab Private", args: {"isPrivate": false} },
+       { id: "context_askChat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+-      { id: "context_askChatSummarize", l10nId: "personal-context-menu-item-ask-chat-summarize", fallback: "Summarize with AI" },
+-      { id: "context_createAITab", l10nId: "personal-context-menu-item-create-ai-tab", fallback: "Create AI tab" },
+       { id: "context_bookmarkSelectedTabs", l10nId: "bookmark-selected-tabs", fallback: "Bookmark Tabs…" },
+       { id: "context_bookmarkTab", l10nId: "tab-context-bookmark-tab", fallback: "Bookmark Tab…" },
+       { id: "context_addNote", l10nId: "tab-context-add-note", fallback: "Add Note" },
+@@ -405,7 +398,6 @@ export const CONTEXT_MENU_ICON_ONLY_IDS = new Set(
+ );
+ 
+ export const CONTEXT_MENU_SHARED_IDS = new Set([
+-  "context-ask-chat",
+   "context-copy",
+   "context-inspect",
+   "context-inspect-a11y",
+diff --git a/browser/components/personal/jar.mn b/browser/components/personal/jar.mn
+index 1980f9f79ac1..b990dff5a009 100644
+--- a/browser/components/personal/jar.mn
++++ b/browser/components/personal/jar.mn
+@@ -52,6 +52,7 @@ browser.jar:
+   content/browser/personal/personal-mouse-gestures.css   (content/personal-mouse-gestures.css)
+   content/browser/personal/personal-context-menus-data.mjs (content/personal-context-menus-data.mjs)
+   content/browser/personal/personal-context-menus.mjs      (content/personal-context-menus.mjs)
++  content/browser/personal/personal-ai-chat.mjs            (content/personal-ai-chat.mjs)
+   content/browser/personal/personal-context-menus.css      (content/personal-context-menus.css)
+   content/browser/personal/personal-page-color-scheme.mjs  (content/personal-page-color-scheme.mjs)
+   content/browser/personal/personal-ui-font.css            (content/personal-ui-font.css)
+diff --git a/browser/components/preferences/config/nimbus-fox.mjs b/browser/components/preferences/config/nimbus-fox.mjs
+index 86d0fcf4c77c..1b90d87966c6 100644
+--- a/browser/components/preferences/config/nimbus-fox.mjs
++++ b/browser/components/preferences/config/nimbus-fox.mjs
+@@ -44,6 +44,10 @@ import {
+   TAB_SUSPEND_TIMEOUTS_SECONDS,
+ } from "chrome://browser/content/personal/personal-tab-suspension-data.mjs";
+ import { normalizeExcludedDomains } from "chrome://browser/content/personal/personal-tab-suspension-rules.mjs";
++import {
++  isAiChatContextMenuAvailable,
++  setAiChatContextMenuEnabled,
++} from "chrome://browser/content/personal/personal-ai-chat.mjs";
+ 
+ // eslint-disable-next-line import-x/no-unassigned-import
+ import "chrome://browser/content/preferences/widgets/nimbus-fox-width-slider.mjs";
+@@ -134,6 +138,7 @@ Preferences.addAll([
+   { id: "browser.personal.qr.autoScanVideo", type: "bool" },
+   { id: "browser.personal.newtab.showFrequentShortcuts", type: "bool" },
+   { id: "browser.personal.newtab.showCustomizeButton", type: "bool" },
++  { id: "browser.ml.chat.menu", type: "bool" },
+ ]);
+ 
+ // The Privacy pane registers this pref too; allow either pane to load first.
+@@ -149,6 +154,19 @@ Preferences.addSetting({
+   id: "nimbusFoxContextMenus",
+ });
+ 
++Preferences.addSetting({
++  id: "nimbusFoxAiChatMenu",
++  pref: "browser.ml.chat.menu",
++  get(value) {
++    return Boolean(value) && isAiChatContextMenuAvailable();
++  },
++  set(value) {
++    const enabled = Boolean(value);
++    setAiChatContextMenuEnabled(enabled);
++    return enabled;
++  },
++});
++
+ Preferences.addSetting({
+   id: "nimbusFoxTabsStyle",
+   pref: "browser.personal.tabs.style",
+@@ -878,6 +896,11 @@ SettingGroupManager.registerGroups({
+     l10nId: "personal-nimbusfox-context-menus-group",
+     headingLevel: 2,
+     items: [
++      {
++        id: "nimbusFoxAiChatMenu",
++        l10nId: "personal-nimbusfox-ai-chat-menu",
++        control: "moz-checkbox",
++      },
+       {
+         id: "nimbusFoxContextMenus",
+         control: "nimbus-fox-context-menus",
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index da5a19a34b29..5a30b89eb535 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -787,6 +787,9 @@ personal-stacks-dialog-delete-close = Close tabs and delete folder
+ personal-nimbusfox-context-menus-group =
+     .label = Context menus
+     .description = Hide unnecessary items or mark them with a dashed underline.
++personal-nimbusfox-ai-chat-menu =
++    .label = “Ask an AI Chatbot” in the context menu
++    .description = Shows the native Firefox AI chatbot item on pages, selections and tabs. Opens the selected external chatbot in the sidebar; requires an internet connection.
+ personal-context-menus-hint = Changes apply immediately and sync across devices.
+ personal-context-menus-search-placeholder =
+     .placeholder = Search menu items
+@@ -823,7 +826,7 @@ personal-context-menu-item-visual-search = Search image with…
+ personal-context-menu-item-fill-login = Fill login
+ personal-context-menu-item-search = Search with…
+ personal-context-menu-item-search-private = Search in private window with…
+-personal-context-menu-item-ask-chat = Ask AI
++personal-context-menu-item-ask-chat = Ask an AI Chatbot
+ personal-context-menu-item-ask-chat-summarize = Summarize with AI
+ personal-context-menu-item-create-ai-tab = Create AI tab
+ personal-context-menu-item-translator =
+-- 
+2.56.1.windows.1
+
