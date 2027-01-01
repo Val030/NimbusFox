@@ -1,0 +1,794 @@
+From d01d05d82b84796309652e5a81e36bf09aca6cff Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 14:51:16 +0300
+Subject: [PATCH] Round 110: add plain-page translator, swap and drag, fix
+ short-text language detection
+
+---
+ .../base/content/browser-context.inc.xhtml    |   2 +
+ browser/base/content/browser-context.js       |   3 +
+ browser/base/content/nsContextMenu.sys.mjs    |  45 +++
+ .../content/personal-context-menus-data.mjs   |   1 +
+ .../content/selectTranslationsPanel.inc.xhtml |  10 +
+ .../content/selectTranslationsPanel.js        | 369 +++++++++++++++++-
+ browser/locales/en-US/browser/personal.ftl    |   6 +
+ browser/themes/shared/translations/panel.css  |  43 ++
+ 8 files changed, 471 insertions(+), 8 deletions(-)
+
+diff --git a/browser/base/content/browser-context.inc.xhtml b/browser/base/content/browser-context.inc.xhtml
+index aeaa18802d6a..5eacc5458f95 100644
+--- a/browser/base/content/browser-context.inc.xhtml
++++ b/browser/base/content/browser-context.inc.xhtml
+@@ -397,6 +397,8 @@
+       <menuitem id="context-searchselect-private"/>
+       <menuitem id="context-translate-selection"
+                 data-l10n-id="main-context-menu-translate-selection"/>
++      <menuitem id="context-personal-translator"
++                data-l10n-id="personal-context-menu-item-translator"/>
+       <menuitem id="context-turn-on-highlight-menu"
+                 data-l10n-id="main-context-menu-turn-on-actions-menu"
+                 hidden="true"/>
+diff --git a/browser/base/content/browser-context.js b/browser/base/content/browser-context.js
+index 66ccc4330756..4e680aacf108 100644
+--- a/browser/base/content/browser-context.js
++++ b/browser/base/content/browser-context.js
+@@ -215,6 +215,9 @@ document.addEventListener(
+         case "context-translate-selection":
+           gContextMenu.openSelectTranslationsPanel(event);
+           break;
++        case "context-personal-translator":
++          gContextMenu.openTranslatorPanel(event);
++          break;
+         case "context-turn-on-highlight-menu":
+           gContextMenu.turnOnHighlightMenu();
+           break;
+diff --git a/browser/base/content/nsContextMenu.sys.mjs b/browser/base/content/nsContextMenu.sys.mjs
+index 8f1d4f4be194..76ef0124315c 100644
+--- a/browser/base/content/nsContextMenu.sys.mjs
++++ b/browser/base/content/nsContextMenu.sys.mjs
+@@ -949,6 +949,7 @@ export class nsContextMenu {
+ 
+     this.showAndFormatSearchContextItem();
+     this.showTranslateSelectionItem();
++    this.showTranslateTranslatorItem();
+     this.showItem(
+       "context-turn-on-highlight-menu",
+       this.isTextSelected &&
+@@ -2697,6 +2698,50 @@ export class nsContextMenu {
+     ).catch(console.error);
+   }
+ 
++  /**
++   * Opens the translator panel in plain page context.
++   *
++   * @param {Event} event - The triggering event for opening the panel.
++   */
++  openTranslatorPanel(event) {
++    const context = this.contentData.context;
++    const screenX = context.screenXDevPx / this.window.devicePixelRatio;
++    const screenY = context.screenYDevPx / this.window.devicePixelRatio;
++    this.window.SelectTranslationsPanel.openTranslator(
++      event,
++      screenX,
++      screenY
++    ).catch(console.error);
++  }
++
++  /**
++   * Displays or hides the plain-page translator item in the context menu.
++   */
++  showTranslateTranslatorItem() {
++    const item = this.document.getElementById("context-personal-translator");
++    if (!item) {
++      return;
++    }
++    const translationsEnabled = lazy.TranslationsParent.AIFeature.isEnabled;
++    const selectTranslationsEnabled = Services.prefs.getBoolPref(
++      "browser.translations.select.enable"
++    );
++    const plainPage =
++      !this.isTextSelected &&
++      !this.onLink &&
++      !this.onPlainTextLink &&
++      !this.onImage &&
++      !this.onVideo &&
++      !this.onAudio &&
++      !this.onCanvas &&
++      !this.onTextInput;
++    item.hidden =
++      !(translationsEnabled && selectTranslationsEnabled) ||
++      !lazy.TranslationsParent.getIsTranslationsEngineSupported() ||
++      !plainPage ||
++      this.#getTextToTranslate().length > 0;
++  }
++
+   /**
+    * Localizes the translate-selection menuitem.
+    *
+diff --git a/browser/components/personal/content/personal-context-menus-data.mjs b/browser/components/personal/content/personal-context-menus-data.mjs
+index fed87a456c5c..b54728ecfa8d 100644
+--- a/browser/components/personal/content/personal-context-menus-data.mjs
++++ b/browser/components/personal/content/personal-context-menus-data.mjs
+@@ -38,6 +38,7 @@ export const CONTEXT_MENU_GROUPS = [
+       { id: "context-inspect", l10nId: "main-context-menu-inspect", fallback: "Inspect" },
+       { id: "context-sendpagetodevice", l10nId: "main-context-menu-send-to-device-2", fallback: "Send to Device" },
+       { id: "context-bidi-page-direction-toggle", l10nId: "main-context-menu-bidi-switch-page", fallback: "Switch Page Direction" },
++      { id: "context-personal-translator", l10nId: "personal-context-menu-item-translator", fallback: "Translator…" },
+       { id: "context-ask-chat", l10nId: "personal-context-menu-item-ask-chat", fallback: "Ask AI" },
+       { id: "context-create-aitab", l10nId: "personal-context-menu-item-create-ai-tab", fallback: "Create AI tab" },
+       { id: "context_personalExcludeDomainPage", l10nId: "personal-tab-context-exclude-domain", fallback: "Do not suspend example.com", args: {"domain": "example.com"} },
+diff --git a/browser/components/translations/content/selectTranslationsPanel.inc.xhtml b/browser/components/translations/content/selectTranslationsPanel.inc.xhtml
+index 997a51c45b07..e0f54658adcb 100644
+--- a/browser/components/translations/content/selectTranslationsPanel.inc.xhtml
++++ b/browser/components/translations/content/selectTranslationsPanel.inc.xhtml
+@@ -86,6 +86,10 @@
+               </menupopup>
+             </menulist>
+           </vbox>
++          <html:button id="select-translations-panel-swap-languages"
++                       class="select-translations-panel-swap-button"
++                       data-l10n-id="select-translations-panel-swap-languages">
++          </html:button>
+           <vbox flex="1">
+             <label id="select-translations-panel-to-label"
+                     class="select-translations-panel-label"
+@@ -106,6 +110,12 @@
+           </vbox>
+         </hbox>
+         <vbox class="select-translations-panel-content">
++          <html:textarea id="select-translations-panel-input-area"
++                         hidden="true"
++                         tabindex="0"
++                         data-l10n-id="select-translations-panel-input-area"
++                         aria-labelledby="select-translations-panel-main-content">
++          </html:textarea>
+           <html:textarea id="select-translations-panel-text-area"
+                          readonly="true"
+                          tabindex="0"
+diff --git a/browser/components/translations/content/selectTranslationsPanel.js b/browser/components/translations/content/selectTranslationsPanel.js
+index 58094a60362b..79cf04ea5935 100644
+--- a/browser/components/translations/content/selectTranslationsPanel.js
++++ b/browser/components/translations/content/selectTranslationsPanel.js
+@@ -194,6 +194,27 @@ var SelectTranslationsPanel = new (class {
+    */
+   #eventListenersInitialized = false;
+ 
++  /**
++   * Whether the panel was opened for selected text or as a plain translator.
++   *
++   * @type {"selection" | "translator"}
++   */
++  #mode = "selection";
++
++  /**
++   * Debounce timer for translating translator-mode input.
++   *
++   * @type {number}
++   */
++  #translatorInputTimer = 0;
++
++  /**
++   * Active header drag state for the panel.
++   *
++   * @type {object | null}
++   */
++  #dragState = null;
++
+   /**
+    * This value is true if this page does not allow Full Page Translations,
+    * e.g. PDFs, reader mode, internal Firefox pages.
+@@ -262,11 +283,14 @@ var SelectTranslationsPanel = new (class {
+         fromMenuList: "select-translations-panel-from",
+         fromMenuPopup: "select-translations-panel-from-menupopup",
+         header: "select-translations-panel-header",
++        headerRow: "select-translations-panel-header-row",
+         initFailureContent: "select-translations-panel-init-failure-content",
+         initFailureMessageBar:
+           "select-translations-panel-init-failure-message-bar",
++        inputArea: "select-translations-panel-input-area",
+         mainContent: "select-translations-panel-main-content",
+         settingsButton: "select-translations-panel-settings-button",
++        swapLanguagesButton: "select-translations-panel-swap-languages",
+         textArea: "select-translations-panel-text-area",
+         toLabel: "select-translations-panel-to-label",
+         toMenuList: "select-translations-panel-to",
+@@ -322,6 +346,17 @@ var SelectTranslationsPanel = new (class {
+       }
+     }
+ 
++    // Short selections can produce no ranked candidates while the top
++    // detected language is still a supported guess.
++    const topCompatible =
++      TranslationsParent.findCompatibleSourceLangTagSync(
++        language,
++        languagePairs
++      );
++    if (topCompatible) {
++      return topCompatible;
++    }
++
+     // Since none of the detected languages were supported, check to see if the
+     // document has a specified language tag that is supported.
+     if (isDocLangTagSupported) {
+@@ -520,8 +555,13 @@ var SelectTranslationsPanel = new (class {
+       return;
+     }
+ 
+-    const { panel, fromMenuList, toMenuList, tryAnotherSourceMenuList } =
+-      this.elements;
++    const {
++      panel,
++      fromMenuList,
++      headerRow,
++      toMenuList,
++      tryAnotherSourceMenuList,
++    } = this.elements;
+ 
+     // XUL buttons on macOS do not handle the Enter key by default for
+     // the focused element, so we must listen for the Enter key manually:
+@@ -534,6 +574,11 @@ var SelectTranslationsPanel = new (class {
+ 
+     panel.addEventListener("command", this);
+     panel.addEventListener("click", this);
++    panel.addEventListener("input", this);
++    headerRow.addEventListener("pointerdown", this);
++    window.addEventListener("pointermove", this);
++    window.addEventListener("pointerup", this);
++    window.addEventListener("pointercancel", this);
+     fromMenuList.addEventListener("command", this);
+     toMenuList.addEventListener("command", this);
+     tryAnotherSourceMenuList.addEventListener("command", this);
+@@ -563,6 +608,7 @@ var SelectTranslationsPanel = new (class {
+     langPairPromise,
+     maintainFlow = false
+   ) {
++    this.#prepareMode("selection");
+     if (this.#isOpen()) {
+       await this.#forceReopen(
+         event,
+@@ -613,6 +659,128 @@ var SelectTranslationsPanel = new (class {
+     this.#openPopup(event, screenX, screenY);
+   }
+ 
++  /**
++   * Opens the panel as a plain translator with editable source and output fields.
++   *
++   * @param {Event} event - The triggering event for opening the panel.
++   * @param {number} screenX - The x-axis location of the popup.
++   * @param {number} screenY - The y-axis location of the popup.
++   */
++  async openTranslator(event, screenX, screenY) {
++    this.#prepareMode("translator");
++    if (this.#isOpen()) {
++      this.close();
++      this.#changeStateToClosed();
++    }
++    const langPairPromise = this.#getTranslatorLangPairPromise();
++    try {
++      this.#sourceTextWordCount = undefined;
++      this.#initializeEventListeners();
++      await this.#ensureLangListsBuilt();
++      await Promise.all([
++        this.#cachePlaceholderText(),
++        this.#initializeLanguageMenuLists(langPairPromise),
++        this.#registerTranslatorMode(langPairPromise),
++      ]);
++    } catch (error) {
++      this.console?.error(error);
++      this.#changeStateToInitFailure(
++        event,
++        screenX,
++        screenY,
++        "",
++        false,
++        langPairPromise
++      );
++    }
++    this.#openPopup(event, screenX, screenY);
++  }
++
++  #resetTranslatorTimer() {
++    if (this.#translatorInputTimer) {
++      window.clearTimeout(this.#translatorInputTimer);
++      this.#translatorInputTimer = 0;
++    }
++  }
++
++  #prepareMode(mode) {
++    this.#mode = mode;
++    this.#resetTranslatorTimer();
++    const { panel, inputArea } = this.elements;
++    panel.classList.toggle("translator-mode", mode === "translator");
++    inputArea.hidden = mode !== "translator";
++    inputArea.value = "";
++  }
++
++  async #getTranslatorLangPairPromise() {
++    const supported = await TranslationsParent.getSupportedLanguages();
++    const sourceKeys = (supported.sourceLanguages || []).map(
++      item => item.langTagKey
++    );
++    const targetKeys = (supported.targetLanguages || []).map(
++      item => item.langTagKey
++    );
++    const { docLangTag } = this.#getLanguageInfo(/* forceFetch */ true);
++    let sourceLanguage = null;
++    if (docLangTag) {
++      try {
++        sourceLanguage =
++          await TranslationsParent.findCompatibleSourceLangTag(docLangTag);
++      } catch (error) {
++        sourceLanguage = null;
++      }
++    }
++    if (!sourceLanguage) {
++      sourceLanguage = sourceKeys.includes("en") ? "en" : sourceKeys[0];
++    }
++    let targetLanguage = null;
++    try {
++      targetLanguage =
++        await TranslationsParent.getTopPreferredSupportedToLang({
++          excludeLangTags: sourceLanguage ? [sourceLanguage] : [],
++        });
++    } catch (error) {
++      targetLanguage = null;
++    }
++    if (
++      !targetLanguage ||
++      TranslationsUtils.langTagsMatch(targetLanguage, sourceLanguage)
++    ) {
++      targetLanguage =
++        targetKeys.find(
++          tag => !TranslationsUtils.langTagsMatch(tag, sourceLanguage)
++        ) || targetKeys[0];
++    }
++    return { sourceLanguage, targetLanguage };
++  }
++
++  async #registerTranslatorMode(langPairPromise) {
++    const { sourceLanguage, targetLanguage } = await langPairPromise;
++    const { inputArea, textArea } = this.elements;
++    const compatibleFrom = sourceLanguage
++      ? await TranslationsParent.findCompatibleSourceLangTag(sourceLanguage)
++      : null;
++    const compatibleTo = targetLanguage
++      ? await TranslationsParent.findCompatibleTargetLangTag(targetLanguage)
++      : null;
++    if (!compatibleFrom || !compatibleTo) {
++      throw new Error("translator-unsupported-languages");
++    }
++    this.#changeStateTo("idle", /* retainEntries */ false, {
++      sourceText: "",
++      sourceLanguage: compatibleFrom,
++      targetLanguage: compatibleTo,
++    });
++    inputArea.value = "";
++    inputArea.hidden = false;
++    inputArea.style.height = "6em";
++    textArea.value = "";
++    textArea.style.height = this.#shortTextHeight;
++    textArea.style.resize = "none";
++    textArea.style.maxHeight = null;
++    this.#removeTranslationListenersFrom(textArea);
++  }
++
+   /**
+    * Attempts to retrieve the language tag of the requested target language
+    * for Full Page Translations, if Full Page Translations is active on the page
+@@ -867,6 +1035,7 @@ var SelectTranslationsPanel = new (class {
+       copyButton,
+       doneButtonPrimary,
+       doneButtonSecondary,
++      swapLanguagesButton,
+       translateButton,
+       translateFullPageButton,
+       tryAgainButton,
+@@ -885,6 +1054,10 @@ var SelectTranslationsPanel = new (class {
+         this.onClickDoneButton();
+         break;
+       }
++      case swapLanguagesButton.id: {
++        this.onClickSwapLanguagesButton();
++        break;
++      }
+       case translateButton.id: {
+         this.onClickTranslateButton();
+         break;
+@@ -927,6 +1100,9 @@ var SelectTranslationsPanel = new (class {
+    * bottom edge of the available screen space.
+    */
+   #maybeEnableTextAreaResizer() {
++    if (this.#mode === "translator") {
++      return;
++    }
+     // The alignment position of the panel is determined during the "popuppositioned" event
+     // when the panel opens. The alignment positions help us determine in which orientation
+     // the panel is anchored to the screen space.
+@@ -1144,6 +1320,9 @@ var SelectTranslationsPanel = new (class {
+     switch (target.id) {
+       case panel.id: {
+         this.#updatePanelUIFromState();
++        if (this.#mode === "translator") {
++          this.elements.inputArea.focus({ focusVisible: false });
++        }
+         break;
+       }
+     }
+@@ -1160,6 +1339,8 @@ var SelectTranslationsPanel = new (class {
+     switch (target.id) {
+       case panel.id: {
+         TranslationsParent.telemetry().selectTranslationsPanel().onClose();
++        this.#resetTranslatorTimer();
++        this.#dragState = null;
+         this.#changeStateToClosed();
+         this.#removeActiveTranslationListeners();
+         break;
+@@ -1204,6 +1385,23 @@ var SelectTranslationsPanel = new (class {
+         this.#handlePopupHiddenEvent(target);
+         break;
+       }
++      case "input": {
++        this.#handleInputEvent(target);
++        break;
++      }
++      case "pointerdown": {
++        this.#handlePointerDown(event);
++        break;
++      }
++      case "pointermove": {
++        this.#handlePointerMove(event);
++        break;
++      }
++      case "pointerup":
++      case "pointercancel": {
++        this.#handlePointerUp(event);
++        break;
++      }
+     }
+   }
+ 
+@@ -1264,6 +1462,141 @@ var SelectTranslationsPanel = new (class {
+     this.close();
+   }
+ 
++  /**
++   * Swaps the currently selected source and target languages.
++   */
++  async onClickSwapLanguagesButton() {
++    const { fromMenuList, toMenuList } = this.elements;
++    const from = fromMenuList.value;
++    const to = toMenuList.value;
++    if (!from || !to) {
++      return;
++    }
++    const newFrom = await TranslationsParent.findCompatibleSourceLangTag(to);
++    const newTo = await TranslationsParent.findCompatibleTargetLangTag(from);
++    if (!newFrom || !newTo) {
++      return;
++    }
++    fromMenuList.value = newFrom;
++    toMenuList.value = newTo;
++    this.#sourceTextWordCount = undefined;
++    this.#maybeReportLanguageChangeToTelemetry();
++    this.#updateConditionalUIEnabledState();
++    if (this.#mode === "translator") {
++      this.#requestTranslatorTranslation();
++    } else {
++      this.#maybeRequestTranslation();
++    }
++  }
++
++  #handleInputEvent(target) {
++    if (
++      this.#mode !== "translator" ||
++      target.id !== this.elements.inputArea.id
++    ) {
++      return;
++    }
++    this.#resetTranslatorTimer();
++    this.#translatorInputTimer = window.setTimeout(() => {
++      this.#translatorInputTimer = 0;
++      this.#requestTranslatorTranslation();
++    }, 300);
++  }
++
++  #requestTranslatorTranslation() {
++    if (this.#mode !== "translator" || this.#isClosed()) {
++      return;
++    }
++    const { inputArea } = this.elements;
++    const { sourceLanguage, targetLanguage } = this.#getSelectedLanguagePair();
++    const sourceText = inputArea.value;
++    if (!sourceText.trim() || !sourceLanguage || !targetLanguage) {
++      this.#translationId++;
++      this.#sourceTextWordCount = undefined;
++      this.#changeStateTo("idle", /* retainEntries */ false, {
++        sourceText,
++        sourceLanguage,
++        targetLanguage,
++      });
++      return;
++    }
++    this.#translationState = {
++      ...this.#translationState,
++      sourceText,
++      sourceLanguage,
++      targetLanguage,
++    };
++    this.#maybeRequestTranslation({ force: true });
++  }
++
++  #handlePointerDown(event) {
++    if (event.button !== 0) {
++      return;
++    }
++    const { panel, headerRow } = this.elements;
++    if (
++      !headerRow.contains(event.target) ||
++      event.target.closest?.("button, toolbarbutton, menulist, menupopup, input, textarea")
++    ) {
++      return;
++    }
++    const rect = panel.getOuterScreenRect();
++    this.#dragState = {
++      pointerId: event.pointerId,
++      panel,
++      startScreenX: event.screenX,
++      startScreenY: event.screenY,
++      startLeft: Number.isFinite(rect.x) ? rect.x : rect.left,
++      startTop: Number.isFinite(rect.y) ? rect.y : rect.top,
++    };
++    try {
++      headerRow.setPointerCapture(event.pointerId);
++    } catch (error) {
++      // Pointer capture is best-effort.
++    }
++    event.preventDefault();
++  }
++
++  #handlePointerMove(event) {
++    const drag = this.#dragState;
++    if (!drag || event.pointerId !== drag.pointerId) {
++      return;
++    }
++    const dx = event.screenX - drag.startScreenX;
++    const dy = event.screenY - drag.startScreenY;
++    const rect = drag.panel.getOuterScreenRect();
++    const width = Number.isFinite(rect.width) ? rect.width : 0;
++    const height = Number.isFinite(rect.height) ? rect.height : 0;
++    const screenLeft = window.screen.availLeft ?? 0;
++    const screenTop = window.screen.availTop ?? 0;
++    const maxLeft = Math.max(
++      screenLeft,
++      screenLeft + (window.screen.availWidth || window.screen.width) - width
++    );
++    const maxTop = Math.max(
++      screenTop,
++      screenTop + (window.screen.availHeight || window.screen.height) - height
++    );
++    const left = Math.min(Math.max(drag.startLeft + dx, screenLeft), maxLeft);
++    const top = Math.min(Math.max(drag.startTop + dy, screenTop), maxTop);
++    drag.panel.moveTo(left, top);
++    drag.panel.classList.add("translations-panel-moved");
++    event.preventDefault();
++  }
++
++  #handlePointerUp(event) {
++    const drag = this.#dragState;
++    if (!drag || event.pointerId !== drag.pointerId) {
++      return;
++    }
++    this.#dragState = null;
++    try {
++      this.elements.headerRow.releasePointerCapture(event.pointerId);
++    } catch (error) {
++      // Pointer capture may already be released.
++    }
++  }
++
+   /**
+    * Handles events when the panel's translate button is clicked.
+    */
+@@ -1430,7 +1763,9 @@ var SelectTranslationsPanel = new (class {
+    */
+   #indicateTranslatedTextArea({ overflow }) {
+     const { textArea } = this.elements;
+-    textArea.focus({ focusVisible: true });
++    if (this.#mode !== "translator") {
++      textArea.focus({ focusVisible: true });
++    }
+     requestAnimationFrame(() => {
+       // We want to set overflow to auto as the final animation, because if it is
+       // set before the translated text is displayed, then the scrollTop will
+@@ -1671,7 +2006,7 @@ var SelectTranslationsPanel = new (class {
+    * @param {string} sourceLanguage - The BCP-47 from-language tag.
+    * @param {string} targetLanguage - The BCP-47 to-language tag.
+    */
+-  #maybeChangeStateToTranslatable(sourceLanguage, targetLanguage) {
++  #maybeChangeStateToTranslatable(sourceLanguage, targetLanguage, force = false) {
+     const previous = this.#translationState;
+ 
+     const langSelectionChanged = () =>
+@@ -1698,6 +2033,7 @@ var SelectTranslationsPanel = new (class {
+       targetLanguage &&
+       // The language selection has changed, requiring a new translation.
+       (langSelectionChanged() ||
++        force ||
+         // We should try to translate even if the language selection has not changed.
+         shouldTranslateEvenIfLangSelectionHasNotChanged())
+     ) {
+@@ -1849,7 +2185,9 @@ var SelectTranslationsPanel = new (class {
+     textArea.value = this.#idlePlaceholderText;
+     this.#updateTextDirection();
+     this.#updateConditionalUIEnabledState();
+-    this.#maybeFocusMenuList();
++    if (this.#mode !== "translator") {
++      this.#maybeFocusMenuList();
++    }
+   }
+ 
+   /**
+@@ -1911,6 +2249,7 @@ var SelectTranslationsPanel = new (class {
+     const { sourceLanguage, targetLanguage } = this.#getSelectedLanguagePair();
+     const {
+       copyButton,
++      swapLanguagesButton,
+       textArea,
+       translateButton,
+       translateFullPageButton,
+@@ -1921,7 +2260,11 @@ var SelectTranslationsPanel = new (class {
+     const isTranslating = this.phase() === "translating";
+ 
+     textArea.disabled = invalidLangPairSelected;
+-    copyButton.disabled = invalidLangPairSelected || isTranslating;
++    copyButton.disabled =
++      invalidLangPairSelected ||
++      isTranslating ||
++      (this.#mode === "translator" && this.phase() !== "translated");
++    swapLanguagesButton.disabled = invalidLangPairSelected;
+     translateButton.disabled = !tryAnotherSourceMenuList.value;
+     translateFullPageButton.disabled =
+       invalidLangPairSelected ||
+@@ -1952,6 +2295,7 @@ var SelectTranslationsPanel = new (class {
+       doneButtonPrimary,
+       doneButtonSecondary,
+       initFailureContent,
++      inputArea,
+       mainContent,
+       unsupportedLanguageContent,
+       textArea,
+@@ -1960,6 +2304,7 @@ var SelectTranslationsPanel = new (class {
+       translationFailureMessageBar,
+       tryAgainButton,
+     } = this.elements;
++    const translatorMode = this.#mode === "translator";
+     this.#setPanelElementAttributes({
+       makeHidden: [
+         cancelButton,
+@@ -1969,6 +2314,7 @@ var SelectTranslationsPanel = new (class {
+         translationFailureMessageBar,
+         tryAgainButton,
+         unsupportedLanguageContent,
++        ...(translatorMode ? [] : [inputArea]),
+         ...(this.#shouldHideTranslateFullPageButton()
+           ? [translateFullPageButton]
+           : []),
+@@ -1978,6 +2324,7 @@ var SelectTranslationsPanel = new (class {
+         copyButton,
+         doneButtonPrimary,
+         textArea,
++        ...(translatorMode ? [inputArea] : []),
+         ...(this.#shouldHideTranslateFullPageButton()
+           ? []
+           : [translateFullPageButton]),
+@@ -1995,6 +2342,7 @@ var SelectTranslationsPanel = new (class {
+       doneButtonPrimary,
+       doneButtonSecondary,
+       initFailureContent,
++      inputArea,
+       mainContent,
+       unsupportedLanguageContent,
+       translateButton,
+@@ -2007,6 +2355,7 @@ var SelectTranslationsPanel = new (class {
+         doneButtonPrimary,
+         copyButton,
+         initFailureContent,
++        inputArea,
+         mainContent,
+         translateFullPageButton,
+         tryAgainButton,
+@@ -2207,14 +2556,18 @@ var SelectTranslationsPanel = new (class {
+    * Initiates the translation process if the panel state and selected languages
+    * meet the conditions for translation.
+    */
+-  #maybeRequestTranslation() {
++  #maybeRequestTranslation({ force = false } = {}) {
+     if (this.#isClosed()) {
+       return;
+     }
+ 
+     const languagePair = this.#getSelectedLanguagePair();
+     const { sourceLanguage, targetLanguage } = languagePair;
+-    this.#maybeChangeStateToTranslatable(sourceLanguage, targetLanguage);
++    this.#maybeChangeStateToTranslatable(
++      sourceLanguage,
++      targetLanguage,
++      force
++    );
+ 
+     if (this.phase() !== "translatable") {
+       return;
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 9c0aa1a0d4c5..9f71fe8bb4ba 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -826,6 +826,12 @@ personal-context-menu-item-search-private = Search in private window with…
+ personal-context-menu-item-ask-chat = Ask AI
+ personal-context-menu-item-ask-chat-summarize = Summarize with AI
+ personal-context-menu-item-create-ai-tab = Create AI tab
++personal-context-menu-item-translator = Translator…
++select-translations-panel-swap-languages = ⇄
++    .title = Swap languages
++    .aria-label = Swap languages
++select-translations-panel-input-area =
++    .placeholder = Enter text to translate…
+ personal-langpack-locked-disabled = Built-in language pack — can’t be removed
+     .title = Part of the NimbusFox build and protected from removal and disabling. Updates together with the browser.
+ personal-qr-scan-page =
+diff --git a/browser/themes/shared/translations/panel.css b/browser/themes/shared/translations/panel.css
+index d0f98840178a..c949cda63957 100644
+--- a/browser/themes/shared/translations/panel.css
++++ b/browser/themes/shared/translations/panel.css
+@@ -105,6 +105,49 @@
+   column-gap: var(--space-medium);
+ }
+ 
++#select-translations-panel-header-row {
++  cursor: move;
++}
++
++.select-translations-panel-swap-button {
++  appearance: none;
++  align-self: end;
++  background: transparent;
++  border: 1px solid transparent;
++  border-radius: var(--border-radius-small);
++  color: inherit;
++  cursor: pointer;
++  font-size: 1.1em;
++  line-height: 1;
++  margin-block-end: 2px;
++  min-width: 2.2em;
++  padding: 6px;
++
++  &:hover {
++    background-color: var(--button-background-color-hover);
++  }
++
++  &:focus-visible {
++    outline: var(--focus-outline);
++    outline-offset: var(--focus-outline-offset);
++  }
++}
++
++#select-translations-panel-input-area {
++  height: 6em;
++  min-height: 3.5em;
++  resize: none;
++  margin-block-start: var(--space-large);
++  padding-block: var(--space-medium);
++  padding-inline: var(--space-medium);
++  color: inherit;
++  background-color: transparent;
++}
++
++#select-translations-panel-input-area:not([hidden]) + #select-translations-panel-text-area {
++  margin-block-start: var(--space-small);
++}
++
+ #select-translations-panel-text-area {
+   height: 8em;
+   min-height: 3.5em;
+-- 
+2.56.1.windows.1
+
