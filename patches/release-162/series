@@ -205,3 +205,4 @@
 0205-Round-108-preserve-user-scroll-when-reusing-folder-width-hold.patch
 0206-Round-109-port-scroll-anchor-collapse-spacer-and-hold-scroll-sync-to-vertical-tabs.patch
 0207-Round-110-add-plain-page-translator-swap-and-drag-fix-short-text-language-detection.patch
+0208-Round-111-fix-translator-menu-label-Russian-default-target-hide-full-page-button-and-keep-panel-open.patch

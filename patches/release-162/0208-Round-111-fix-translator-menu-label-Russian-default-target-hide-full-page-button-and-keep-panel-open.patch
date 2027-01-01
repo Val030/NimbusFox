@@ -1,0 +1,202 @@
+From 410f9559749fc5bc49021eedd33d120e9f70a358 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 15:37:53 +0300
+Subject: [PATCH] Round 111: fix translator menu label, Russian default target,
+ hide full-page button and keep translator panel open until Escape/Done
+
+---
+ .../content/selectTranslationsPanel.js        | 117 +++++++++++++++---
+ browser/locales/en-US/browser/personal.ftl    |   3 +-
+ 2 files changed, 99 insertions(+), 21 deletions(-)
+
+diff --git a/browser/components/translations/content/selectTranslationsPanel.js b/browser/components/translations/content/selectTranslationsPanel.js
+index 79cf04ea5935..f8d203da615c 100644
+--- a/browser/components/translations/content/selectTranslationsPanel.js
++++ b/browser/components/translations/content/selectTranslationsPanel.js
+@@ -579,6 +579,7 @@ var SelectTranslationsPanel = new (class {
+     window.addEventListener("pointermove", this);
+     window.addEventListener("pointerup", this);
+     window.addEventListener("pointercancel", this);
++    window.addEventListener("keydown", this, true);
+     fromMenuList.addEventListener("command", this);
+     toMenuList.addEventListener("command", this);
+     tryAnotherSourceMenuList.addEventListener("command", this);
+@@ -708,6 +709,13 @@ var SelectTranslationsPanel = new (class {
+     this.#resetTranslatorTimer();
+     const { panel, inputArea } = this.elements;
+     panel.classList.toggle("translator-mode", mode === "translator");
++    if (mode === "translator") {
++      // Keep the translator panel open when clicking outside of it. It is
++      // closed with the Done button or the Escape key instead.
++      panel.setAttribute("noautohide", "true");
++    } else {
++      panel.removeAttribute("noautohide");
++    }
+     inputArea.hidden = mode !== "translator";
+     inputArea.value = "";
+   }
+@@ -720,37 +728,71 @@ var SelectTranslationsPanel = new (class {
+     const targetKeys = (supported.targetLanguages || []).map(
+       item => item.langTagKey
+     );
+-    const { docLangTag } = this.#getLanguageInfo(/* forceFetch */ true);
++    const langTagsMatch = (first, second) =>
++      Boolean(
++        first && second && TranslationsUtils.langTagsMatch(first, second)
++      );
++
++    // Default the translation target to the browser UI language so a Russian
++    // user on a Russian page gets English -> Russian rather than
++    // Russian -> English from the most-recently-used target list.
++    let targetLanguage = null;
++    try {
++      targetLanguage = await TranslationsParent.findCompatibleTargetLangTag(
++        Services.locale.appLocaleAsBCP47
++      );
++    } catch (error) {
++      targetLanguage = null;
++    }
++    if (!targetLanguage) {
++      try {
++        targetLanguage =
++          await TranslationsParent.getTopPreferredSupportedToLang();
++      } catch (error) {
++        targetLanguage = null;
++      }
++    }
++    if (!targetLanguage) {
++      targetLanguage = targetKeys.includes("en") ? "en" : targetKeys[0];
++    }
++
++    // Prefer the page language as the source when it differs from the
++    // target. When the page is already in the user's language, start with
++    // English or the first supported source language that differs from the
++    // target, so the panel does not translate Russian into English.
+     let sourceLanguage = null;
++    const { docLangTag } = this.#getLanguageInfo(/* forceFetch */ true);
+     if (docLangTag) {
+       try {
+-        sourceLanguage =
++        const pageSource =
+           await TranslationsParent.findCompatibleSourceLangTag(docLangTag);
++        if (pageSource && !langTagsMatch(pageSource, targetLanguage)) {
++          sourceLanguage = pageSource;
++        }
+       } catch (error) {
+         sourceLanguage = null;
+       }
+     }
+     if (!sourceLanguage) {
+-      sourceLanguage = sourceKeys.includes("en") ? "en" : sourceKeys[0];
+-    }
+-    let targetLanguage = null;
+-    try {
+-      targetLanguage =
+-        await TranslationsParent.getTopPreferredSupportedToLang({
+-          excludeLangTags: sourceLanguage ? [sourceLanguage] : [],
+-        });
+-    } catch (error) {
+-      targetLanguage = null;
++      if (sourceKeys.includes("en") && !langTagsMatch("en", targetLanguage)) {
++        sourceLanguage = "en";
++      } else {
++        sourceLanguage =
++          sourceKeys.find(tag => !langTagsMatch(tag, targetLanguage)) ||
++          sourceKeys[0];
++      }
+     }
+-    if (
+-      !targetLanguage ||
+-      TranslationsUtils.langTagsMatch(targetLanguage, sourceLanguage)
+-    ) {
+-      targetLanguage =
+-        targetKeys.find(
+-          tag => !TranslationsUtils.langTagsMatch(tag, sourceLanguage)
+-        ) || targetKeys[0];
++
++    // Ensure the selected pair is never the same language on both sides.
++    if (langTagsMatch(sourceLanguage, targetLanguage)) {
++      const alternateTarget = targetKeys.find(
++        tag => !langTagsMatch(tag, sourceLanguage)
++      );
++      if (alternateTarget) {
++        targetLanguage = alternateTarget;
++      }
+     }
++
+     return { sourceLanguage, targetLanguage };
+   }
+ 
+@@ -1089,6 +1131,32 @@ var SelectTranslationsPanel = new (class {
+     }
+   }
+ 
++  /**
++   * Closes the translator-mode panel on Escape. The panel uses noautohide so
++   * clicks outside of it do not dismiss it, which also disables the default
++   * popup Escape handling.
++   *
++   * @param {KeyboardEvent} event - The keydown event.
++   */
++  #handleEscapeKey(event) {
++    if (this.#mode !== "translator" || !this.#isOpen()) {
++      return;
++    }
++
++    const { panel } = this.elements;
++    const hasOpenNestedPopup = [...document.querySelectorAll("menupopup, panel")].some(
++      popup => popup !== panel && popup.state === "open"
++    );
++    if (hasOpenNestedPopup) {
++      // Let language dropdowns and other nested popups close first.
++      return;
++    }
++
++    event.preventDefault();
++    event.stopPropagation();
++    this.close();
++  }
++
+   /**
+    * Conditionally enables the resizer component at the bottom corner of the text area,
+    * and limits the maximum height that the textarea can be resized.
+@@ -1377,6 +1445,12 @@ var SelectTranslationsPanel = new (class {
+         }
+         break;
+       }
++      case "keydown": {
++        if (event.key === "Escape") {
++          this.#handleEscapeKey(event);
++        }
++        break;
++      }
+       case "popupshown": {
+         this.#handlePopupShownEvent(target);
+         break;
+@@ -2148,6 +2222,9 @@ var SelectTranslationsPanel = new (class {
+    */
+   #shouldHideTranslateFullPageButton() {
+     return (
++      // The plain translator mode translates arbitrary text and is not tied
++      // to the current page's language.
++      this.#mode === "translator" ||
+       // Do not offer to translate the full page if it is restricted on this page.
+       this.#isFullPageTranslationsRestrictedForPage ||
+       // Do not offer to translate the full page if Full-Page Translations is already active.
+diff --git a/browser/locales/en-US/browser/personal.ftl b/browser/locales/en-US/browser/personal.ftl
+index 9f71fe8bb4ba..da5a19a34b29 100644
+--- a/browser/locales/en-US/browser/personal.ftl
++++ b/browser/locales/en-US/browser/personal.ftl
+@@ -826,7 +826,8 @@ personal-context-menu-item-search-private = Search in private window with…
+ personal-context-menu-item-ask-chat = Ask AI
+ personal-context-menu-item-ask-chat-summarize = Summarize with AI
+ personal-context-menu-item-create-ai-tab = Create AI tab
+-personal-context-menu-item-translator = Translator…
++personal-context-menu-item-translator =
++    .label = Translator…
+ select-translations-panel-swap-languages = ⇄
+     .title = Swap languages
+     .aria-label = Swap languages
+-- 
+2.56.1.windows.1
+
