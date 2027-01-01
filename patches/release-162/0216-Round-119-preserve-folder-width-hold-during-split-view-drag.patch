@@ -1,0 +1,40 @@
+From 4aaa55e6b795f45abaa5c8f4d06c0b419d79be5d Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 22:13:56 +0300
+Subject: [PATCH] Round 119: preserve folder width hold during split-view drag
+
+---
+ .../components/personal/content/personal-groups-drag.mjs  | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-drag.mjs b/browser/components/personal/content/personal-groups-drag.mjs
+index 6b706c65d872..4e5218f8670b 100644
+--- a/browser/components/personal/content/personal-groups-drag.mjs
++++ b/browser/components/personal/content/personal-groups-drag.mjs
+@@ -896,12 +896,13 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+       target?.nodeType === Node.ELEMENT_NODE ? target : target?.parentElement;
+     const tab =
+       targetElement?.closest?.(".tabbrowser-tab") ||
++      targetElement?.closest?.("tab-split-view-wrapper") ||
+       event
+         .composedPath?.()
+         .find(
+           element =>
+             element instanceof Element &&
+-            element.matches?.(".tabbrowser-tab")
++            element.matches?.(".tabbrowser-tab, tab-split-view-wrapper")
+         ) ||
+       null;
+     if (!tab || tab.pinned || tab.hasAttribute("personal-pinned")) {
+@@ -1037,10 +1038,7 @@ export class PersonalGroupsDragBase extends PersonalGroupsAnimationsBase {
+       } else {
+         this._tabDragResumedFreeze = null;
+       }
+-      if (
+-        type === "dragend" ||
+-        (!type && !this._memberDragUnderline?.settling)
+-      ) {
++      if (type === "dragend") {
+         this._tabDragResumedFreeze = null;
+       }
+     }
