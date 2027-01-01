@@ -1,0 +1,41 @@
+From 0177866e8db201e696bff9b0ea654ee9295ec002 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 20:15:28 +0300
+Subject: [PATCH] Round 117: private tab Jump List opens about:privatebrowsing
+ and updates at startup
+
+---
+ browser/modules/WindowsJumpLists.sys.mjs | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/browser/modules/WindowsJumpLists.sys.mjs b/browser/modules/WindowsJumpLists.sys.mjs
+index 69e703aedb78..e180a0bc4ec4 100644
+--- a/browser/modules/WindowsJumpLists.sys.mjs
++++ b/browser/modules/WindowsJumpLists.sys.mjs
+@@ -127,8 +127,9 @@ let privateTabTask = {
+   },
+   // Reuses the existing -private-window handler: with a URL parameter it opens
+   // a new tab in an existing private window, or a new private window with that
+-  // URL when none exists.
+-  args: ["-private-window", "about:blank"],
++  // URL when none exists. Use the private browsing page so a newly opened
++  // private window/tab shows the same content as "New private window".
++  args: ["-private-window", "about:privatebrowsing"],
+   iconIndex: 4, // Private browsing mode icon
+   open: true,
+   close: true,
+@@ -387,6 +388,11 @@ export var WinTaskbarJumpList = {
+ 
+     if (this._blocked) {
+       this._builder._deleteActiveJumpList();
++    } else {
++      // Write the task list immediately instead of waiting for the first
++      // refresh timer tick (default 120 seconds), so newly added tasks appear
++      // in the Windows Jump List right after browser startup.
++      this.update();
+     }
+   },
+ 
+-- 
+2.56.1.windows.1
+
