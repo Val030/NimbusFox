@@ -202,3 +202,4 @@
 0202-Round-99-preserve-empty-folder-slot-across-sync-restore.patch
 0203-Round-106-preserve-tab-strip-scroll-anchor-during-width-settle.patch
 0204-Round-107-smooth-folder-collapse-scroll-clamp-with-scroll-spacer.patch
+0205-Round-108-preserve-user-scroll-when-reusing-folder-width-hold.patch

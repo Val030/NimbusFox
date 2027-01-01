@@ -1,0 +1,70 @@
+From 2972702dc73b2fbc9f50e36d5b501b3790ee8fad Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 11:54:18 +0300
+Subject: [PATCH] Round 108: preserve user scroll when reusing folder width
+ hold
+
+---
+ .../personal/content/personal-groups-animations.mjs | 13 ++++++++++---
+ .../personal/content/personal-groups-freeze.mjs     |  6 ++++++
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-animations.mjs b/browser/components/personal/content/personal-groups-animations.mjs
+index e248bc3c9e05..97ce133e7f95 100644
+--- a/browser/components/personal/content/personal-groups-animations.mjs
++++ b/browser/components/personal/content/personal-groups-animations.mjs
+@@ -542,9 +542,16 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+     this._freezeScrollTarget = scrollbox;
+     this._freezeScrollGuard = () => {
+       const freeze = this._stackWidthFreeze;
+-      if (freeze && scrollbox.scrollLeft !== freeze.scrollLeft) {
+-        scrollbox.scrollLeft = freeze.scrollLeft;
++      if (!freeze) {
++        return;
++      }
++      if (this._stackAnimations?.size || freeze.reason !== "stack") {
++        if (scrollbox.scrollLeft !== freeze.scrollLeft) {
++          scrollbox.scrollTo({ left: freeze.scrollLeft, behavior: "instant" });
++        }
++        return;
+       }
++      freeze.scrollLeft = scrollbox.scrollLeft;
+     };
+     scrollbox.addEventListener("scroll", this._freezeScrollGuard);
+   }
+@@ -555,7 +562,7 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+     }
+     const scrollbox = gBrowser.tabContainer.arrowScrollbox?.scrollbox;
+     if (scrollbox && scrollbox.scrollLeft !== freeze.scrollLeft) {
+-      scrollbox.scrollLeft = freeze.scrollLeft;
++      scrollbox.scrollTo({ left: freeze.scrollLeft, behavior: "instant" });
+     }
+   }
+ 
+diff --git a/browser/components/personal/content/personal-groups-freeze.mjs b/browser/components/personal/content/personal-groups-freeze.mjs
+index 249d275ea135..b964d2c638a5 100644
+--- a/browser/components/personal/content/personal-groups-freeze.mjs
++++ b/browser/components/personal/content/personal-groups-freeze.mjs
+@@ -748,6 +748,9 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+         freeze.releaseNoAnimate = false;
+         freeze.expanding = true;
+         freeze.skipConsistencyOnce = true;
++        freeze.scrollLeft =
++          gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ??
++          freeze.scrollLeft;
+         for (const tab of this._getTempStackMemberTabs(group, stack.id)) {
+           if (
+             !tab?.isConnected ||
+@@ -849,6 +852,9 @@ export class PersonalGroupsFreezeBase extends PersonalGroupsRailBase {
+       freeze.releaseNoAnimate = false;
+       freeze.expanding = false;
+       freeze.skipConsistencyOnce = true;
++      freeze.scrollLeft =
++        gBrowser.tabContainer.arrowScrollbox?.scrollbox?.scrollLeft ??
++        freeze.scrollLeft;
+       this._startStackWidthFreezeHold();
+       return;
+     }
+-- 
+2.56.1.windows.1
+
