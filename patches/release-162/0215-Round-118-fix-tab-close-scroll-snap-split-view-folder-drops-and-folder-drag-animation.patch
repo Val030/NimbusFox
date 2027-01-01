@@ -1,0 +1,202 @@
+From 76525829c555a9e1e0fbc35836f1708872e67151 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 21:19:10 +0300
+Subject: [PATCH] Round 118: fix tab-close scroll snap, split view folder drops
+ and folder drag animation
+
+---
+ .../content/personal-groups-animations.mjs    |  2 +-
+ .../content/personal-groups-strip-layout.mjs  |  6 +-
+ .../personal/content/personal-groups.css      |  4 +-
+ .../components/tabbrowser/Tabbrowser.sys.mjs  | 61 +++++++++++--------
+ .../tabbrowser/content/drag-and-drop.mjs      | 11 +++-
+ browser/themes/shared/tabbrowser/tabs.css     |  9 +++
+ 6 files changed, 61 insertions(+), 32 deletions(-)
+
+diff --git a/browser/components/personal/content/personal-groups-animations.mjs b/browser/components/personal/content/personal-groups-animations.mjs
+index 074be5b5fcd8..211794217184 100644
+--- a/browser/components/personal/content/personal-groups-animations.mjs
++++ b/browser/components/personal/content/personal-groups-animations.mjs
+@@ -547,7 +547,7 @@ export class PersonalGroupsAnimationsBase extends PersonalGroupsFreezeBase {
+       }
+       const vertical = Boolean(freeze.vertical);
+       const current = vertical ? scrollbox.scrollTop : scrollbox.scrollLeft;
+-      if (this._stackAnimations?.size || freeze.reason !== "stack") {
++      if (this._stackAnimations?.size) {
+         const target = vertical
+           ? freeze.scrollTop ?? 0
+           : freeze.scrollLeft ?? 0;
+diff --git a/browser/components/personal/content/personal-groups-strip-layout.mjs b/browser/components/personal/content/personal-groups-strip-layout.mjs
+index 5b21524622b8..f3294563bb74 100644
+--- a/browser/components/personal/content/personal-groups-strip-layout.mjs
++++ b/browser/components/personal/content/personal-groups-strip-layout.mjs
+@@ -137,7 +137,11 @@ export function getTabStripBlocks(group, { excludeTabs = null } = {}) {
+       continue;
+     }
+     if (node.localName === "tab-split-view-wrapper") {
+-      if (node.closing) {
++      if (
++        node.closing ||
++        excluded?.has(node) ||
++        node.tabs?.some(tab => excluded?.has(tab))
++      ) {
+         continue;
+       }
+       const rect = rectOf(node);
+diff --git a/browser/components/personal/content/personal-groups.css b/browser/components/personal/content/personal-groups.css
+index 09b1c60fd42a..1fca638294b5 100644
+--- a/browser/components/personal/content/personal-groups.css
++++ b/browser/components/personal/content/personal-groups.css
+@@ -1832,8 +1832,8 @@ tab-group > .personal-stack-header.personal-stack-header-dragging {
+ 
+ #tabbrowser-tabs[orient="horizontal"] tab-group[personal-stack-dragging] > .tabbrowser-tab,
+ #tabbrowser-tabs[orient="vertical"] tab-group[personal-stack-dragging] > .tabbrowser-tab,
+-#tabbrowser-tabs[orient="horizontal"] tab-group[personal-stack-dragging] > .tab-split-view-wrapper,
+-#tabbrowser-tabs[orient="vertical"] tab-group[personal-stack-dragging] > .tab-split-view-wrapper,
++#tabbrowser-tabs[orient="horizontal"] tab-group[personal-stack-dragging] > tab-split-view-wrapper,
++#tabbrowser-tabs[orient="vertical"] tab-group[personal-stack-dragging] > tab-split-view-wrapper,
+ #tabbrowser-tabs tab-group[personal-stack-dragging] > .personal-stack-header {
+   transition: var(--tab-dragover-transition) !important;
+   will-change: transform;
+diff --git a/browser/components/tabbrowser/Tabbrowser.sys.mjs b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+index 1f0994f07931..cbefe40e09ef 100644
+--- a/browser/components/tabbrowser/Tabbrowser.sys.mjs
++++ b/browser/components/tabbrowser/Tabbrowser.sys.mjs
+@@ -8415,18 +8415,23 @@ export class Tabbrowser {
+     element,
+     { elementIndex, tabIndex, forceUngrouped = false, metricsContext } = {}
+   ) {
++    let headerMoveElement = element;
++    if (Tabbrowser.isTab(element) && element.splitview) {
++      headerMoveElement = element.splitview;
++    }
+     if (
+       typeof elementIndex == "number" &&
+-      Tabbrowser.isTab(element) &&
+-      !element.pinned
++      !headerMoveElement.pinned &&
++      (Tabbrowser.isTab(headerMoveElement) ||
++        Tabbrowser.isSplitViewWrapper(headerMoveElement))
+     ) {
+       let dropHeader = this.tabContainer.dragAndDropElements[elementIndex];
+       if (Tabbrowser.isPersonalStackHeader(dropHeader)) {
+         let targetGroup = dropHeader.parentNode;
+-        if (targetGroup && element.nextSibling !== dropHeader) {
++        if (targetGroup && headerMoveElement.nextSibling !== dropHeader) {
+           this.#handleTabMove(
+-            element,
+-            () => targetGroup.insertBefore(element, dropHeader),
++            headerMoveElement,
++            () => targetGroup.insertBefore(headerMoveElement, dropHeader),
+             { metricsContext }
+           );
+         }
+@@ -8571,28 +8576,34 @@ export class Tabbrowser {
+     moveBefore = false,
+     { metricsContext } = {}
+   ) {
+-    if (
+-      Tabbrowser.isPersonalStackHeader(targetElement) &&
+-      Tabbrowser.isTab(element) &&
+-      !element.pinned
+-    ) {
+-      let targetGroup = targetElement.parentNode;
+-      if (targetGroup) {
+-        let stackId = targetElement.dataset.stackId || "";
+-        let referenceNode = targetElement;
+-        if (!moveBefore) {
+-          let members = [...(targetGroup.tabs || [])].filter(
+-            tab => (tab.getAttribute("personal-stack-id") || "") === stackId
++    if (Tabbrowser.isPersonalStackHeader(targetElement)) {
++      let moveElement = element;
++      if (Tabbrowser.isTab(element) && element.splitview) {
++        moveElement = element.splitview;
++      }
++      if (
++        !moveElement.pinned &&
++        (Tabbrowser.isTab(moveElement) ||
++          Tabbrowser.isSplitViewWrapper(moveElement))
++      ) {
++        let targetGroup = targetElement.parentNode;
++        if (targetGroup) {
++          let stackId = targetElement.dataset.stackId || "";
++          let referenceNode = targetElement;
++          if (!moveBefore) {
++            let members = [...(targetGroup.tabs || [])].filter(
++              tab => (tab.getAttribute("personal-stack-id") || "") === stackId
++            );
++            let last = members[members.length - 1] || targetElement;
++            referenceNode = last.nextSibling;
++          }
++          this.#handleTabMove(
++            moveElement,
++            () => targetGroup.insertBefore(moveElement, referenceNode),
++            { metricsContext }
+           );
+-          let last = members[members.length - 1] || targetElement;
+-          referenceNode = last.nextSibling;
++          return;
+         }
+-        this.#handleTabMove(
+-          element,
+-          () => targetGroup.insertBefore(element, referenceNode),
+-          { metricsContext }
+-        );
+-        return;
+       }
+     }
+     if (Tabbrowser.isTabGroupLabel(targetElement)) {
+diff --git a/browser/components/tabbrowser/content/drag-and-drop.mjs b/browser/components/tabbrowser/content/drag-and-drop.mjs
+index 1bf26d87a026..5c83ddde7237 100644
+--- a/browser/components/tabbrowser/content/drag-and-drop.mjs
++++ b/browser/components/tabbrowser/content/drag-and-drop.mjs
+@@ -1578,7 +1578,8 @@ export class TabDragAndDrop {
+ 
+   #personalDragContext(draggedTab, movingTabs = null) {
+     const win = this._tabbrowserTabs.ownerDocument.defaultView;
+-    if (!win?.PersonalTabGroups || !isTab(draggedTab) || draggedTab.pinned) {
++    const movable = item => isTab(item) || isSplitViewWrapper(item);
++    if (!win?.PersonalTabGroups || !movable(draggedTab) || draggedTab.pinned) {
+       return null;
+     }
+     const group = draggedTab.group;
+@@ -1595,13 +1596,17 @@ export class TabDragAndDrop {
+     }
+     if (
+       moving.some(
+-        tab => !isTab(tab) || tab.pinned || tab.group !== group
++        tab => !movable(tab) || tab.pinned || tab.group !== group
+       )
+     ) {
+       return null;
+     }
+     const stackIds = new Set(
+-      moving.map(tab => tab.getAttribute(PERSONAL_STACK_ID_ATTR) || "")
++      moving.map(tab =>
++        isSplitViewWrapper(tab)
++          ? ""
++          : tab.getAttribute(PERSONAL_STACK_ID_ATTR) || ""
++      )
+     );
+     if (stackIds.size !== 1) {
+       return null;
+diff --git a/browser/themes/shared/tabbrowser/tabs.css b/browser/themes/shared/tabbrowser/tabs.css
+index f270f85c585b..dc2d8256e367 100644
+--- a/browser/themes/shared/tabbrowser/tabs.css
++++ b/browser/themes/shared/tabbrowser/tabs.css
+@@ -281,6 +281,15 @@ tab-split-view-wrapper[dragtarget] {
+   outline: none !important;
+ }
+ 
++#tabbrowser-tabs[movingtab] tab-split-view-wrapper[dragtarget] {
++  z-index: 10 !important;
++  transition: none !important;
++  will-change: transform;
++  background-color: var(--toolbar-background-color, var(--tab-background-color-selected)) !important;
++  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35) !important;
++  outline: none !important;
++}
++
+ /* Personal groups wrap tabs in native tab-group elements, so the dragged tab
+  * makes its whole tab-group :active. Keep the dragover transition for its
+  * siblings in that case (only a dragged group label still disables it). */
