@@ -1,0 +1,123 @@
+From 93ad91bc6efa9b402d76f6c94a984aa2d79d21f6 Mon Sep 17 00:00:00 2001
+From: Personal Browser <browser@local>
+Date: Fri, 1 Jan 2027 16:20:07 +0300
+Subject: [PATCH] Round 113: translator full-page button uses the language pair
+ selected in the panel
+
+---
+ .../content/selectTranslationsPanel.js        | 53 +------------------
+ 1 file changed, 2 insertions(+), 51 deletions(-)
+
+diff --git a/browser/components/translations/content/selectTranslationsPanel.js b/browser/components/translations/content/selectTranslationsPanel.js
+index c2369ca4276e..e677ea25eadb 100644
+--- a/browser/components/translations/content/selectTranslationsPanel.js
++++ b/browser/components/translations/content/selectTranslationsPanel.js
+@@ -208,14 +208,6 @@ var SelectTranslationsPanel = new (class {
+    */
+   #translatorInputTimer = 0;
+ 
+-  /**
+-   * Compatible source language of the current page, used for full-page
+-   * translation while in translator mode.
+-   *
+-   * @type {string | null}
+-   */
+-  #translatorPageSourceLanguage = null;
+-
+   /**
+    * Active header drag state for the panel.
+    *
+@@ -714,7 +706,6 @@ var SelectTranslationsPanel = new (class {
+ 
+   #prepareMode(mode) {
+     this.#mode = mode;
+-    this.#translatorPageSourceLanguage = null;
+     this.#resetTranslatorTimer();
+     const { panel, inputArea } = this.elements;
+     panel.classList.toggle("translator-mode", mode === "translator");
+@@ -775,12 +766,10 @@ var SelectTranslationsPanel = new (class {
+       try {
+         const pageSource =
+           await TranslationsParent.findCompatibleSourceLangTag(docLangTag);
+-        this.#translatorPageSourceLanguage = pageSource || null;
+         if (pageSource && !langTagsMatch(pageSource, targetLanguage)) {
+           sourceLanguage = pageSource;
+         }
+       } catch (error) {
+-        this.#translatorPageSourceLanguage = null;
+         sourceLanguage = null;
+       }
+     }
+@@ -1709,18 +1698,7 @@ var SelectTranslationsPanel = new (class {
+       .onTranslateFullPageButton();
+ 
+     const { panel } = this.elements;
+-    const languagePair = this.#getFullPageTranslationPair();
+-    if (
+-      this.#mode === "translator" &&
+-      (!languagePair.sourceLanguage ||
+-        !languagePair.targetLanguage ||
+-        TranslationsUtils.langTagsMatch(
+-          languagePair.sourceLanguage,
+-          languagePair.targetLanguage
+-        ))
+-    ) {
+-      return;
+-    }
++    const languagePair = this.#getSelectedLanguagePair();
+ 
+     try {
+       const actor = TranslationsParent.getTranslationsActor(
+@@ -1914,25 +1892,6 @@ var SelectTranslationsPanel = new (class {
+     };
+   }
+ 
+-  /**
+-   * Returns the language pair used for full-page translation. In translator
+-   * mode the source is the actual page language rather than the source
+-   * language selected for translating arbitrary text.
+-   *
+-   * @returns {{ sourceLanguage?: string, targetLanguage?: string, sourceVariant?: string, targetVariant?: string }}
+-   */
+-  #getFullPageTranslationPair() {
+-    const selectedPair = this.#getSelectedLanguagePair();
+-    if (this.#mode !== "translator") {
+-      return selectedPair;
+-    }
+-    return {
+-      sourceLanguage: this.#translatorPageSourceLanguage,
+-      targetLanguage: selectedPair.targetLanguage,
+-      targetVariant: selectedPair.targetVariant,
+-    };
+-  }
+-
+   /**
+    * Retrieves the source text from the translation state.
+    * This value is not available when the panel is closed.
+@@ -2372,14 +2331,6 @@ var SelectTranslationsPanel = new (class {
+     } = this.elements;
+ 
+     const invalidLangPairSelected = !sourceLanguage || !targetLanguage;
+-    const fullPageLanguagePair = this.#getFullPageTranslationPair();
+-    const invalidFullPageLangPair =
+-      !fullPageLanguagePair.sourceLanguage ||
+-      !fullPageLanguagePair.targetLanguage ||
+-      TranslationsUtils.langTagsMatch(
+-        fullPageLanguagePair.sourceLanguage,
+-        fullPageLanguagePair.targetLanguage
+-      );
+     const isTranslating = this.phase() === "translating";
+ 
+     textArea.disabled = invalidLangPairSelected;
+@@ -2391,7 +2342,7 @@ var SelectTranslationsPanel = new (class {
+     translateButton.disabled = !tryAnotherSourceMenuList.value;
+     translateFullPageButton.disabled =
+       invalidLangPairSelected ||
+-      invalidFullPageLangPair ||
++      TranslationsUtils.langTagsMatch(sourceLanguage, targetLanguage) ||
+       this.#shouldHideTranslateFullPageButton();
+   }
+ 
+-- 
+2.56.1.windows.1
+
